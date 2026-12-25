@@ -32,24 +32,34 @@ def test_a_test_file_path_in_the_acceptance_is_not_read_as_a_named_test(
     ("- one\n\n**Also**\n\n- two", ["- one", "- two"]),
     ("**`old.py` is deleted**", ["**`old.py` is deleted**"]),
     ("- one\n\n### Required base files\n- `src/base.py`", ["- one"]),
-    ("- one\n\n## Notes\n- not accepted", ["- one"]),
 ])
-def test_only_a_heading_at_the_acceptance_level_ends_its_lines(acceptance: str, expected: list[str]) -> None:
+def test_a_heading_or_list_label_is_no_acceptance_line(acceptance: str, expected: list[str]) -> None:
     """Review of strategy#62: a leading `### Done when` or a bold label cut the Acceptance to no lines,
-    so its per-line review was skipped. A deeper heading and a bold line are content."""
+    so its per-line review was skipped. Their criteria are lines; the titles themselves are not."""
     assert issue_spec.acceptance_lines([acceptance]) == expected
 
 
-def test_only_a_files_entry_marked_delete_declares_a_deletion() -> None:
-    """Review of strategy#62: prose read for deletions both refused "Do not delete `old.py`" and
-    missed "`old.py` must be deleted". Only the Files marker declares one."""
-    body = ("## Files\n- `old.py` (delete)\n- `keep.py`\n## Checks\n`pytest`\n"
-            "## Acceptance\nDo not delete `keep.py`.")
+FORM = ("### Repo\n\nproject\n\n### Goal\n\nG\n\n### Files\n\n- `src/app.py`\n\n### Checks\n\n"
+        "- `pytest -q`\n\n### Acceptance\n\n{}\n\n### Required base files\n\n_No response_\n")
+
+
+def test_a_heading_inside_a_form_answer_never_ends_its_acceptance() -> None:
+    """Review of strategy#62: a `##` inside the form's Acceptance answer dropped the criteria after it
+    from review, or refused the issue when it came first. The whole answer is the section."""
+    middle = issue_spec.specification(FORM.format("- one\n\n## Edge cases\n\n- two"), 1,
+                                      tracker_key=TRACKER, target=APP)
+    assert issue_spec.acceptance_lines(middle.acceptance) == ["- one", "- two"]
+    first = FORM.format("## Edge cases\n\n- two")
+    assert not issue_spec.acceptance_without_lines(first)
+    assert issue_spec.acceptance_lines(issue_spec.specification(
+        first, 1, tracker_key=TRACKER, target=APP).acceptance) == ["- two"]
+
+
+def test_a_markdown_acceptance_ends_only_at_a_heading_at_or_above_its_level() -> None:
+    body = "## Files\n`a.py`\n## Checks\n`pytest`\n## Acceptance\n- one\n### More\n- two\n# Notes\nbackground"
     row = issue_spec.specification(body, 1, tracker_key=TRACKER, target=APP)
-    assert (row.files, list(row.deleted)) == (["old.py", "keep.py"], ["old.py"])
-    form = issue_spec.issue_form(body, APP)
-    assert form["files"] == [{"path": "old.py", "create": False, "delete": True},
-                             {"path": "keep.py", "create": False, "delete": False}]
+    assert issue_spec.acceptance_lines(row.acceptance) == ["- one", "- two"]
+    assert "background" in row.acceptance[-1]
 
 
 def test_a_test_only_the_checks_name_is_one_the_draft_must_hold() -> None:

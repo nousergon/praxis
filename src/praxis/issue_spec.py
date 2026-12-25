@@ -57,10 +57,7 @@ REPO_LINES = (
     r"^#{1,6}[ \t]*Repo[ \t]*\n\s*",
 )
 SIZE_LINE = re.compile(r"^[ \t]*Size:[ \t]*(.*)$", re.I | re.M)
-#: A Files entry's marker after its path: `(create)` for a file that does not exist yet, `(delete)`
-#: for one the change removes. The one structured declaration of a deletion: acceptance prose is
-#: never read for one, since no fixed rule tells "delete `a`" from "do not delete `a`".
-MARKED = re.compile(r"`([^`]+)`[ \t]+\((create|delete)\)[ \t]*$", re.I)
+CREATED = re.compile(r"`([^`]+)`[ \t]+\(create\)[ \t]*$", re.I)
 BLOCKED_BY = re.compile(r"^[ \t]*Blocked[- ]by:?[ \t]*(.+)$", re.I | re.M)
 
 # Lanes can decline restricted items, items awaiting classification, or items too large for their tools.
@@ -73,7 +70,6 @@ class IssueFile(BaseModel):
     model_config = CONTRACT
     path: RelativePath
     create: bool = False
-    delete: bool = False
 
 
 class IssueSize(BaseModel):
@@ -96,7 +92,7 @@ class IssueContract(BaseModel):
         "The one repository whose files this changes."))]
     files: Annotated[list[IssueFile], Field(min_length=1, description=(
         "Each file this changes, one per line in backticks. Add (create) after a file that does not "
-        "exist yet, and (delete) after a file the change removes."))]
+        "exist yet."))]
     checks: Annotated[list[Text], Field(min_length=1, description=(
         "Each command that must pass, one per line in backticks."))]
     acceptance: Annotated[list[Text], Field(min_length=1, description=(
@@ -112,15 +108,12 @@ class IssueContract(BaseModel):
         paths = {file.path for file in self.files}
         if len(paths) != len(self.files) or self.size.file_count != len(paths):
             raise ValueError("size.file_count must equal the number of distinct file declarations")
-        if bad := next((file.path for file in self.files
-                        if file.delete and (file.create or "*" in file.path)), None):
-            raise ValueError(f"{bad}: a file marked (delete) is one existing path, never created or a glob")
         return self
 
     def ledger_item(self, tracker_key: str, number: int, complexity: Complexity, files: list[str]) -> Issue:
         return Issue(repo=tracker_key, issue=number, target_repo=self.repo, complexity=complexity,
                      files=files, checks=self.checks, acceptance=self.acceptance, visibility="private",
-                     inputs=self.inputs, deleted=[file.path for file in self.files if file.delete])
+                     inputs=self.inputs)
 
 
 def _checks(prepared: dict[str, str]) -> list[str]:
@@ -147,9 +140,8 @@ def issue_form(body: str, repo: str) -> dict[str, object]:
     """Project the existing Markdown sections onto the typed form, without guessing missing fields."""
     prepared, context = _sections(body)
     entries = _entries(prepared.get("Files", ""))
-    marked = marked_files(entries)
-    files = [{"path": path, "create": marked.get(path) == "create", "delete": marked.get(path) == "delete"}
-             for path in file_paths(entries)]
+    created = {match[1] for line in entries.splitlines() if (match := CREATED.search(line))}
+    files = [{"path": path, "create": path in created} for path in file_paths(entries)]
     declared, prose = _acceptance(prepared, context)
     acceptance = ([declared, ISSUE_CONTEXT + prose] if prose else [declared]) if declared else []
     sizes = SIZE_LINE.findall(_metadata_text("".join(context)))
@@ -214,25 +206,21 @@ PYTEST_NODE = re.compile(r"(?<![^\s'\"])[\w/.-]+\.py(::[^\s\['\"]+)")
 
 
 def _declared(acceptance: Sequence[str]) -> str:
-    """The declared Acceptance a drafter and reviewer are held to: the item's first acceptance entry,
-    comments removed, up to a heading that leaves it. Only a heading of the Acceptance heading's level
-    or higher (`#` or `##`; a deeper or same-level heading inside a form answer is its content) or the
-    `Required base files` heading (its own section, `required_base_files`) ends it; a bold line and a
-    deeper heading are content. The one home of that cut."""
+    """The declared Acceptance a reviewer answers: the item's first acceptance entry, which is the
+    issue's Acceptance section as its container ends it (`_sections`), comments removed. No heading
+    inside it cuts it, but the `Required base files` heading, which opens its own section
+    (`required_base_files`, and a replacement's rendering, `records.Replacement.acceptance`)."""
     text = ISSUE_COMMENT.sub("", acceptance[0].replace("\r\n", "\n")) if acceptance else ""
     lines = text.split("\n")
     cut = next((token.map[0] for token in MARKDOWN.parse(text) if token.map and not token.level
-                and ((token.type == "heading_open" and token.tag in ("h1", "h2"))
-                     or BASE_FILES_HEADING.match(lines[token.map[0]]))), len(lines))
+                and BASE_FILES_HEADING.match(lines[token.map[0]])), len(lines))
     return "\n".join(lines[:cut])
 
 
 def named_tests(acceptance: Sequence[str], checks: Sequence[str] = ()) -> list[str]:
-    """Distinct test names declared in Acceptance (`_declared`) before its first subheading or bold
-    label, then those the Checks name as a pytest node (`<module>.py::<test>`), in order. Names under
-    a subheading, such as a replacement's `### Implementation`, are not required to exist: a line
-    there may say to remove or rename a test."""
-    accepted = _metadata_text(_declared(acceptance))
+    """Distinct test names declared in Acceptance, before its first subheading, then those the Checks
+    name as a pytest node (`<module>.py::<test>`), in order."""
+    accepted = _metadata_text(acceptance[0]) if acceptance else ""
     if nested := NEXT_HEADING.search(accepted):
         accepted = accepted[:nested.start()]
     nodes = " ".join(node for check in checks for node in PYTEST_NODE.findall(check))
@@ -390,19 +378,23 @@ def cited_paths(body: str) -> list[str]:
 
 def acceptance_outside_pull_request(body: str) -> str | None:
     """The first acceptance line that needs something outside the pull request (`OUTSIDE_PULL_REQUEST`),
-    or None. Read are the declared Acceptance's own lines (`_declared`), and every line saying what
-    done means or when it is done, that line alone; background prose may talk about production
-    without making it the result."""
+    or None. Read are the Acceptance section's own lines, up to its first subheading (a nested
+    `### Implementation` says how, not what is accepted), and every line saying what done means or
+    when it is done, that line alone; background prose may talk about production without making it
+    the result."""
     prepared, context = _sections(body)
-    lines = [*_lines(_metadata_text(_declared([prepared.get("Acceptance", "")]))),
+    accepted = _metadata_text(prepared.get("Acceptance", ""))
+    if nested := NEXT_HEADING.search(accepted):
+        accepted = accepted[:nested.start()]
+    lines = [*_lines(accepted),
              *(line for line in _lines(_metadata_text("".join(context))) if DONE_LINE.search(line))]
     return next((line for line in lines if OUTSIDE_PULL_REQUEST.search(line)), None)
 
 
 def acceptance_without_lines(body: str) -> bool:
     """Whether the issue's Acceptance section has text but no line a reviewer could answer
-    (`acceptance_lines`): an HTML block alone, or a heading that ends it before any line. Review
-    would then check no acceptance line, so intake refuses it (`issue_acceptance_without_lines`)."""
+    (`acceptance_lines`), such as an HTML block or headings alone. Review would then check no
+    acceptance line, so intake refuses it (`issue_acceptance_without_lines`)."""
     prepared, _ = _sections(body)
     accepted = prepared.get("Acceptance", "")
     return bool(accepted.strip()) and not acceptance_lines([accepted])
@@ -486,12 +478,22 @@ def _sections(body: str, preparer_heading: str | None = None) -> tuple[dict[str,
     """Split a body into its prepared sections and the surrounding prose, in order."""
     # CommonMark line endings, so that block line numbers index these lines.
     body = ISSUE_COMMENT.sub("", body.replace("\r\n", "\n").replace("\r", "\n"))
-    headings = _form_headings(body) or list(_headings(body))
+    form = _form_headings(body)
+    headings = form or list(_headings(body))
     context = [body[:headings[0][0]] if headings else body]
     prepared: dict[str, str] = {}
     for index, (start, content, title, is_heading) in enumerate(headings):
         end = headings[index + 1][0] if index + 1 < len(headings) else len(body)
         name = title.removesuffix(":")
+        if name == "Acceptance" and not form:
+            # A form answer is the whole Acceptance; a Markdown section also ends at a heading above
+            # its own level (`_headings` splits at `##` only), whose text is context.
+            higher = next((token.map[0] for token in MARKDOWN.parse(body[content:end])
+                           if token.type == "heading_open" and token.tag == "h1" and token.map), None)
+            if higher is not None:
+                split = content + sum(len(line) + 1 for line in body[content:end].split("\n")[:higher])
+                context.append(body[split:end])
+                end = split
         if name in SECTIONS:
             text = body[content:end].strip()
             prepared.setdefault(name, "" if text == NO_ANSWER else text)
@@ -537,8 +539,7 @@ def specification(
     else:
         acceptance = [prose or ("Satisfy the issue's declared checks." if prepared else "")]
 
-    entries = _entries(prepared.get("Files", ""))
-    files = file_paths(entries)
+    files = file_paths(_entries(prepared.get("Files", "")))
     notes = generated(files, generated_files or {})
     editable = [path for path in files if not notes[path]]
     acceptance += dict.fromkeys(note for found in notes.values() for note in found)
@@ -559,8 +560,6 @@ def specification(
         checks=checks or list(default_checks or []),
         acceptance=acceptance,
         defaults=tuple(defaults),
-        deleted=[path for path, mark in marked_files(entries).items()
-                 if mark == "delete" and path in editable],
     ).validate()
 
 
@@ -572,28 +571,13 @@ def generated(files: list[str], patterns: Mapping[str, str]) -> dict[str, list[s
             for path in files}
 
 
-def misplaced_marker(body: str) -> str | None:
-    """The first Files line whose `(create)` or `(delete)` marker is not after its path's closing
-    backtick (`MARKED`), as inside the backticks or in a code block, or None. Such a marker would be
-    read as part of the path and the file declared a plain edit, so intake refuses it."""
-    prepared, _ = _sections(body)
-    return next((" ".join(line.split()) for line in _entries(prepared.get("Files", "")).splitlines()
-                 if re.search(r"\((?:create|delete)\)", line, re.I) and not MARKED.search(line)), None)
-
-
-def marked_files(entries: str) -> dict[str, str]:
-    """Each Files entry's marker (`MARKED`), lowercase, by its path."""
-    return {match[1]: match[2].lower() for line in entries.splitlines() if (match := MARKED.search(line))}
-
-
 def file_paths(text: str) -> list[str]:
     """Read a Files line's leading path, then any other backticked paths."""
     found: list[str] = []
     for line in text.splitlines():
         lead = LEADING_PATH.match(line)
         tokens = ([lead[1]] if lead else []) + re.findall(r"`([^`]+)`", line)
-        root_file = re.fullmatch(r"\s*(?:[-*+]\s+)?`([^\s`]+)`(?:[ \t]+\((?:create|delete)\))?\s*", line,
-                                 re.I)
+        root_file = re.fullmatch(r"\s*(?:[-*+]\s+)?`([^\s`]+)`(?:[ \t]+\(create\))?\s*", line, re.I)
         found += [root_file[1]] if root_file else [token for token in tokens if PATH_LIKE.fullmatch(token)]
     return list(dict.fromkeys(found))
 

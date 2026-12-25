@@ -113,7 +113,7 @@ def test_a_verdict_that_skips_an_acceptance_line_is_a_fail(
     _stub_client(adapter, monkeypatch, lambda _: {
         "content": [{"type": "tool_use", "name": "verdict", "input": answer}], "usage": {}, "model": "m"})
     result = adapter.invoke("review", {**p, "reviewer": "claude-api"})
-    assert "verdict" not in result and result["invalid_verdict"]["code"] == "contract_refused"
+    assert "verdict" not in result and result["invalid_verdict"]["code"] == kind
     whole = {**answer, "acceptance": [MET[0], {"line": 2, "met": True, "evidence": "old.py deleted"}]}
     assert review_result({**whole, "head": p["head"]}, {**p, "head": p["head"]}) is None
     assert review_result({**answer, "head": p["head"]}, p) is not None

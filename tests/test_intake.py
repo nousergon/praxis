@@ -782,7 +782,7 @@ def test_background_about_production_does_not_refuse_an_issue(config: intake.Con
 
 @pytest.mark.reason("issue_acceptance_without_lines")
 @pytest.mark.parametrize("acceptance", ["<div>Works as described.</div>",
-                                        "# Done when\n- Works as described."])
+                                        "### Done when"])
 def test_an_acceptance_section_with_no_line_to_answer_is_refused(
     config: intake.Config, ledger: Ledger, acceptance: str,
 ) -> None:
@@ -802,37 +802,6 @@ def test_a_deeper_heading_or_bold_line_opening_the_acceptance_is_its_content(
     item = row(config, ready(body=BODY.replace("Works as described.", acceptance)))
     assert isinstance(item, Issue)
     assert "Works as described." in issue_spec.acceptance_lines(item.acceptance)[-1]
-
-
-def test_a_files_entry_marked_delete_is_the_items_declared_deletion(config: intake.Config) -> None:
-    item = row(config, ready(body=BODY.replace("- `src/app.py`", "- `src/app.py` (delete)")))
-    assert isinstance(item, Issue) and (item.files, item.deleted) == (["src/app.py"], ["src/app.py"])
-
-
-@pytest.mark.parametrize(("entry", "reason"), [
-    ("- `src/app.py (delete)`", "put (create) or (delete) after the closing backtick"),
-    ("```\nsrc/app.py (delete)\n```", "put (create) or (delete) after the closing backtick"),
-    ("- `src/*.py` (delete)", "src/*.py: a file marked (delete) is one existing path"),
-])
-def test_a_delete_marker_in_the_wrong_shape_is_refused_with_its_file(
-    config: intake.Config, ledger: Ledger, entry: str, reason: str,
-) -> None:
-    """Review of strategy#62: a marker inside the backticks or a code block was read as a plain edit,
-    and a bad combination was refused with no detail."""
-    run(config, ledger, listing(ready(body=BODY.replace("- `src/app.py`", entry))))
-    code, why = refusal(ledger)
-    assert code == "issue_required_field" and reason in why
-
-
-def test_a_generated_file_marked_delete_leaves_deleted_as_it_leaves_files(config: intake.Config) -> None:
-    body = BODY.replace("- `src/app.py`", "- `src/app.py`\n- `src/gen.py` (delete)")
-    root = config.checkouts[TARGET]
-    (root / "src" / "gen.py").write_text("x = 1\n")
-    git(root, "add", "src/gen.py")
-    git(root, "commit", "-qm", "gen")
-    git(root, "push", "-q", "origin", "main")
-    item = row(replace(config, generated_files={"src/gen.py": "regenerated"}), ready(body=body))
-    assert isinstance(item, Issue) and (item.files, list(item.deleted)) == (["src/app.py"], [])
 
 
 @pytest.mark.reason("issue_base_inputs_missing")

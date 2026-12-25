@@ -271,10 +271,6 @@ class Issue:
     #: (`issue_spec.required_base_files`). A writer otherwise reads only `files` and the
     #: repository's instructions (`credit_tools.execute`).
     inputs: Sequence[RelativePath] = ()
-    #: The listed `files` the change removes: the issue's Files entries marked `(delete)`
-    #: (`issue_spec.MARKED`). A draft that keeps one is refused, whatever reason it states
-    #: (`adapters.GitAdapters.surface`).
-    deleted: Sequence[RelativePath] = ()
 
     @classmethod
     def from_refile(cls, repo: str, issue: int, key: str) -> Issue:
@@ -291,8 +287,6 @@ class Issue:
         if not self.inputs:
             # An item with no base inputs keeps the specification it was stored with.
             del values["inputs"]
-        if not self.deleted:
-            del values["deleted"]
         return values
 
     def validate(self) -> Issue:
@@ -306,8 +300,6 @@ def _issue(item: Issue) -> Issue:
         raise ValueError("adoption requires the item's pull number, branch, exact head and author family")
     if "/" not in item.repo and not item.target_repo:
         raise ValueError("short tracker keys require target_repo")
-    if not set(item.deleted) <= set(item.files):
-        raise ValueError("deleted files must be listed files")
     return item
 
 
@@ -482,7 +474,11 @@ class ReviewVerdict(BaseModel):
 #: (`credit_closed`, `credit.PaymentRefused`): that is its lane's budget stop, never a fault
 #: (`run.Runner.review`).
 VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head",
-                         "route_unavailable", "refuted", "reproduction_could_not_run", "credit_closed"]
+                         "route_unavailable", "refuted", "reproduction_could_not_run", "credit_closed",
+                         "unanswered_acceptance", "unmet_acceptance"]
+#: The verdict checks recorded under their own code (`verdict.verdict_refusal`); every other broken
+#: contract is `contract_refused`.
+OWN_CODE_REFUSALS: tuple[VerdictRefusal, ...] = ("wrong_head", "unanswered_acceptance", "unmet_acceptance")
 
 
 class Refused(BaseModel):

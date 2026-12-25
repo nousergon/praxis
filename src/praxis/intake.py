@@ -284,12 +284,9 @@ def validate_contract(
     try:
         contract = issue_spec.IssueContract.model_validate(form)
     except ValidationError as error:
-        errors = error.errors(include_input=False)
-        fields = {entry["loc"][0] for entry in errors if entry["loc"]}
+        fields = {entry["loc"][0] for entry in error.errors(include_input=False) if entry["loc"]}
         code: AdmissionReason = "issue_checks_missing" if fields == {"checks"} else "issue_required_field"
-        # A model-level error names no field: its message names the file and why.
-        reasons = [str(entry["msg"]).removeprefix("Value error, ") for entry in errors if not entry["loc"]]
-        raise ContractRefused(code, ", ".join([*sorted(map(str, fields)), *reasons])) from None
+        raise ContractRefused(code, ", ".join(sorted(map(str, fields)))) from None
     if contract.size.effective > config.max_issue_size:
         raise ContractRefused("issue_size_exceeded")
     paths = base_paths(contract.repo)
@@ -417,9 +414,6 @@ def intake_row(
         return base_paths(target) if base_paths else git_base_paths(config, target)
 
     form = issue_spec.issue_form(body, repo)
-    if misplaced := issue_spec.misplaced_marker(body):
-        raise ContractRefused("issue_required_field",
-                              f"files: {misplaced}: put (create) or (delete) after the closing backtick")
     reachable(body, repo, config, lambda: read(repo))
     contract, files = validate_contract(form, config, read, cited=issue_spec.cited_paths(body))
     candidate = contract.ledger_item(config.tracker_key, number, complexity, files)
@@ -439,10 +433,9 @@ def intake_row(
             acceptance.append(", ".join(f"`{path}`" for path in marked) + " is generated. Change its source.")
         acceptance += dict.fromkeys(note for path in candidate.files if path not in marked
                                     for note in notes[path])
-        editable = [path for path in candidate.files if path not in marked and not notes[path]]
-        # A generated file leaves `deleted` as it leaves `files`: its source is what changes.
-        candidate = replace(candidate, files=editable, acceptance=acceptance,
-                            deleted=[path for path in candidate.deleted if path in editable])
+        candidate = replace(candidate, files=[path for path in candidate.files
+                                              if path not in marked and not notes[path]],
+                            acceptance=acceptance)
     defaults: list[str] = []
     if not complexities:
         defaults.append("complexity defaulted to mid")
