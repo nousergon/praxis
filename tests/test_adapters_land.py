@@ -10,7 +10,7 @@ from adapter_support import OWN, RUBRIC, SPLIT, FakeGitHub, Repository, agent_jo
 from adapter_support import repository as repository
 from nousergon_lib.pr_rubric import check_rubric
 
-from praxis.github import ENABLE_AUTO_MERGE, SUPERSEDED, GitHubError, HoldUnconfirmed
+from praxis.github import ENABLE_AUTO_MERGE, SUPERSEDED, GitHubError, HoldUnconfirmed, open_check_state
 from praxis.process import Refusal
 
 #: A landing's recorded red lines when its exact range crosses none (`policy.landing_red_lines`).
@@ -793,6 +793,76 @@ def test_a_behind_pull_request_whose_check_failed_on_its_old_head_is_updated_not
     assert adapter.invoke("state", {"repo": "example/project", "pull": 7, "auto_merge": True,
                                     "red_lines": NONE, "head": "b" * 40}) == {"state": "open"}
     assert UPDATE_BRANCH in github.calls and github.auto_merge is not None
+
+
+HEAD, BASE = "b" * 40, "c" * 40
+
+
+def checks_at(runs: dict[str, list[dict[str, Any]]], jobs: dict[int, object] | None = None,
+              unreadable: str = "") -> Any:
+    """A GitHub transport whose base branch requires `checks`, with each commit's check runs and
+    each Actions job's answer; a path containing `unreadable` raises."""
+    def transport(method: str, path: str, body: object) -> object:
+        if unreadable and unreadable in path:
+            raise GitHubError("HTTP 502", 502)
+        if "/rules/branches/main" in path:
+            return [{"type": "required_status_checks",
+                     "parameters": {"required_status_checks": [{"context": "checks"}]}}]
+        if "/statuses" in path:
+            return []
+        if "/check-runs" in path:
+            sha = path.split("/commits/")[1].split("/")[0]
+            return {"check_runs": [{"name": "checks", "status": "completed", **run}
+                                   for run in runs.get(sha, [])]}
+        if "/actions/jobs/" in path:
+            return (jobs or {})[int(path.rsplit("/", 1)[1])]
+        raise AssertionError(path)
+    return transport
+
+
+PULL = {"base": {"ref": "main", "sha": BASE}}
+RED = {"conclusion": "failure"}
+ACTIONS = {"conclusion": "failure", "id": 9, "app": {"slug": "github-actions", "id": 15368}}
+
+
+@pytest.mark.parametrize("runs", [
+    {HEAD: [RED], BASE: [RED]},
+    {HEAD: [{"conclusion": "startup_failure"}], BASE: []},
+])
+def test_a_required_check_red_on_the_base_or_before_the_change_ran_is_base_red(
+        runs: dict[str, list[dict[str, Any]]]) -> None:
+    """A required check red on the pull request's base commit too, or one that never started, failed
+    outside the change: `base_red`, which the ledger does not count against the item."""
+    state, why = open_check_state(checks_at(runs), repo="example/project", sha=HEAD, pull=PULL)
+    assert state == "base_red" and why.startswith(f"required checks red outside the change at base {BASE}")
+
+
+@pytest.mark.parametrize(("step", "state"), [("Initialize containers", "base_red"),
+                                             ("Run tests", "checks_red")])
+def test_a_required_job_that_failed_pulling_its_image_is_not_the_changes_failure(
+        step: str, state: str) -> None:
+    """A CI image that would not pull fails GitHub's own setup step before the change's code runs;
+    a failure in the job's own step is the change's."""
+    jobs: dict[int, object] = {9: {"steps": [
+        {"name": "Set up job", "status": "completed", "conclusion": "success"},
+        {"name": step, "status": "completed", "conclusion": "failure"}]}}
+    found = open_check_state(checks_at({HEAD: [ACTIONS]}, jobs), repo="example/project", sha=HEAD, pull=PULL)
+    assert found[0] == state
+
+
+@pytest.mark.parametrize(("runs", "pull", "unreadable"), [
+    ({HEAD: [RED]}, PULL, ""),
+    ({HEAD: [RED], BASE: [RED]}, {"base": {"ref": "main"}}, ""),
+    ({HEAD: [RED], BASE: [RED]}, PULL, f"/commits/{BASE}/"),
+    ({HEAD: [ACTIONS]}, PULL, "/actions/jobs/"),
+])
+def test_an_unreadable_base_check_state_counts_as_before(
+        runs: dict[str, list[dict[str, Any]]], pull: dict[str, Any], unreadable: str) -> None:
+    """A check red on the head alone is the change's; and when the base sha is missing, or the base's
+    checks or the job's steps cannot be read, the red check counts as it always did (fail closed)."""
+    state, why = open_check_state(checks_at(runs, unreadable=unreadable), repo="example/project",
+                                  sha=HEAD, pull=pull)
+    assert (state, why) == ("checks_red", "required checks red: checks")
 
 
 def test_a_red_required_check_sends_the_item_back_at_once(repository: Repository) -> None:

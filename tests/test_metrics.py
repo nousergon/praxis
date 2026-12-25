@@ -281,6 +281,21 @@ def test_the_needs_fix_count_is_one_per_item_at_needs_fix(ledger: Ledger) -> Non
     assert found["needs_fix_24h"] == {"spec_blocked": 2}
 
 
+def test_a_pull_request_settled_with_checks_red_on_its_base_pages_though_the_item_was_requeued(
+        ledger: Ledger) -> None:
+    """An uncounted base_checks_red settle leaves needs_fix at once, so `needs_fix_24h` never sees
+    it: the runs carry it, and the packaged condition pages per repository so a person fixes the base."""
+    ledger.execute(metrics.SCHEMA)
+    ledger.execute("""INSERT INTO praxis.runs (run_id,key,kind,name,lane,repo,issue,doing,started_at,
+        last_seen,source,updated_at,outcome,reason,ended_at) VALUES ('r1','k','issue','n','codex',
+        'example/project',1,'needs_fix',now(),now(),'praxis-codex',now(),'needs_fix',
+        'base_checks_red: required checks red outside the change at base c: checks (red on the base)',now())""")
+    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["base_checks_red_24h"] == {"example/project": 1}
+    conditions = {"praxis-base-checks-red": default_conditions()["praxis-base-checks-red"]}
+    assert keys(conditions, found) == ["praxis-base-checks-red:example/project"]
+
+
 def test_a_stale_billing_reading_is_unmeasured_not_spent(ledger: Ledger) -> None:
     """Codex on PR 200: a bill retained after its collector stopped read as current on the page, so
     every lane could read spent on a stale figure that admission already refuses. The page judges a

@@ -32,6 +32,7 @@ from praxis.ledger import (
     AGENT_JOB_FAILED,
     ANNOUNCED,
     ANNOUNCED_ROW,
+    BASE_CHECKS_RED,
     ENGINE,
     FILES_BUSY,
     HOLD_UNCONFIRMED,
@@ -157,6 +158,12 @@ QUERIES = {
         count(*) n FROM praxis.runs WHERE kind='issue' AND source LIKE 'praxis-%%'
         AND ended_at>=%s AND ended_at<%s
         AND (outcome='budget_stop' OR (outcome='needs_fix' AND reason ~ %s)) GROUP BY 1""",
+    #: Pull requests settled `ledger.BASE_CHECKS_RED` in the window, by repository: each red required
+    #: check failed outside the change, so the item went back uncounted (its repeat counted). Read from
+    #: the runs, since the item leaves needs_fix at once and `needs_fix_24h` never sees it.
+    "base_checks_red": """SELECT repo name, count(*) n FROM praxis.runs WHERE kind='issue'
+        AND source LIKE 'praxis-%%' AND ended_at>=%s AND ended_at<%s AND outcome='needs_fix'
+        AND reason ~ %s GROUP BY 1""",
     "intake_defaults": """SELECT d name, count(*) n FROM praxis.issue_ledger,
         jsonb_array_elements_text(coalesce(specification->'defaults','[]'::jsonb)) d
         WHERE engine=%s AND (history->0->>'at')::timestamptz>=%s AND (history->0->>'at')::timestamptz<%s
@@ -453,6 +460,7 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     out["specification_failure_pct"] = 100 * drafted[True] / drafted.total() if drafted.total() else 0.0
     out["lane_unlanded_usd"] = {str(r["name"]): r["usd"] for r in rows("lanes", *last)
                                 if number(r["usd"]) and not r["landed"]}
+    out["base_checks_red_24h"] = counts("base_checks_red", *last, REASONS[BASE_CHECKS_RED][0])
     out["lane_spend_stops_24h"] = counts("spend_stops", SPEND_LINE_STOPPED, SPEND_SHARE_WAIT, *last,
                                          REASONS[SPEND_LINE_STOPPED][0])
     # The newest run of stops and parks sharing one code, unbroken by a landing or another code: one

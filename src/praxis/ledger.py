@@ -54,7 +54,7 @@ ReasonCode = Literal[
     "review_rounds_exhausted", "review_findings", "review_unavailable",
     "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
     "credential_refused", "credential_mint_failed", "spend_line_stopped", "merge_conflicted",
-    "unapproved_merge",
+    "unapproved_merge", "base_checks_red",
 ]
 ActionKind = Literal[
     "retry_other_model", "uncounted", "park",
@@ -182,6 +182,9 @@ def own_calls_params(fallback: float | None, sources: Sequence[str], start: date
 #: no call was sent, so the item goes back to ready and the slot waits for the line to free.
 SPEND_SHARE_WAIT = "spend share closed before the first call"
 MERGE_CONFLICTED: Literal["merge_conflicted"] = "merge_conflicted"
+#: Leads a pending pull request's needs_fix reason when every red required check failed outside the
+#: change (`github.outside_change`): red on its base commit too, or before running the change's code.
+BASE_CHECKS_RED: Literal["base_checks_red"] = "base_checks_red"
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
@@ -230,6 +233,10 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     #: The item has no reviewer of another family: drafting it could only spend calls on a review that
     #: cannot pass, so the claim refuses before any draft. A person configures the reviewer.
     "no_cross_family_reviewer": (r"^no_cross_family_reviewer\b", PARK),
+    #: The base's or the runner's fault, not the item's: redrafted on the current base. First per
+    #: relabel epoch is free; a repeat counts (`COUNTED_ON_REPEAT`), so a base that stays red stops
+    #: the item at ATTEMPTS rather than looping. Paged by `metrics` `base_checks_red_24h`.
+    BASE_CHECKS_RED: (r"^" + BASE_CHECKS_RED + r": ", UNCOUNTED),
     "checks_red": (r"draft checks red|^" + CHECKS_REFUSED, RETRY),
     REVIEW_EXHAUSTED: (r"^" + REVIEW_EXHAUSTED + r"\b", PARK),
     "review_findings": (r"^" + REVIEW_REFUSED, RETRY),
@@ -261,7 +268,7 @@ ISSUE_STOPS: tuple[ReasonCode, ...] = (
 STOP_NOTICE_WINDOW = timedelta(days=1)
 #: Uncounted codes whose cause lies outside the item the first time (a spend line, a base that moved)
 #: but in the item when it recurs: a repeat is recorded as `OTHER` (`repeat_code`), so it is counted.
-COUNTED_ON_REPEAT: tuple[ReasonCode, ...] = (SPEND_LINE_STOPPED, MERGE_CONFLICTED)
+COUNTED_ON_REPEAT: tuple[ReasonCode, ...] = (SPEND_LINE_STOPPED, MERGE_CONFLICTED, BASE_CHECKS_RED)
 #: Gates that never judged back off: BACKOFF doubles per consecutive failure up to BACKOFF_CAP.
 #: A changed pin/route (`requeue_outcomes(environment=)`) releases the row's recorded `hold`.
 BACKOFF_CODE: ReasonCode = "gate_could_not_run"
@@ -1950,6 +1957,10 @@ class Ledger:
             elif state == "checks_red":
                 why = f"{CHECKS_REFUSED}: {why}: {url}"
                 counts["checks_red"] += self._settle_merge(row, "needs_fix", why, "checks_red")
+            elif state == "base_red":
+                why = f"{BASE_CHECKS_RED}: {why}: {url}"
+                counts.setdefault(state, 0)
+                counts[state] += self._settle_merge(row, "needs_fix", why, state)
             else:
                 why = f"pull request state unknown: {why or state}"
                 counts["unknown"] += self._settle_merge(row, "needs_fix", why, "unknown")

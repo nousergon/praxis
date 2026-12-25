@@ -2361,7 +2361,7 @@ class GitAdapters:
                 "red_lines": lines, "auto_merge": not lines}
 
     def state(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """GitHub's own state for one pending pull request: merged, closed, ejected, checks_red,
+        """GitHub's own state for one pending pull request: merged, closed, ejected, checks_red, base_red,
         conflicted (marked superseded here, `github.supersede_conflict`), open or unknown.
         Given a landing's intent (`branch` and `target`, no pull number) instead, the pull request
         that landing opened, found by branch (`github.find_pull`)."""
@@ -2431,7 +2431,7 @@ class GitAdapters:
         # Fail closed: an open pull request whose state is unknown (its head is not the reviewed
         # one, GitHub's answer could not be read, or nothing is required) or red never keeps
         # Praxis's own auto-merge on; a person's is theirs (`github.release`).
-        if state in ("unknown", "checks_red") and not adoption and read.get("state") == "open":
+        if state in ("unknown", "checks_red", "base_red") and not adoption and read.get("state") == "open":
             release(transport, repo=repo, number=pull, pull=read, own=own, queue=False)
         # A landing whose receipt asks to merge is handed to GitHub's auto-merge here, never in
         # `land`: the ledger already holds its pending-merge receipt, so a failed handoff is a
