@@ -1,4 +1,4 @@
-"""`praxis deploy --render DIR`: write the systemd units of this release.
+"""`praxis deploy --render DIR`: write this release's systemd units (`praxis deploy` deploys).
 
 A host installs Praxis with `nousergon_lib.host_deploy`, the deployer every product shares: it reads
 the configuration's `deploy` section (the worker's identity, the release root, the pin, the
@@ -12,8 +12,10 @@ The units: `praxis.service`, the worker, whose stop asks each slot to finish its
 restart drains it within `TimeoutStopSec`) and whose `ExecReload` sends serve SIGHUP, so a release
 that changes only reloadable keys (`records.APPLY`, judged by `host.reload_plan`) is taken between
 claims, never drained: the operator's `deploy.reload` points the shared deployer at `praxis
-reload-check` and `praxis in-use`; `praxis-deploy.service` and its timer, which run the
-shared deployer from the `current` release every five minutes; `praxis-beat.service` and its
+reload-check` and `praxis in-use`; `praxis-deploy.service` and its timer, which run
+`praxis deploy` (the shared deployer) from the `current` release every five minutes, the command
+Praxis's own deployer's unit ran, so either unit, loaded, starts the deployer of the release
+`current` names; `praxis-beat.service` and its
 timer, the liveness heartbeat.
 """
 from __future__ import annotations
@@ -79,12 +81,14 @@ def units(config: HostConfigSpec, path: Path) -> dict[str, str]:
         DEPLOY: (
             "[Unit]\nDescription=Bring Praxis to the state of its configuration repository\n"
             "After=network-online.target\nWants=network-online.target\n\n"
-            f"[Service]\nType=oneshot\nExecStart={root}/current/venv/bin/python -I -m "
-            f"nousergon_lib.host_deploy --config {current} deploy\n"
+            # The command Praxis's own deployer's unit ran, byte for byte: whichever of the two units
+            # systemd has loaded, it starts the deployer of the release `current` names (`host.main`).
+            f"[Service]\nType=oneshot\nExecStart={praxis} deploy\n"
             # A restart waits for the worker to drain its slots.
             "TimeoutStartSec=2h\nCacheDirectory=praxis-deploy\nEnvironment=HOME=/var/cache/praxis-deploy\n"
             # Qualification runs as the worker: its checkouts are in the home and the state root.
-            f"{sandbox}ReadWritePaths={root} /etc/systemd/system {home} {config['state_root']}\n"
+            f"{sandbox}ReadWritePaths={root} /etc/systemd/system {home} {config['state_root']}"
+            f"{''.join(f' -{path}' for path in extra.get('deploy_paths', []))}\n"
             f"{memory(caps.get('deploy'))}"),
         BEAT: (
             "[Unit]\nDescription=Praxis liveness: the heartbeat metric while serve's record is fresh\n\n"

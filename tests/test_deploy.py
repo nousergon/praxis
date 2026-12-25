@@ -91,16 +91,38 @@ def test_the_rendered_units_are_what_the_shared_deployer_accepts_for_its_section
         [deploy.WORKER, deploy.DEPLOY, deploy.TIMER, deploy.BEAT, deploy.BEAT_TIMER])
 
 
-def test_the_deploy_unit_runs_the_shared_deployer_of_the_current_release(tmp_path: Path) -> None:
-    """Praxis has no deployer of its own: the timer runs `host_deploy` from the release `current`
-    names, with its own copy of the configuration, and may write what qualification, as the worker,
-    provisions."""
+def test_the_deploy_unit_runs_the_command_of_the_replaced_deployers_unit_with_its_writes(
+        tmp_path: Path) -> None:
+    """A cutover moves `current` before systemd reloads, so the next timer run can be either
+    release's loaded deploy unit. Both run the same command through `current` (Praxis's own
+    deployer's, byte for byte, here as it rendered it), so the deployer that starts is the one of
+    the release `current` names, under either sandbox: each may write what the other's deployer
+    writes, the replaced deployer's checkout among them (`systemd.deploy_paths`)."""
     fake = Host(tmp_path)
+    fake.systemd["deploy_paths"] = ["/srv/config-checkout"]
     unit = fake.units()[deploy.DEPLOY]
     current = f"{fake.root}/current"
-    assert (f"ExecStart={current}/venv/bin/python -I -m nousergon_lib.host_deploy "
-            f"--config {current}/config/config.yaml deploy\n") in unit
-    assert f"ReadWritePaths={fake.root} /etc/systemd/system {fake.home} {CONFIG['state_root']}\n" in unit
+    replaced = f"ExecStart={current}/venv/bin/praxis --config {current}/config/config.yaml deploy\n"
+    assert replaced in unit
+    replaced_writes = {str(fake.root), "/srv/config-checkout", "/etc/systemd/system", str(fake.home),
+                       CONFIG["state_root"]}
+    writes = next(line for line in unit.splitlines() if line.startswith("ReadWritePaths="))
+    assert {path.lstrip("-") for path in writes.removeprefix("ReadWritePaths=").split()} >= replaced_writes
+
+
+def test_praxis_deploy_as_the_replaced_deployers_unit_calls_it_runs_the_shared_deployer(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """That unit, still loaded after its deployer moved `current` here, ran `praxis deploy` with no
+    `--render`, which this release refused: the cutover stopped until systemd was reloaded."""
+    path = Host(tmp_path).write()
+    called: list[list[str]] = []
+    def shared(argv: list[str]) -> int:
+        called.append(list(argv))
+        return 0
+
+    monkeypatch.setattr(host.host_deploy, "main", shared)
+    assert host.main(["--config", str(path), "deploy"]) == 0
+    assert called == [["--config", str(path), "deploy"]]
 
 
 def test_a_deploy_section_the_shared_deployer_refuses_renders_nothing(tmp_path: Path) -> None:

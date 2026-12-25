@@ -1090,10 +1090,18 @@
     },
     "Systemd": {
       "additionalProperties": false,
-      "description": "What Praxis adds to the units it renders (`praxis deploy --render`), beside the `deploy`\nsection that `nousergon_lib.host_deploy` owns and validates: directives for the worker unit's\n[Unit] and [Service] sections (dependencies, slice, CPU and stop bounds) and each unit's memory\ncap. A directive Praxis sets itself is refused (`deploy.SET`), and the memory directives a\n`caps.worker` entry renders are refused beside it (`CAP_DIRECTIVES`).",
+      "description": "What Praxis adds to the units it renders (`praxis deploy --render`), beside the `deploy`\nsection that `nousergon_lib.host_deploy` owns and validates: directives for the worker unit's\n[Unit] and [Service] sections (dependencies, slice, CPU and stop bounds) and each unit's memory\ncap. A directive Praxis sets itself is refused (`deploy.SET`), and the memory directives a\n`caps.worker` entry renders are refused beside it (`CAP_DIRECTIVES`). `deploy_paths` are\nfurther paths the deploy unit may write, each skipped where absent: while a host's cutover from\nPraxis's own deployer is open, either deployer may run under the other's loaded unit, and that\ndeployer fetched into a checkout outside the release root.",
       "properties": {
         "caps": {
           "$ref": "#/$defs/UnitCaps"
+        },
+        "deploy_paths": {
+          "items": {
+            "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+            "type": "string"
+          },
+          "title": "Deploy Paths",
+          "type": "array"
         },
         "service": {
           "patternProperties": {

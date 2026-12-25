@@ -45,6 +45,7 @@ from typing import Any, Literal, Protocol, cast
 from urllib.parse import quote
 
 import yaml
+from nousergon_lib import host_deploy
 from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 from nousergon_lib.yaml_strict import safe_load_unique
@@ -1802,8 +1803,9 @@ def command_parser() -> argparse.ArgumentParser:
     steps.add_parser("unclaimable",
                      help="count rows a claim would retire, plus stopped and withdrawn rows "
                           "by reason code (read only)")
-    steps.add_parser("deploy", help="write this release's systemd units").add_argument(
-        "--render", type=Path, required=True, help="the directory to write them to")
+    steps.add_parser("deploy", help="bring this host to its configuration (the shared deployer), or with "
+                     "--render write this release's systemd units").add_argument(
+        "--render", type=Path, help="the directory to write the units to")
     for name, step in STEPS.items():
         if step.scope == "tick":
             continue
@@ -1860,8 +1862,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         print(json.dumps(result, sort_keys=True))
         return 0 if result["accepted"] else 1
-    if args.step == "deploy":
+    if args.step == "deploy" and args.render is not None:
         return deploy.render(load(path), path, args.render)
+    if args.step == "deploy":
+        # The deploy unit's command, and the very command Praxis's own deployer's unit runs, so a
+        # host whose systemd still has that unit loaded starts the shared deployer of this release.
+        return host_deploy.main(["--config", str(path), "deploy"])
     if args.step == "reload-check":
         plan = reload_plan(args.running, path)
         print(json.dumps({"reloadable": plan.refusal is None, "keys": list(plan.changed),

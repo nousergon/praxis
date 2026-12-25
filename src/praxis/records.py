@@ -1373,10 +1373,14 @@ class Systemd(TypedDict):
     section that `nousergon_lib.host_deploy` owns and validates: directives for the worker unit's
     [Unit] and [Service] sections (dependencies, slice, CPU and stop bounds) and each unit's memory
     cap. A directive Praxis sets itself is refused (`deploy.SET`), and the memory directives a
-    `caps.worker` entry renders are refused beside it (`CAP_DIRECTIVES`)."""
+    `caps.worker` entry renders are refused beside it (`CAP_DIRECTIVES`). `deploy_paths` are
+    further paths the deploy unit may write, each skipped where absent: while a host's cutover from
+    Praxis's own deployer is open, either deployer may run under the other's loaded unit, and that
+    deployer fetched into a checkout outside the release root."""
     unit: NotRequired[dict[SystemdKey, Text]]
     service: NotRequired[dict[SystemdKey, Text]]
     caps: NotRequired[Caps]
+    deploy_paths: NotRequired[list[HostPath]]
 
 
 def _systemd(spec: Systemd) -> Systemd:
