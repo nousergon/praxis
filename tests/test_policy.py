@@ -637,6 +637,52 @@ def test_unreadable_range_refuses_with_a_red_line_and_the_cause(tmp_path: Path) 
 
 
 
+def test_target_rules_read_ruleset_globs_at_the_exact_base_and_fail_closed() -> None:
+    """A target's `ruleset_globs` stages the ruleset files that name its required status checks:
+    they are read at the exact base, and a truncated tree or a glob that leaves the policy
+    directory refuses the policy instead of silently dropping its contexts."""
+    base = "a" * 40
+    policy_dir = ".github"
+    ruleset_file = f"{policy_dir}/rulesets/main.json"
+    ruleset_body = json.dumps([{"rules": [{"type": "required_status_checks", "parameters": {
+        "required_status_checks": [{"context": "gate"}]}}]}])
+    policy_file = f"{policy_dir}/redline-policy.yaml"
+
+    def case(glob: str, truncated: bool) -> tuple[policy.RedLinePolicy, list[str]]:
+        files = {ruleset_file: ruleset_body,
+                 policy_file: f"schema_version: 1\nruleset_globs: ['{glob}']\n"}
+        reads: list[str] = []
+
+        def read(method: str, path: str, body: object) -> object:
+            assert method == "GET"
+            reads.append(path)
+            if "/git/trees/" in path:
+                return {"truncated": truncated, "tree": [
+                    {"path": name[len(policy_dir) + 1:], "type": "blob"} for name in files]}
+            if "/contents/" in path:
+                assert path.endswith(f"?ref={base}"), path
+                name = path.split("/contents/", 1)[1].split("?", 1)[0]
+                data = files[name]
+                return {"type": "file", "encoding": "base64",
+                        "content": base64.b64encode(data.encode()).decode()}
+            raise GitHubError("HTTP 404", 404)
+
+        return policy.target_rules(read, REPO, base, policy_file=policy_file), reads
+
+    found, reads = case("rulesets/*.json", False)
+    assert found.ruleset_globs == ["rulesets/*.json"]
+    assert found.required_contexts == ["gate"]
+    # Every contents read is pinned to the exact base, and the staged ruleset was read.
+    contents = [path for path in reads if "/contents/" in path]
+    assert contents and all(path.endswith(f"?ref={base}") for path in contents), contents
+    assert any(path.startswith(f"/repos/{REPO}/contents/{ruleset_file}?") for path in contents), contents
+
+    with pytest.raises(policy.Unavailable, match=r"red-line policy unreadable \(GitHubError\)"):
+        case("rulesets/*.json", True)
+    with pytest.raises(policy.Unavailable, match=r"red-line policy unreadable \(ValueError\)"):
+        case("../x/*.json", False)
+
+
 def test_only_an_undeclared_and_absent_policy_uses_the_release_default() -> None:
     base = "a" * 40
 
