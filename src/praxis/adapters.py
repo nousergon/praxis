@@ -1371,7 +1371,8 @@ class GitAdapters:
         log(watch.run_id, "gate_run", fields, "praxis-gate")
         if not spooled:
             return
-        document = {"outcome": "could_not_run", "could_not_run": "deadline", "reason": fields}
+        document: dict[str, object] = {"outcome": "could_not_run", "could_not_run": "deadline",
+                                       "reason": fields}
         try:
             sandbox.spool(run_record(document, repo=repo, head=head, base=base, seconds=now - watch.submitted,
                                      queue_seconds=started - watch.submitted, placement="box",
