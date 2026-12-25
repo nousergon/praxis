@@ -1827,6 +1827,35 @@ def test_every_beat_writes_the_state_file_even_when_unhealthy(
     assert len(metrics.sent) == sent + 1
 
 
+def test_an_unhealthy_host_withholds_the_heartbeat_so_its_alarm_still_pages_while_the_beat_exits_0(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`praxis beat` exited 1 whenever the host was unhealthy, so its unit read as failed every
+    unhealthy minute though the beat did its job. Unhealthy pages by the withheld heartbeat; the
+    exit says only whether the beat ran: a heartbeat that cannot be sent while healthy fails it."""
+    path, config, _written = served(tmp_path, monkeypatch, 1)
+    metrics, store = FakeMetrics(), FakeStateStore()
+
+    def client(service: str, region: str, **_kwargs: object) -> object:
+        return metrics
+
+    def bucket(region: str, client: object = None) -> FakeStateStore:
+        return store
+
+    monkeypatch.setattr(host, "aws", client)
+    monkeypatch.setattr(host, "S3", bucket)
+    assert host.main(["--config", str(path), "beat"]) == 0 and not metrics.sent
+    assert host.main(["--config", str(path), "health"]) == 1
+    run_slot(config, 0, passed=True, now=time.time())
+    assert host.main(["--config", str(path), "beat"]) == 0
+    assert metrics.sent == [{"metric": f"{FIXTURE}/Infra/praxis_heartbeat", "value": 1}]
+
+    def refused(**_kwargs: object) -> None:
+        raise OSError("unreachable")
+
+    monkeypatch.setattr(metrics, "put_metric_data", refused)
+    assert host.main(["--config", str(path), "beat"]) == 1
+
+
 def test_a_stalled_state_upload_never_delays_the_heartbeat_metric(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The beat unit has a deadline; an S3 upload that stalls before the metric would cost the
