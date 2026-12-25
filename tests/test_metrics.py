@@ -281,20 +281,28 @@ def test_the_needs_fix_count_is_one_per_item_at_needs_fix(ledger: Ledger) -> Non
     assert found["needs_fix_24h"] == {"spec_blocked": 2}
 
 
-def test_a_pull_request_settled_with_checks_red_on_its_base_pages_though_the_item_was_requeued(
+def test_a_pull_request_settled_with_checks_red_on_its_base_pages_its_target_repository(
         ledger: Ledger) -> None:
     """An uncounted base_checks_red settle leaves needs_fix at once, so `needs_fix_24h` never sees
-    it: the runs carry it, and the packaged condition pages per repository so a person fixes the base."""
+    it: the runs carry it, and the packaged condition pages per target repository (not the tracker
+    key the run is recorded under) and names the red checks, so a person fixes that base."""
     ledger.execute(metrics.SCHEMA)
-    ledger.execute("""INSERT INTO praxis.runs (run_id,key,kind,name,lane,repo,issue,doing,started_at,
-        last_seen,source,updated_at,outcome,reason,ended_at) VALUES ('r1','k','issue','n','codex',
-        'example/project',1,'needs_fix',now(),now(),'praxis-codex',now(),'needs_fix',
-        'base_checks_red: required checks red outside the change at base c: checks (red on the base)',
-        now())""")
-    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
-    assert found["base_checks_red_24h"] == {"example/project": 1}
+    ledger.admit(replace(issue(1), repo="tracker", target_repo="example/app"))
+    claim = ledger.claim(60, tracker_key="tracker")
+    assert claim is not None
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=7,
+                         receipt={"repo": "example/app", "url": "https://github.example/pull/7"})
+    answer = {"state": "base_red", "reason": "required checks red outside the change at base c: lint"}
+    assert ledger.settle_merges(lambda _receipt: answer)["base_red"] == 1
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["base_checks_red_24h"] == {"example/app": 1}
+    assert "example/app: base_checks_red: required checks red outside the change at base c: lint" in (
+        detail["base_checks_red_24h"])
     conditions = {"praxis-base-checks-red": default_conditions()["praxis-base-checks-red"]}
-    assert keys(conditions, found) == ["praxis-base-checks-red:example/project"]
+    assert keys(conditions, found) == ["praxis-base-checks-red:example/app"]
 
 
 def test_a_stale_billing_reading_is_unmeasured_not_spent(ledger: Ledger) -> None:

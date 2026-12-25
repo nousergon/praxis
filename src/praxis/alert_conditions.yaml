@@ -147,8 +147,8 @@ praxis-base-checks-red:
   dedup_minutes: 360
   action: A Praxis pull request's red required checks were also red on its base commit, or failed
     before running the change (the runner or its container image), so the item went back uncounted
-    once; a second one counts against it. Read the named check on the repository's base branch and
-    fix the base's failure or the CI runner, since every pull request on that base fails it.
+    once; a second one counts against it. Read the red checks the page names on the repository's base
+    branch and fix the base's failure or the CI runner, since every pull request on that base fails it.
 pending-merge-armed-stuck:
   metric: pending_merge_armed_oldest_minutes
   at_least: 360
