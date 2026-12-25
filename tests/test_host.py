@@ -622,6 +622,37 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 1
 
 
+def test_an_ending_record_whose_write_failed_is_retried_by_serves_tick_with_no_slot_awake(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """Review of praxis#242: an ending record whose write failed in the last slot's pass stayed
+    unwritten once the queue went quiet: pending endings did not keep serve off rest, and a quiet
+    tick woke no slot to retry. Serve's tick writes them itself, counted in the read it already
+    makes (`Ledger.in_flight`), and does not rest while one is left."""
+    config = host.load(write(tmp_path, CONFIG))
+    document: dict[str, Any] = {**host.runtime(config, ["praxis"]), "sweep_day": {}, "draft": ["m"]}
+    monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    ledger.admit(issue())
+    claim = ledger.claim(8460, item="example/project#1")
+    assert claim is not None
+    ledger.execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
+    assert ledger.recover() == 1
+    (tmp_path / "blocked").write_text("")  # a destination whose writes fail
+    slot = FakeSlot()
+    failing = cast(Any, {**config, "heartbeat_destination": f"file://{tmp_path}/blocked/"})
+    report = host.tick(failing, document, {0: slot}, {0: "m"}, steps=False)
+    assert report["endings_unpublished"] == 1 and not host.at_rest(report)
+    working = cast(Any, {**config, "heartbeat_destination": f"file://{tmp_path}/beats/"})
+    report = host.tick(working, document, {0: slot}, {0: "m"}, steps=False)
+    assert report["endings_unpublished"] == 0 and report["woken"] == 0 and slot.signals == []
+    (beat,) = (tmp_path / "beats").rglob(f"praxis/{claim.token}/main.json")
+    rec = json.loads(beat.read_text())
+    assert (rec["status"], rec["step"]) == ("ended", "needs_fix")
+
+
 class SimulatedClock:
     """`host.time` on simulated seconds that pass only when the serve loop rests, `step` seconds a
     rest (`SimulatedStop`), so the loop's real cadence runs deterministically, whatever the wall
@@ -673,6 +704,10 @@ def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Led
         return cursor()
 
     monkeypatch.setattr(ledger, "_cursor", counted)
+    # The heartbeat destination takes every write, so each run's ending is published at once.
+    def published(store: Ledger, _destination: str | None, _source: str) -> int:
+        return store.publish_ends(lambda _row: True)
+    monkeypatch.setattr(host, "publish_ends", published)
 
     def recorded(*args: Any, steps: bool = True, **kwargs: Any) -> dict[str, Any]:
         before = opened[0]
@@ -1335,7 +1370,8 @@ def test_concurrent_slot_passes_read_a_pending_pull_request_once(ledger: Ledger)
     assert reads == [7, 7]
     flight = ledger.in_flight()
     (*row, answered), = flight.pop("pulls")
-    assert flight == {"working": 0, "awaiting_github": 1} and answered == 0  # no settle requested
+    # No settle requested; no heartbeat writer here, so the run at pending_merge still owes its ending.
+    assert flight == {"working": 0, "awaiting_github": 1, "endings": 1} and answered == 0
     assert row == ["example/project", 1, "example/project", 7, "a" * 40]
 
 
