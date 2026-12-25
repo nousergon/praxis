@@ -2334,6 +2334,22 @@ def test_an_item_whose_target_has_no_landing_route_is_retired_never_claimed(ledg
     assert row["stage"] == "withdrawn" and row["history"][-1]["reason_code"] == "no_landing_route"
 
 
+@pytest.mark.reason("no_landing_route")
+def test_an_adopted_pull_request_lands_only_where_an_item_may_be_drafted(ledger: Ledger) -> None:
+    """An adopted pull request skips the tracker re-read, not the route: one whose repository no item
+    may be drafted for (`issue_spec.draft_route`: unrouted, or `review_only`) is retired unclaimed."""
+    ledger.admit(replace(issue(complexity="mid"), adopt={"pull": 1, "branch": "manual/change",
+                                                         "head": "a" * 40, "author_family": "openai"}))
+
+    def unread(_number: int) -> dict[str, Any]:
+        raise AssertionError("an adopted pull request is never re-read")
+
+    run, adapters = admitting_runner(ledger, unread)
+    assert run.pick() == "idle" and "draft" not in adapters.effects
+    row = ledger.get("example/project", 1)
+    assert row["stage"] == "withdrawn" and row["history"][-1]["reason_code"] == "no_landing_route"
+
+
 @pytest.mark.reason("target_changed")
 def test_a_row_whose_issue_now_names_another_repository_is_retired_never_drafted(ledger: Ledger) -> None:
     """2026-12-22: a stale row was drafted against the repository its issue named when admitted, not

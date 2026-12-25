@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import os
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import psycopg2
@@ -12,10 +13,10 @@ import pytest
 from test_runner import MODELS
 from test_runner_ledger import READY
 
-from praxis import host, metrics, review_request
+from praxis import host, intake, metrics, review_request
 from praxis.ledger import Ledger
-from praxis.records import ReviewRequestSettings, default_conditions
-from praxis.run import Runner
+from praxis.records import Mark, ReviewRequestSettings, default_conditions
+from praxis.run import Runner, admission_of
 
 DSN = os.environ.get("PRAXIS_TEST_DSN")
 HEAD, MOVED = "a" * 40, "b" * 40
@@ -315,3 +316,28 @@ def test_a_request_left_waiting_wakes_the_slots_on_every_ledger_pass(ledger: Led
     assert again[host.REVIEWS_ADMITTED] == 0
     assert host.reviews_wake(again) is True
     assert host.reviews_wake({host.REVIEWS_ADMITTED: 0, host.REVIEWS_WAITING: 0}) is False
+
+
+def test_a_review_only_repository_is_reviewed_but_never_drafted(tmp_path: Path) -> None:
+    """A `review_only` route checks its repository out for the review list, which accepts its request,
+    while intake refuses a ready issue targeting it and a claim retires any row for it."""
+    from test_host import CONFIG, write
+
+    gate = {"steps": ["publication"]}
+    config = host.load(write(tmp_path, {**CONFIG, "routes": {
+        "example/app": {"gate": gate}, "example/project": {"gate": gate, "review_only": True}}}))
+    row = review_request.parse(comment(11, f"CODEX REVIEW READY {REPO}#7 r1 {HEAD}"), config["routes"])
+    assert row is not None and (row["stage"], row["reason"]) == ("pending", "")
+    native = host.runtime(config, ["praxis"])["native"]
+    assert native["repositories"][REPO] == "/srv/praxis/repos/project"
+    assert admission_of(native, config["tracker"], None).routable == frozenset({"example/app"})
+
+    def unmarked(_repo: str, _files: list[str], _title: str, _body: str, _labels: list[str]) -> list[Mark]:
+        return []
+
+    settings = host.intake_config(config, classify=unmarked)
+    issue = {"number": 1, "state": "open", "body": "Repo: project\n",
+             "labels": [{"name": settings.ready_label}]}
+    assert REPO not in settings.checkouts
+    refused = intake.intake_row(issue, settings, dict(settings.checkouts), (), (), {})
+    assert refused == "Repo review only: project"

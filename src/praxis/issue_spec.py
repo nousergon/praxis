@@ -563,6 +563,13 @@ def landing_route(route: object) -> bool:
             and isinstance(check, list) and len(cast(list[object], check)) > 0)
 
 
+def draft_route(route: object) -> bool:
+    """Whether an item may be drafted for a runtime route: it can land (`landing_route`) and is not
+    `review_only`, whose pull requests are only reviewed. A claim retires any other item
+    (`no_landing_route`)."""
+    return landing_route(route) and not cast(dict[str, object], route).get("review_only")
+
+
 def claim_refusal(issue: Mapping[str, Any], *, target: str, ready_label: str,
                   repo_org: str) -> tuple[ClaimRefusal, str] | None:
     """Why the claimed item of tracker issue `issue`, whose row targets `target`, may not be

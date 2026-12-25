@@ -134,6 +134,9 @@ class Config:
     priority_labels: tuple[str, ...]
     unpushable: tuple[str, ...] = ()
     excluded_targets: frozenset[str] = frozenset()
+    #: Routed repositories whose pull requests are only reviewed (`records.Route.review_only`): an
+    #: issue targeting one is refused, never admitted.
+    review_only_targets: frozenset[str] = frozenset()
     first_issues: frozenset[int] = frozenset()
     frozen_list: Path | None = None
     frozen_adoption_note: str = ""
@@ -162,13 +165,14 @@ class Config:
             raise ValueError("base_refs may only name configured checkouts")
         if any(not ref.startswith(ORIGIN_REFS) or ref == ORIGIN_REFS for ref in self.base_refs.values()):
             raise ValueError("base_refs must name origin remote-tracking branches")
-        targets = set(self.checkouts) | self.excluded_targets
+        targets = set(self.checkouts) | self.excluded_targets | self.review_only_targets
         if (not REPO.fullmatch(self.tracker) or "/" not in self.tracker
                 or not REPO.fullmatch(self.tracker_key)):
             raise ValueError("intake requires a valid tracker repository and ledger key")
         if (any(not REPO.fullmatch(name) or "/" not in name for name in targets)
                 or len(targets) != len({name.rsplit("/", 1)[-1] for name in targets})
-                or self.checkouts.keys() & self.excluded_targets):
+                or len(targets) != len(self.checkouts) + len(self.excluded_targets)
+                + len(self.review_only_targets)):
             raise ValueError("intake requires unique repository names")
         paths = cast(tuple[object, ...], self.unpushable)
         if any(not isinstance(path, str) or not path.strip() for path in paths):
@@ -324,7 +328,7 @@ def reachable(body: str, repo: str, config: Config, own: Callable[[], Collection
     files at its base. Both are read from the issue text by fixed rules, before any writer starts
     (2026-12-23: two items ended spec_blocked from both writers within minutes: one was told to port a
     module from another repository, one needed a reader that lives in another)."""
-    known = {*config.checkouts, *config.excluded_targets, config.tracker}
+    known = {*config.checkouts, *config.excluded_targets, *config.review_only_targets, config.tracker}
     if named := issue_spec.foreign_repository(body, target=repo, readable=config.readable_repos,
                                               repo_org=config.repo_org, known=known, own=own):
         raise ContractRefused("issue_foreign_repository", f"{named[0]}: {named[1]}")
@@ -402,6 +406,8 @@ def intake_row(
     if repo is None:
         if name in {excluded.rsplit("/", 1)[-1] for excluded in config.excluded_targets}:
             return f"Repo excluded: {name}"
+        if name in {reviewed.rsplit("/", 1)[-1] for reviewed in config.review_only_targets}:
+            return f"Repo review only: {name}"
         if name in {configured.rsplit("/", 1)[-1] for configured in config.checkouts}:
             return f"Repo checkout missing: {name}"
         return f"Repo not targetable: {name}"

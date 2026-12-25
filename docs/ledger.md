@@ -288,6 +288,8 @@ cancelled, superseded and refused. Intake (`Ledger.admit_requests`) inserts what
 same transaction, rests every waiting request that a later round of the same pull request replaces
 (a higher round, or the same round asked later) `superseded`, a claimed one included. A request
 naming a repository with no route is recorded `refused` (`repository_unrouted`).
+A `review_only` route is enough for a request: its repository is checked out and reviewed, while
+intake refuses an issue targeting it and a claim retires any row for it (`no_landing_route`).
 
 Serve reads the list inside its ledger pass, after the items' intake, only when the list's print
 (its comment count and update time, one GitHub call) changed since the last pass read it; at rest

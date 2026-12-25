@@ -958,7 +958,8 @@ Argv = Annotated[list[Text], Field(min_length=1)]
 #: hook, dispatches it and qualifies it (`tests/test_host.py` holds the two sets equal). A route
 #: step is added to `Route` and to `host.STEPS` in one change, so a host can never configure a step
 #: this package cannot run: until then the closed record refuses it.
-ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer", "policy_file", "authority_inventory"})
+ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer", "policy_file", "authority_inventory",
+                            "review_only"})
 
 
 #: The steps a route's landing gate runs on this host (`gate.GateRunner`), each one that no CI run can
@@ -1007,6 +1008,14 @@ class Route(TypedDict):
     policy_file: NotRequired[RelativePath]
     #: Optional authority export kept alongside the target's own code and read at its base.
     authority_inventory: NotRequired[RelativePath]
+    #: The repository is checked out and its pull requests may be reviewed through the review list,
+    #: but no item targeting it is admitted or drafted (`drafted`).
+    review_only: NotRequired[bool]
+
+
+def drafted(routes: Mapping[str, Route]) -> list[str]:
+    """The routed repositories an item may target: every route but a `review_only` one."""
+    return [repo for repo, route in routes.items() if not route.get("review_only")]
 
 
 @with_config(CLOSED)
