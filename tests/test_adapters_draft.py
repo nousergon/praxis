@@ -56,10 +56,10 @@ def test_a_draft_missing_a_named_test_is_red_before_the_landing_gate_runs(
     p["specification"]["acceptance"] = ["Done when test_example_value_is_new passes."]
     gates: list[str] = []
 
-    def gate(route: dict[str, Any], base: str, head: str, tree: Path,
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
              regenerated: Path | None = None) -> GatePassed:
         gates.append(head)
-        return _no_gate(route, base, head, tree)
+        return _no_gate(repo, route, base, head, tree)
 
     monkeypatch.setattr(adapter, "gate", gate)
     result = adapter.invoke("draft", p)
@@ -98,10 +98,10 @@ def test_a_draft_that_defines_every_named_test_reaches_the_landing_gate(
             f"if {defined_at == 'draft'!r} or 'gate is red on them' in prompt else None")
     gates: list[str] = []
 
-    def gate(route: dict[str, Any], base: str, head: str, tree: Path,
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
              regenerated: Path | None = None) -> GatePassed:
         gates.append(head)
-        return _no_gate(route, base, head, tree)
+        return _no_gate(repo, route, base, head, tree)
 
     monkeypatch.setattr(adapter, "gate", gate)
     result = adapter.invoke("draft", p)
@@ -1127,7 +1127,7 @@ def test_drafter_deadline_is_counted_on_every_session(
     tree = Path(adapter.config["worktrees"]) / p["claim"]
     gates: list[str] = []
 
-    def gate(_route: dict[str, Any], _base: str, _head: str, tree: Path,
+    def gate(_repo: str, _route: dict[str, Any], _base: str, _head: str, tree: Path,
              regenerated: Path | None = None) -> tuple[CommandFailed, tuple[str, str]]:
         gates.append((tree / "example.txt").read_text())
         return CommandFailed("gate", 1, "tests red"), ("verdict_missing", "exit 1")

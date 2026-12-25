@@ -65,7 +65,7 @@ class _StubCreditClient(CreditClient):
         return self._handler(messages)
 
 
-def no_gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path,
+def no_gate(_repo: str, _route: dict[str, Any], _base: str, _head: str, _tree: Path,
             regenerated: Path | None = None) -> GatePassed:
     return GatePassed(outcome="green", steps=["tests"])
 
@@ -255,6 +255,7 @@ def repository(tmp_path: Path) -> Repository:
         "budget_command": [sys.executable, "-c", 'print(\'{"allowed": true}\')'],
         "timeout_seconds": 20, "step_seconds": 600,
         "trace_spool": str(tmp_path / "traces"),
+        "gate_runs_spool": str(tmp_path / "gate-runs"),
         "github": {"login": OWN},
         "policy_command": [sys.executable, "-c",
                            "import json,sys; p=json.load(sys.stdin); "

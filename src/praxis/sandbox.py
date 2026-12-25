@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -521,7 +522,10 @@ def _count(value: object) -> int | None:
 
 
 def spool(record: RunRecord, directory: Path) -> Path:
-    """Atomically publish a complete JSON file to the caller's spool directory."""
+    """Atomically publish a complete JSON file to the caller's spool directory, never over one
+    already there: the first record of a run id wins, as in the store (`INSERT`), so a step that
+    writes a killed gate's row after the gate wrote its own (`adapters.GitAdapters.killed_gate`)
+    gets FileExistsError and the gate's row stands. `link(2)` is the no-clobber publish."""
     if re.fullmatch(r"[a-zA-Z0-9_-]+", record.run_id) is None:
         raise ValueError("run_id is not a spool filename")
     directory.mkdir(parents=True, exist_ok=True)
@@ -531,7 +535,7 @@ def spool(record: RunRecord, directory: Path) -> Path:
     try:
         with pending.open("x") as stream:
             stream.write(body)
-        pending.replace(path)
+        os.link(pending, path)
     finally:
         pending.unlink(missing_ok=True)
     return path
