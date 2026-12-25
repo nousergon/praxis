@@ -328,17 +328,6 @@ def junit_failed(report: Path) -> bool:
                               "gate_step_failed", step="tests") from exc
 
 
-def run_gate_step(
-    argv: list[str], *, timeout: int, cwd: str | None, env: dict[str, str]
-) -> tuple[subprocess.CompletedProcess[str], int | None, int | None]:
-    """Run one gate step between reads of the current cgroup's oom_kill counter."""
-    before = oom_kill_count()
-    result = subprocess.run(
-        argv, capture_output=True, text=True, timeout=timeout, check=False, cwd=cwd, env=env
-    )
-    return result, before, oom_kill_count()
-
-
 def passed(steps: list[str], properties: Json | None = None, tests: Sequence[str] = (),
            checks: Sequence[str] = ()) -> Json:
     """Pure. A green gate document (praxis `records.GatePassed`), with the test modules it ran green and
