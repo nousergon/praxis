@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import signal
+import subprocess
 import sys
 import traceback
 import urllib.error
@@ -14,7 +15,7 @@ from collections.abc import Callable, Collection, Generator, Mapping, MutableMap
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from time import monotonic, time
-from typing import Protocol, TypeVar, cast
+from typing import Any, Protocol, TypeVar, cast
 
 from nousergon_lib.github_app import CredentialError
 from pydantic import ValidationError
@@ -108,11 +109,12 @@ class RouteUnavailable(RunnerUnavailable):
 
 def provider_unavailable(status: int) -> bool:
     """Deterministic: whether a model route's HTTP answer is the provider's (or router's) own
-    failure to serve the call, a server error (5xx) or a rate limit (429), so it says nothing about
-    the draft. Spent credit, which a caller names first (`CreditClosed`), is not one; any other 4xx
-    is the request's. The one decision every chat and credit transport raises `RouteUnavailable` by
+    failure to serve the call, a server error (5xx), a rate limit (429) or a refusal of Praxis's own
+    key (401, 403; it was rotated or lost its access), so it says nothing about the draft. Spent
+    credit, which a caller names first (`CreditClosed`), is not one; any other 4xx is the request's.
+    The one decision every chat and credit transport raises `RouteUnavailable` by
     (2026-12-24: a provider 503 mid-draft parked the item as needs_fix)."""
-    return status == 429 or 500 <= status <= 599
+    return status in (401, 403, 429) or 500 <= status <= 599
 
 
 #: The longest refusal message a failure summary forwards.
@@ -370,6 +372,12 @@ def helper_program(value: str, path: str | None = None) -> Path | None:
     return Path(found) if found else None
 
 
+def kill_group(proc: subprocess.Popen[Any]) -> None:
+    """SIGKILL the process group `proc` leads (`command` starts each child in its own session)."""
+    with suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
 def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:
     """The allow-listed parent environment plus the named extra variables, for a step's child process.
     Git never prompts: a credential it cannot get fails the command instead of waiting on a terminal."""
@@ -428,9 +436,9 @@ def runner_fault(exc: BaseException) -> bool:
     URLError is the model call's, never the runner's; a GitHub validation or permission refusal is
     the request's. A model route the router could not resolve, that could not be reached at all
     (`RouteUnavailable`, raised at the transport, `credit.read`), or whose provider answered with a
-    server error or a rate limit (`provider_unavailable`), is the runner's, as is any other
-    `RunnerUnavailable`. So is a landing gate that could not run for a host or network fault
-    (`records.HOST_FAULT_GATE_CODES`: the package index unreachable), by the gate's typed reason
+    server error, a rate limit or a refusal of the key (`provider_unavailable`), is the runner's, as
+    is any other `RunnerUnavailable`. So is a landing gate that could not run for a host or network
+    fault (`records.HOST_FAULT_GATE_CODES`: the package index unreachable), by the gate's typed reason
     code. Decided by where it failed, never by model text."""
     if github_outage(exc) is not None or isinstance(exc, RunnerUnavailable):
         return True

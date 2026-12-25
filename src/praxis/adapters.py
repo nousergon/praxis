@@ -4,11 +4,11 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -30,9 +30,9 @@ from pydantic import ValidationError
 
 from praxis import github, sandbox
 from praxis.chat import MAX_BODY_BYTES, ChatClient, Router, router_key
-from praxis.credit import CreditClient, CreditClosed
+from praxis.credit import CreditClient, CreditClosed, PaymentRefused
 from praxis.credit_tools import CALL_BACKSTOP, DEADLINE, GateBusy, SpendShareClosed, StepTimes
-from praxis.gate import run_record
+from praxis.gate import declared_checks, run_record
 from praxis.github import (
     API,
     ask_person,
@@ -82,6 +82,7 @@ from praxis.process import (
     gate_run_fields,
     github_outage,
     helper_program,
+    kill_group,
     locked,
     masked,
     refusal_name,
@@ -435,12 +436,6 @@ def started_run(proc: subprocess.Popen[bytes], text: bytes, limit: float,
     return b"".join(out), b"".join(err)
 
 
-def kill_group(proc: subprocess.Popen[Any]) -> None:
-    """SIGKILL the process group `proc` leads (`command` starts each child in its own session)."""
-    with suppress(ProcessLookupError):
-        os.killpg(proc.pid, signal.SIGKILL)
-
-
 #: A child that ends well inside this many seconds is not logged: a draft runs dozens of
 #: millisecond Git reads, and none of them can explain where a step's time went.
 QUIET_SECONDS = 1.0
@@ -694,7 +689,8 @@ RUBRIC = ("\n" + reviewer_rubric(review_rubric.render()) + "\n\nGive a finding o
           "the pass/fail rule above; when there is none, the verdict is pass and any notes go in the "
           "reason. A finding is one concrete defect: the file and line where it is, the input or state "
           "that triggers it and the wrong result it gives; a point you checked and found correct is not "
-          "a finding.\n")
+          "a finding. Check each one against the diff before you answer, and leave out any you no longer "
+          "hold or can only suspect.\n")
 
 
 def no_change_line(answer: str) -> tuple[str, str]:
@@ -919,6 +915,25 @@ def red_detail(exc: CommandFailed, verdict: GateVerdict | tuple[GateRefusal, str
     return f"{exc} | {refused} | stdout: {tail}" if tail else f"{exc} | {refused}"
 
 
+def issue_checks(payload: dict[str, Any]) -> list[str]:
+    """Pure. The issue's checks the landing gate runs on a draft of it (`declared_checks`); none for a done
+    claim, which changes nothing to check."""
+    declared: object = payload["specification"].get("checks")
+    if _is_dict(payload.get("found_done")) or not _is_list(declared):
+        return []
+    return [check for check in declared if isinstance(check, str) and declared_checks([check])]
+
+
+def gate_facts(tests: Sequence[str], checks: Sequence[str]) -> str:
+    """Pure. What the landing gate already proved at the head under review, for a reviewer that cannot
+    run it: the static checks and test modules its green document names, never one it did not run; ""
+    when it ran none. 2026-12-24: five review rounds of the thirteen items that used up theirs were a
+    guess that ruff or the type checker would refuse code both had passed."""
+    ran = [*checks, *([f"every test in {', '.join(tests)}"] if tests else [])]
+    return ("Praxis's landing gate ran these on this change and each one passed: " + "; ".join(ran) +
+            ". A finding never says that one of them would fail.\n") if ran else ""
+
+
 def gate_line(check: list[str], base: str) -> str:
     """The route's gate as the drafter is told it: each absolute path reduced to its file name, so
     the prompt names the command and never where the operator installed it."""
@@ -1003,13 +1018,14 @@ class GitAdapters:
         self.regenerated: dict[str, dict[str, bytes]] = {}
         #: The test modules the draft's last green gate ran green (`draft_checks`), for its review.
         self.gated_tests: list[str] = []
+        #: The static checks it ran green (`records.GatePassed.checks`), and those of each green tree.
+        self.gated_checks: list[str] = []
+        self.proved: dict[str, list[str]] = {}
         #: The refusal code of the gate run `draft_checks` last returned, if its document proved none.
         self.gate_refusal: GateRefusal | None = None
         self.gate_reason_code: GateReasonCode | None = None
         #: The GitHub transport, built from the operator's config on first use; a test replaces it.
         self.github: GitHubTransport | None = None
-        #: The reader of Praxis's router credential by name (`chat.router_key`); a test replaces it.
-        self.router_key: Callable[[str], str | None] = router_key
 
     def command(self, argv: list[str], cwd: Path, text: str = "", *,
                 environment: dict[str, str] | None = None, timeout: float | None = None,
@@ -1124,9 +1140,11 @@ class GitAdapters:
         if not _is_dict(route):
             raise RouteUnavailable("router could not resolve the chat target: not an object")
         raw_left = (payload or {}).get("spend_left_usd")
-        left = raw_left.get(name) if _is_dict(raw_left) else None
+        left = (math.inf if spec["meter"] == "prepaid"
+                else raw_left.get(name) if _is_dict(raw_left) else None)
         at = None if not _is_dict(settings) else Router(
-            settings["base_url"], lambda: self.router_key(settings["credential_secret"]))
+            settings["base_url"],
+            lambda: router_key(settings["credential_secret"], settings["base_url"]))
         return ChatClient(route, provider=spec["provider"], source=source, family=family,
                           max_tokens=spec["max_tokens"], timeout=self.timeout, emit=emit,
                           left_usd=left, thinking=level, deadline=deadline, router=at)
@@ -1141,10 +1159,14 @@ class GitAdapters:
             at = len(argv) - (argv[-1:] == ["-"])
             argv[at:at] = ["--output-schema", REVIEW_SCHEMA]
         argv += [prompt] if spec["prompt"] == "arg" else []
+        # `records._router_keys` refuses the field without a configured router.
+        environment = {variable: router_key(credential, self.config["router"]["base_url"])
+                       for variable, credential in spec.get("router_key_env", {}).items()}
         emit = Spool(Path(self.config["trace_spool"])).emit
         with receipt(emit, run_id=payload.get("run_id", payload["claim"]), source="praxis-" + name,
                      family=spec["family"], step=step, granularity="cli-session", model=None) as event:
-            output = self.command(argv, tree, "" if spec["prompt"] == "arg" else prompt, timeout=timeout)
+            output = self.command(argv, tree, "" if spec["prompt"] == "arg" else prompt,
+                                  environment=environment, timeout=timeout)
             try:
                 rows = cli_rows(output, spec["output"])
             except ValueError:
@@ -1297,9 +1319,11 @@ class GitAdapters:
 
     def gate(self, repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
              report: Path | None = None, reproduce: Sequence[str] = (), regenerated: Path | None = None,
+             declared: Sequence[str] = (),
              ) -> tuple[CommandFailed, GateVerdict | tuple[GateRefusal, str]] | GatePassed:
         """The route's landing gate on `head`, the one command the drafter, the check step and a
-        review's reproduction (`reproduce`: only those pytest nodes, `--reproduce` each) run, judged
+        review's reproduction (`reproduce`: only those pytest nodes, `--reproduce` each) run, with the
+        issue's own checks (`declared`, `gate.declared_checks` picks what it runs), judged
         by its exit status AND its stdout document (`gate_document`), which must agree. The green
         document only for exit 0 with a green document. Exit 1 is red: the failure and its red document,
         or why the document was refused, by reason code (it stays red). Anything else raises
@@ -1315,6 +1339,7 @@ class GitAdapters:
         argv = [str(a).replace("{head}", head).replace("{base}", base)
                 .replace("{report_log}", str(report) if report else os.devnull) for a in route["check"]]
         argv += [argument for node in reproduce for argument in ("--reproduce", node)]
+        argv += [f"--declared={check}" for check in declared]
         watch = GateWatch()
         try:
             output = self.command(argv, tree, timeout=self.timeout, deadline=self.deadline,
@@ -1414,14 +1439,15 @@ class GitAdapters:
         red, its first line naming the red checks, then the gate's masked output for the drafter.
         One run per distinct tree: a finish after a green run_checks reuses its verdict. A red
         document refused by reason code leaves that code in `gate_refusal`; a green one leaves the
-        test modules it ran green in `gated_tests` and the generated files the run regenerated in
-        `regenerated`, for `regenerate`."""
+        test modules and static checks it ran green in `gated_tests` and `gated_checks`, and the
+        generated files the run regenerated in `regenerated`, for `regenerate`."""
         self.commit_draft(tree, base, payload, route)
         key = self.git(tree, "rev-parse", "HEAD^{tree}")
         # Base and route are the step's own, so the tree names the verdict; a reuse is counted.
         self.times.checks_reused += key in self.verdicts
         if key not in self.verdicts and not payload.get("job"):
-            required = named_tests(payload["specification"].get("acceptance") or [])
+            required = named_tests(payload["specification"].get("acceptance") or [],
+                                   payload["specification"].get("checks") or [])
             if required:
                 try:
                     definitions = self.git(tree, "grep", "-h", "-o", "-E",
@@ -1434,15 +1460,16 @@ class GitAdapters:
                 if missing := [name for name in required if name not in defined]:
                     self.verdicts[key] = (
                         f"named tests missing: {', '.join(missing)}\n"
-                        "Add each test the issue's Acceptance names as a def in a test file.",
+                        "Add each test the issue's Acceptance or Checks name as a def in a test file.",
                         None, None, [])
         if key not in self.verdicts:
             try:
                 with tempfile.TemporaryDirectory() as scratch:
                     red = self.gate(payload["repo"], route, base, self.git(tree, "rev-parse", "HEAD"), tree,
-                                    regenerated=Path(scratch))
+                                    regenerated=Path(scratch), declared=issue_checks(payload))
                     if isinstance(red, GatePassed):
                         self.regenerated[key] = self.tracked_files(tree, Path(scratch))
+                        self.proved[key] = red.checks
                 self.verdicts[key] = (
                     ("", None, None, red.tests) if isinstance(red, GatePassed) else
                     (f"{red_detail(*red)}\n{masked(red[0].output)[-RED_CHARS:]}\n{red[0].detail}",
@@ -1454,6 +1481,7 @@ class GitAdapters:
                 self.verdicts[key] = (str(exc), None, exc.reason_code, [])
                 self.unstarted.add(key)
         red, self.gate_refusal, self.gate_reason_code, self.gated_tests = self.verdicts[key]
+        self.gated_checks = self.proved.get(key, [])
         self.gate_unstarted = key in self.unstarted
         return red
 
@@ -1805,7 +1833,7 @@ class GitAdapters:
         # A listed file left unchanged reached here only with the drafter's reason: the reviewer judges it.
         stated, _ = untouched(answer, files, self.changed_paths(tree, base))
         return {"head": head, "base": base, "branch": branch, "target": target, "family": family,
-                "gated_tests": self.gated_tests, "rubric": rubric,
+                "gated_tests": self.gated_tests, "gated_checks": self.gated_checks, "rubric": rubric,
                 **({"untouched": stated} if stated else {})}
 
     def done_evidence(self, tree: Path, base: str, claim: DoneClaim) -> tuple[dict[str, Any], str]:
@@ -1969,6 +1997,8 @@ class GitAdapters:
                   "Schema, naming the exact head; give each finding the changed lines it concerns as "
                   "locations, what triggers it and the wrong result: "
                   + json.dumps(VERDICT_TOOL["input_schema"], separators=(",", ":")) + " ")
+        ran = ([entry for entry in given if isinstance(entry, str)] if _is_list(
+            given := cast(object, payload.get(key))) else [] for key in ("gated_tests", "gated_checks"))
         prompt = (FOUND_DONE_REVIEW + answer + f"\nHead: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\n"
                   f"Claim: {json.dumps(found)}\n" if found else
@@ -1980,6 +2010,7 @@ class GitAdapters:
                   RUBRIC + "Answer unclear only when the issue does not say what to change.\n"
                   f"Head: {payload['head']}\nBase: {base}\n"
                   f"Specification: {json.dumps(payload['specification'])}\n"
+                  + gate_facts(*ran)
                   + (UNTOUCHED_REVIEW + json.dumps(left) + "\n" if _is_dict(left := payload.get("untouched"))
                      and left else "") + f"Diff:\n{diff}")
         if why := self.unreadable(name, payload["specification"], prompt):
@@ -2021,8 +2052,9 @@ class GitAdapters:
                 case "cli":
                     reply, usage = self.native_call(name, tree, prompt, payload, "review")
                 case "chat":
-                    result = self.client(name, payload).send([{"role": "user", "content": prompt}],
-                                                             run_id=run_id, step="review")
+                    chat = cast(ChatClient, self.client(name, payload))
+                    result = chat.send([{"role": "user", "content": prompt}], run_id=run_id,
+                                       step="review", answer_with=VERDICT_TOOL)
                     reply, usage, model = result, result["usage"], result["model"]
                 case "credit":
                     api = self.client(name)
@@ -2037,6 +2069,10 @@ class GitAdapters:
         except RouteUnavailable as exc:
             # The runner's, never the draft's: the next reviewer is asked (`run.Runner.review`).
             return Refused(code="route_unavailable", detail=failure_tail(str(exc))), usage, model
+        except PaymentRefused as exc:
+            # Refused for payment, as a draft's call is (`draft`): the reviewer lane's budget stop,
+            # never a fault; the next reviewer is asked (`run.Runner.review`).
+            return Refused(code="credit_closed", detail=failure_tail(str(exc))), usage, model
         except CommandFailed as exc:
             # A reviewer whose command failed yields no verdict; the next one is asked.
             return Refused(code="command_failed", detail=failure_tail(str(exc))), usage, model
@@ -2173,7 +2209,8 @@ class GitAdapters:
         with tempfile.TemporaryDirectory() as scratch:
             report = Path(scratch) / "report-log.jsonl"
             try:
-                gated = self.gate(payload["repo"], self.route(payload)[0], since, head, tree, report=report)
+                gated = self.gate(payload["repo"], self.route(payload)[0], since, head, tree, report=report,
+                                  declared=issue_checks(payload))
             except GateNotStarted as exc:
                 return {"head": payload["head"], "passed": False, "reason_code": "gate_could_not_run",
                         "detail": str(exc), "measures": measures,
@@ -2403,6 +2440,11 @@ class GitAdapters:
             match meter_kind:
                 case "pace":
                     continue
+                case "prepaid":
+                    try:
+                        self.client(name)
+                    except Exception as exc:  # noqa: BLE001 - recorded as a refusal, never headroom.
+                        result.setdefault("unavailable", {})[name] = refusal_name(exc)
                 case "credit":
                     try:
                         client = self.client(name)

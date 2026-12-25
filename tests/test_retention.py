@@ -426,6 +426,60 @@ def test_checkout_git_objects_are_compacted(tmp_path: Path, ledger: Ledger) -> N
     assert "checkout_gcs" not in again["removed"] and tree.is_dir()
 
 
+def _fake_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> Path:
+    """A real checkout, then a fake `git` first on `PATH` for the compaction that follows."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    git(checkout, "init", "-q")
+    fakes = tmp_path / "bin"
+    fakes.mkdir()
+    (fakes / "git").write_text("#!/bin/sh\n" + script)
+    (fakes / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fakes}{os.pathsep}{os.environ['PATH']}")
+    return checkout
+
+
+def _running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:  # a killed orphan that an init which does not reap leaves behind is a zombie, not running
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def test_a_timed_out_git_gc_leaves_no_child_process_running(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A timeout that killed only `git` left the `git repack` it spawned running after the checkout
+    lock was released, so a worker fetch could write a pack under it: the whole group is killed."""
+    pidfile = tmp_path / "child.pid"
+    checkout = _fake_git(tmp_path, monkeypatch, f"sleep 60 &\necho $! > {pidfile}\nsleep 60\n")
+    passed = retention.Sweep()
+    retention.compact(passed, [checkout], day="2026-12-01", max_age_days=7, timeout=1)
+    assert any("TimeoutExpired" in error for error in passed.errors), passed.errors
+    pid = int(pidfile.read_text())
+    deadline = time.monotonic() + 5
+    while _running(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _running(pid)
+
+
+def test_a_failed_git_gc_is_not_run_again_the_same_sweep_day(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed gc wrote no day stamp, so every idle tick ran it again and held the checkout lock
+    the worker slots wait on: it is attempted once a sweep day, whatever its outcome."""
+    calls = tmp_path / "git.calls"
+    checkout = _fake_git(tmp_path, monkeypatch, f"echo \"$*\" >> {calls}\nexit 1\n")
+    sweeps = [retention.Sweep() for _ in range(3)]
+    for passed, day in zip(sweeps, ("2026-12-01", "2026-12-01", "2026-12-02"), strict=True):
+        retention.compact(passed, [checkout], day=day, max_age_days=7)
+    assert len(calls.read_text().splitlines()) == 2
+    assert any("exit 1" in error for error in sweeps[0].errors), sweeps[0].errors
+    assert all("checkout_gcs" not in passed.removed for passed in sweeps)
+
+
 def test_a_killed_clones_staging_and_old_cycle_reports_are_removed(tmp_path: Path, ledger: Ledger) -> None:
     """A clone killed before its rename leaves its staging directory beside the checkouts, and each
     worker process leaves its cycle report; both are removed past the configured age, while a

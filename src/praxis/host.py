@@ -336,7 +336,7 @@ class Step:
 def gate_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
     regenerated = os.environ.get(REGENERATED)
     return judge(gate_host(config, args.repo), args.base, args.reproduce,
-                 Path(regenerated) if regenerated else None, os.environ.get(GATE_RUN_ID))
+                 Path(regenerated) if regenerated else None, os.environ.get(GATE_RUN_ID), args.declared)
 
 
 @dataclass(frozen=True)
@@ -405,7 +405,9 @@ def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, 
     moment, store = cast(Tick, args.tick), S3(config["region"])
     conditions = declared_conditions(config.get("signals", {}))
     budget = config.get("signals", {}).get("budget")
-    expected_meters: set[str] = {"draft", "review", *budget["lines"]} if budget is not None else set()
+    expected_meters: set[str] = set()
+    if budget is not None:
+        expected_meters = {"draft", *budget["lines"], *(["review"] if "credit" in budget else [])}
     return metrics.tick(measured, conditions, moment.ledger, store.write, alert_transport(),
                         meters=meters(config, moment.now)["models"], expected_meters=expected_meters,
                         reports={**moment.reports, "gate_runs": {"quarantined": quarantined(config)}},
@@ -463,7 +465,8 @@ STEPS: dict[str, Step] = {
     "close": Step("close_command", "host", close_step, help="close one tracker issue found done (stdin)"),
     "gate": Step("check", "route", gate_step, ("--repo", "{repo}", "--base", "{base}"),
                  help="the route's landing gate on the draft worktree (cwd)", status=exit_status,
-                 options=(("--reproduce", "only run this pytest node, for a review finding; repeatable"),)),
+                 options=(("--reproduce", "only run this pytest node, for a review finding; repeatable"),
+                          ("--declared", "one check the issue declares, run when it is static; repeatable"))),
     "budget": Step("budget_command", "host", budget_step,
                    help="every budget meter the runner reads (the budget adapter's hook)"),
     "alert_intake": Step("alert_intake", "tick", alert_intake_step),
@@ -1030,7 +1033,7 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
         settings = intake_config(config, classify)
         listing = watch.read_listing(config) if watch else None  # before intake: what arrives later is new
         counts = intake.intake(settings, ledger, tracker_transport(config), environment=environment(config))
-        flight = ledger.in_flight()
+        flight = ledger.in_flight(settings.tracker_key)
         # Runs ended with no ending record (the write failed in every slot's pass, or no slot passed):
         # serve writes them itself, with no slot to wake, and stays off rest until none is left
         # (`at_rest`), so each idle tick retries them; counted in `in_flight`'s one statement.

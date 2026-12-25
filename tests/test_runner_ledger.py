@@ -887,9 +887,9 @@ def test_a_pull_request_waiting_on_merge_is_never_requeued_or_readmitted(ledger:
     assert row["stage"] == "needs_fix" and row["reason"] == why
 
 
-def waiting(ledger: Ledger, number: int = 1, pull: int = 7) -> Claim:
-    """Carry one item to `pending_merge` with a pull request recorded."""
-    ledger.admit(issue(number))
+def waiting(ledger: Ledger, number: int = 1, pull: int = 7, *, key: str = "example/project") -> Claim:
+    """Carry one item of tracker `key` to `pending_merge` with a pull request recorded."""
+    ledger.admit(replace(issue(number), repo=key, target_repo="example/project"))
     claim = _must_claim(ledger)
     head = "a" * 40
     ledger.advance(claim, "drafted", head=head)

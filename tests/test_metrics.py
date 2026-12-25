@@ -422,6 +422,21 @@ def test_files_busy_names_each_waiting_item_its_blocker_and_the_blockers_age(led
     assert ledger.hold_busy() == 0 and ledger.get("example/project", 2)["hold"] == {}
 
 
+def test_a_former_trackers_open_pull_request_neither_holds_files_nor_is_in_flight(ledger: Ledger) -> None:
+    """Every count leaves out a row admitted under a former tracker, but the busy-file rule did not: one
+    left in flight by an old pull request held each ready item over its files behind a row that nothing
+    moves, while the queue read as empty."""
+    old = replace(issue(1, files=[], priority=1), repo="former", target_repo="example/project")
+    ledger.admit(old)
+    ledger.advance(_must_claim(ledger), "drafted", head="a" * 40)
+    ledger.admit(replace(issue(2, files=["src/new.py"], priority=2), repo="tracker",
+                         target_repo="example/project"))
+    assert ledger.in_flight("former")["working"] == 1 and ledger.in_flight("tracker")["working"] == 0
+    assert ledger.hold_busy() == 0
+    claim = ledger.claim(60, tracker_key="tracker")
+    assert claim is not None and claim.issue == 2
+
+
 def test_an_item_whose_only_overlap_is_a_required_base_file_is_claimed(ledger: Ledger) -> None:
     """A read-only base file (`Issue.inputs`) is never written, so an item in flight that writes it
     does not block an item that only reads it, nor the other way round."""
