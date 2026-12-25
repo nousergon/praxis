@@ -36,6 +36,7 @@ from praxis.github import (
     comment_once,
     commit_messages,
     http_transport,
+    issue_comments,
     read_issue,
     read_pull,
 )
@@ -1648,6 +1649,11 @@ class Runner:
         read = read_pull(transport, repo, pull)
         if why := review_request.moved(read, head):
             return self.end_request(claim, "cancelled", why)
+        # A verdict already on the pull request for this head (an earlier reviewer's, or this
+        # request's own retry after a lost answer) answers it: one comments read per claim, never
+        # per idle tick, and no model call.
+        if review_request.answered(issue_comments(transport, repo, pull), head):
+            return self.end_request(claim, "cancelled", "already_answered")
         _, branch, source = review_request.head_of(read)
         if source != repo:
             return self.end_request(claim, "refused", "fork_pull_request")

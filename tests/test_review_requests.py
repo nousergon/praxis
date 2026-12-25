@@ -51,6 +51,8 @@ class GitHub:
         self.calls: list[tuple[str, str]] = []
         self.posted: list[str] = []
         self.comments: list[dict[str, Any]] = []
+        #: The comments already on pull request 7.
+        self.pull_comments: list[dict[str, Any]] = []
         #: Run on the second read of the pull request (the fresh check before posting).
         self.before_post: Any = None
         self.reads = 0
@@ -64,7 +66,7 @@ class GitHub:
         if "/commits" in path:
             return [{"commit": {"message": m}} for m in self.messages]
         if path.startswith(f"/repos/{REPO}/issues/7/comments"):
-            return []
+            return self.pull_comments
         if "/issues/5/comments" in path:
             return self.comments
         if path == "/repos/example/tracker/issues/5":
@@ -278,3 +280,21 @@ def test_a_runner_fault_puts_the_request_back_to_wait_and_holds_the_lane(ledger:
     row = request_row(ledger)
     assert row["stage"] == "pending" and row["reason"].startswith("review request held: ")
     assert ledger.waiting_requests() == 1
+
+
+@pytest.mark.parametrize("word", ["PASS", "FAIL"])
+def test_already_answered_cancels_without_a_review(ledger: Ledger, word: str) -> None:
+    """A verdict already on the pull request for the request's head, from any author (the laptop
+    loop's past verdict, or Praxis's own retry after a lost answer), answers it: the request is
+    cancelled `already_answered` before any budget read, checkout or review, and nothing is posted.
+    A verdict for another head does not answer it."""
+    github, adapters = GitHub(), Adapters()
+    github.pull_comments = [{"body": f"{word} at head {MOVED}\n\nolder head"},
+                            {"body": f"{word} at head {HEAD}\n\nReviewer family: openai"}]
+    admit(ledger, comment(11, f"CODEX REVIEW READY {REPO}#7 r1 {HEAD}"))
+    assert runner(ledger, adapters, github, ["codex"]).once() == "review_cancelled"
+    row = request_row(ledger)
+    assert (row["stage"], row["reason"]) == ("cancelled", "already_answered")
+    assert github.posted == [] and set(adapters.steps) <= {"release"}
+    assert not review_request.answered([{"body": f"{word} at head {MOVED}"}], HEAD)
+    assert not review_request.answered([{"body": f"See: {word} at head {HEAD}"}], HEAD)

@@ -33,9 +33,11 @@ TRAILER = re.compile(r"(?im)^co-authored-by:[ \t]*(.+?)[ \t]*$")
 #: no configured mapping names exactly one family for its commits' co-authors and its branch;
 #: `no_cross_family_reviewer`: no configured reviewer of another family may see it;
 #: `same_family_reviewer`: the verdict came from the writer's own family; `head_moved` and
-#: `pull_closed` cancel it.
+#: `pull_closed` cancel it, as does `already_answered`: the pull request already carries a verdict for
+#: that head (`answered`), from Praxis's own earlier attempt or from any other reviewer.
 RequestReason = Literal["repository_unrouted", "fork_pull_request", "writer_family_unknown",
-                        "no_cross_family_reviewer", "same_family_reviewer", "head_moved", "pull_closed"]
+                        "no_cross_family_reviewer", "same_family_reviewer", "head_moved", "pull_closed",
+                        "already_answered"]
 #: The first line a verdict comment starts with, per review verdict: only a pass is a PASS.
 VERDICT_WORDS: Mapping[str, str] = {"pass": "PASS", "findings": "FAIL", "unclear": "FAIL"}
 
@@ -112,6 +114,13 @@ def moved(pull: Mapping[str, Any], head: str) -> RequestReason | None:
     if pull.get("state") != "open":
         return "pull_closed"
     return "head_moved" if head_of(pull)[0] != head else None
+
+
+def answered(comments: Sequence[Mapping[str, Any]], head: str) -> bool:
+    """Pure. Whether any comment, from any author, already gives a verdict at `head`: its first line
+    is `PASS at head <head>` or `FAIL at head <head>`, the line `verdict_comment` writes."""
+    lines = {f"{word} at head {head}" for word in set(VERDICT_WORDS.values())}
+    return any(str(c.get("body") or "").partition("\n")[0].strip() in lines for c in comments)
 
 
 def verdict_comment(review: Mapping[str, Any], head: str, *, round_: int, writer: str) -> str:

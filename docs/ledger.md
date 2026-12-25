@@ -285,7 +285,10 @@ ledger pass. The intake report carries `review requests admitted` and `review re
 
 Each slot's pass first claims the oldest waiting request (`Runner.request`; a claimed one whose
 lease ran out counts as waiting) before any item. It reads the pull request: closed or at another
-head cancels it (`pull_closed`, `head_moved`); a head in another repository refuses it
+head cancels it (`pull_closed`, `head_moved`), as does a comment already on the pull request,
+from any author, whose first line is `PASS at head <head>` or `FAIL at head <head>` for the
+request's head (`already_answered`: a past reviewer's verdict, or Praxis's own retry after a lost
+answer; one comments read per claim, never per idle tick); a head in another repository refuses it
 (`fork_pull_request`). The writer's family is every commit's co-authors and the branch prefix,
 mapped by configuration; anything but exactly one family refuses it (`writer_family_unknown`). The
 reviewers are the configured review order's rows of another family that see the request's
