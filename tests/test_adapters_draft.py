@@ -207,7 +207,7 @@ def test_a_draft_leaving_a_listed_file_untouched_without_a_reason_is_refused_bef
     result = adapter.invoke("draft", p)
     assert (result["pushed"], result["reason"]) == (False, (
         "untouched_files: finish every listed file or say why it is untouched: 2 listed file(s) "
-        "unfinished with no stated reason: old.py, keep.txt"))
+        "unchanged with no stated reason: old.py, keep.txt"))
     assert code(result["reason"]) == "untouched_files"
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
@@ -223,21 +223,38 @@ def test_a_deletion_counts_and_a_stated_reason_rides_the_draft_to_review(reposit
     assert "old.py" not in git(repo, "ls-tree", "--name-only", result["head"]).split()
 
 
-def test_a_diff_that_misses_an_acceptance_line_is_refused(repository: Repository) -> None:
+@pytest.mark.parametrize("why", [{}, {"old.py": "it is still imported"}])
+def test_a_draft_keeping_a_file_marked_delete_is_refused_whatever_reason_it_states(
+    repository: Repository, why: dict[str, str],
+) -> None:
     """2026-12-25: an item closed as landed while the files its issue asked to delete were still
-    there. Editing a listed file the acceptance says to delete does not finish it, so the draft is
-    refused before any push, as an untouched one is."""
+    there. A file the issue marks `(delete)` (`records.Issue.deleted`) is finished only once deleted:
+    editing it, or stating a reason in `untouched`, does not excuse it, since a review-free item has
+    no reviewer to judge the reason. The draft is refused before any push."""
     adapter, repo, remote = repository
     p = with_old_module(repo)
-    p["specification"]["acceptance"] = ["- `old.py` is deleted\n- `example.txt` reads after"]
+    p["specification"]["deleted"] = ["old.py"]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after'); "
+        "Path('old.py').write_text('x = 2\\n')",
+        leaving({"keep.txt": "it already holds the new value", **why}))
+    result = adapter.invoke("draft", p)
+    assert (result["pushed"], result["reason"]) == (False, (
+        "untouched_files: delete every file the issue marks (delete): 1 file(s) still present: old.py"))
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+def test_acceptance_prose_about_a_file_never_refuses_a_draft_that_keeps_it(repository: Repository) -> None:
+    """Review of strategy#62: prose read for deletions refused a draft whose acceptance said "Do not
+    delete `old.py`". Only a Files entry marked `(delete)` declares one."""
+    adapter, repo, _ = repository
+    p = with_old_module(repo)
+    p["specification"]["acceptance"] = ["- Do not delete `old.py`\n- `example.txt` reads after"]
     adapter.models["codex"]["draft_argv"] = drafting(
         "from pathlib import Path; Path('example.txt').write_text('after'); "
         "Path('old.py').write_text('x = 2\\n')", leaving({"keep.txt": "it already holds the new value"}))
     result = adapter.invoke("draft", p)
-    assert (result["pushed"], result["reason"]) == (False, (
-        "untouched_files: finish every listed file or say why it is untouched: 1 listed file(s) "
-        "unfinished with no stated reason: old.py"))
-    assert git(remote, "branch", "--list", "praxis/*") == ""
+    assert "reason" not in result and "old.py" in git(repo, "ls-tree", "--name-only", result["head"]).split()
 
 
 def test_a_draft_with_no_declared_files_is_bounded_by_the_route_gate_only(repository: Repository) -> None:

@@ -75,7 +75,7 @@ def test_review_uses_exact_diff_and_records_usage(
     assert body is not None
     prompt = body["messages"][0]["content"]
     assert p["head"] in prompt and "+after" in prompt and "File has the new value" in prompt
-    assert 'unfinished, each with the drafter\'s stated reason' in prompt
+    assert 'unchanged, each with the drafter\'s stated reason' in prompt
     # Each acceptance line is numbered for the verdict to answer by its number.
     assert "1. File has the new value\n" in prompt
     assert '{"keep.txt": "it already holds the new value"}' in prompt

@@ -271,6 +271,10 @@ class Issue:
     #: (`issue_spec.required_base_files`). A writer otherwise reads only `files` and the
     #: repository's instructions (`credit_tools.execute`).
     inputs: Sequence[RelativePath] = ()
+    #: The listed `files` the change removes: the issue's Files entries marked `(delete)`
+    #: (`issue_spec.MARKED`). A draft that keeps one is refused, whatever reason it states
+    #: (`adapters.GitAdapters.surface`).
+    deleted: Sequence[RelativePath] = ()
 
     @classmethod
     def from_refile(cls, repo: str, issue: int, key: str) -> Issue:
@@ -287,6 +291,8 @@ class Issue:
         if not self.inputs:
             # An item with no base inputs keeps the specification it was stored with.
             del values["inputs"]
+        if not self.deleted:
+            del values["deleted"]
         return values
 
     def validate(self) -> Issue:
@@ -300,6 +306,8 @@ def _issue(item: Issue) -> Issue:
         raise ValueError("adoption requires the item's pull number, branch, exact head and author family")
     if "/" not in item.repo and not item.target_repo:
         raise ValueError("short tracker keys require target_repo")
+    if not set(item.deleted) <= set(item.files):
+        raise ValueError("deleted files must be listed files")
     return item
 
 

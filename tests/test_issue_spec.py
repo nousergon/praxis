@@ -12,8 +12,8 @@ DEFAULT_CHECKS = ["gate --base {base}"]
 
 @pytest.mark.parametrize(("acceptance", "expected"), [
     (["Done when `pytest -q tests/test_host_release.py` passes with test_a_slow_start_is_kept "
-      "and tests/test_x.py::test_y passing.\n### Implementation\n- mention test_not_named"],
-     ["test_a_slow_start_is_kept", "test_y"]),
+      "and tests/test_x.py::test_y passing.\n### Implementation\n- add test_z\n## Notes\n- test_not_named"],
+     ["test_a_slow_start_is_kept", "test_y", "test_z"]),
     (["test_x.py tests/test_x.py test_folder/thing.py"], []),
     (["test_first test_second test_first", "Issue context:\ntest_not_named"],
      ["test_first", "test_second"]),
@@ -25,6 +25,30 @@ def test_a_test_file_path_in_the_acceptance_is_not_read_as_a_named_test(
     acceptance: list[str], expected: list[str],
 ) -> None:
     assert issue_spec.named_tests(acceptance) == expected
+
+
+@pytest.mark.parametrize(("acceptance", "expected"), [
+    ("### Done when\n- one\n- two", ["### Done when", "- one", "- two"]),
+    ("- one\n\n**Also**\n\n- two", ["- one", "**Also**", "- two"]),
+    ("- one\n\n### Required base files\n- `src/base.py`", ["- one"]),
+    ("- one\n\n## Notes\n- not accepted", ["- one"]),
+])
+def test_only_a_heading_at_the_acceptance_level_ends_its_lines(acceptance: str, expected: list[str]) -> None:
+    """Review of strategy#62: a leading `### Done when` or a bold label cut the Acceptance to no lines,
+    so its per-line review was skipped. A deeper heading and a bold line are content."""
+    assert issue_spec.acceptance_lines([acceptance]) == expected
+
+
+def test_only_a_files_entry_marked_delete_declares_a_deletion() -> None:
+    """Review of strategy#62: prose read for deletions both refused "Do not delete `old.py`" and
+    missed "`old.py` must be deleted". Only the Files marker declares one."""
+    body = ("## Files\n- `old.py` (delete)\n- `keep.py`\n## Checks\n`pytest`\n"
+            "## Acceptance\nDo not delete `keep.py`.")
+    row = issue_spec.specification(body, 1, tracker_key=TRACKER, target=APP)
+    assert (row.files, list(row.deleted)) == (["old.py", "keep.py"], ["old.py"])
+    form = issue_spec.issue_form(body, APP)
+    assert form["files"] == [{"path": "old.py", "create": False, "delete": True},
+                             {"path": "keep.py", "create": False, "delete": False}]
 
 
 def test_a_test_only_the_checks_name_is_one_the_draft_must_hold() -> None:

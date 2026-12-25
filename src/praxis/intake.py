@@ -319,8 +319,10 @@ def validate_contract(
 def reachable(body: str, repo: str, config: Config, own: Callable[[], Collection[str]]) -> None:
     """Refuse an issue whose work its writer cannot reach from the pull request: one that names a
     repository the writer cannot read (`issue_spec.foreign_repository`: neither the target nor a
-    configured readable repository), or whose acceptance needs a result outside the pull request
-    (`issue_spec.acceptance_outside_pull_request`). `own` reads the target's
+    configured readable repository), whose acceptance needs a result outside the pull request
+    (`issue_spec.acceptance_outside_pull_request`), or whose Acceptance section has text but no line
+    a reviewer could answer (`issue_spec.acceptance_without_lines`): review would check none, and a
+    review-free item would land unchecked. `own` reads the target's
     files at its base. Both are read from the issue text by fixed rules, before any writer starts
     (2026-12-23: two items ended spec_blocked from both writers within minutes: one was told to port a
     module from another repository, one needed a reader that lives in another)."""
@@ -330,6 +332,9 @@ def reachable(body: str, repo: str, config: Config, own: Callable[[], Collection
         raise ContractRefused("issue_foreign_repository", f"{named[0]}: {named[1]}")
     if line := issue_spec.acceptance_outside_pull_request(body):
         raise ContractRefused("issue_acceptance_outside_pull_request", line)
+    if issue_spec.acceptance_without_lines(body):
+        raise ContractRefused("issue_acceptance_without_lines",
+                              "write each acceptance line as a list item or paragraph under Acceptance")
 
 
 def base_ref(config: Config, repo: str) -> str:

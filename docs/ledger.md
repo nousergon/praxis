@@ -28,11 +28,12 @@ before classification or enqueueing. The sweep-day report counts contract refusa
 reason, a contract refusal's history entry with its `reason_code`, including an issue that never had a
 row, so no ready issue is skipped silently. Intake refuses, by fixed rules before any writer starts,
 an issue that names a repository its writer cannot read (`issue_foreign_repository`), whose acceptance
-needs a result outside the pull request (`issue_acceptance_outside_pull_request`), or whose declared
-files are all new while it cites base code it does not list under `Required base files`
+needs a result outside the pull request (`issue_acceptance_outside_pull_request`), whose Acceptance
+section has text but no line a reviewer could answer (`issue_acceptance_without_lines`), or whose
+declared files are all new while it cites base code it does not list under `Required base files`
 (`issue_base_inputs_missing`); the rules
-are `issue_spec.foreign_repository`, `issue_spec.acceptance_outside_pull_request` and
-`intake.validate_contract`. A stop only a rewrite resolves (`ledger.ISSUE_STOPS`: those refusals, an
+are `issue_spec.foreign_repository`, `issue_spec.acceptance_outside_pull_request`,
+`issue_spec.acceptance_without_lines` and `intake.validate_contract`. A stop only a rewrite resolves (`ledger.ISSUE_STOPS`: those refusals, an
 agent job that failed, review rounds spent) is announced once on its tracker issue
 (`intake.notify_stops`, recorded in `stop_notice`), as is a park that waits on a person. Neither pages:
 only three stops or parks in a row with one code page, once, as a class (`praxis-same-reason-stops`

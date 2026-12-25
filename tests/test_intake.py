@@ -780,6 +780,35 @@ def test_background_about_production_does_not_refuse_an_issue(config: intake.Con
     assert run(config, ledger, listing(ready(body=body)))["admitted"] == 1
 
 
+@pytest.mark.reason("issue_acceptance_without_lines")
+@pytest.mark.parametrize("acceptance", ["<div>Works as described.</div>",
+                                        "# Done when\n- Works as described."])
+def test_an_acceptance_section_with_no_line_to_answer_is_refused(
+    config: intake.Config, ledger: Ledger, acceptance: str,
+) -> None:
+    """Review of strategy#62: an Acceptance section that held text but parsed to no line let review
+    pass with no acceptance answered, and a review-free item land unchecked."""
+    body = BODY.replace("Works as described.", acceptance)
+    assert run(config, ledger, listing(ready(body=body)))["issue_acceptance_without_lines"] == 1
+    assert refusal(ledger)[0] == "issue_acceptance_without_lines"
+
+
+@pytest.mark.parametrize("acceptance", ["### Done when\n- Works as described.",
+                                        "**`src/app.py` works**\n\n- Works as described."])
+def test_a_deeper_heading_or_bold_line_opening_the_acceptance_is_its_content(
+    config: intake.Config, acceptance: str,
+) -> None:
+    """Review of strategy#62: a leading `### Done when` or bold criterion cut the section to nothing."""
+    item = row(config, ready(body=BODY.replace("Works as described.", acceptance)))
+    assert isinstance(item, Issue)
+    assert "Works as described." in issue_spec.acceptance_lines(item.acceptance)[-1]
+
+
+def test_a_files_entry_marked_delete_is_the_items_declared_deletion(config: intake.Config) -> None:
+    item = row(config, ready(body=BODY.replace("- `src/app.py`", "- `src/app.py` (delete)")))
+    assert isinstance(item, Issue) and (item.files, item.deleted) == (["src/app.py"], ["src/app.py"])
+
+
 @pytest.mark.reason("issue_base_inputs_missing")
 def test_an_issue_whose_new_code_has_no_base_files_to_read_is_refused_before_drafting(
     config: intake.Config, ledger: Ledger,
