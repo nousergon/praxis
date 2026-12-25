@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import signal
+import subprocess
 import sys
 import traceback
 import urllib.error
@@ -14,7 +15,7 @@ from collections.abc import Callable, Collection, Generator, Mapping, MutableMap
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from time import monotonic, time
-from typing import Protocol, TypeVar, cast
+from typing import Any, Protocol, TypeVar, cast
 
 from nousergon_lib.github_app import CredentialError
 from pydantic import ValidationError
@@ -368,6 +369,12 @@ def helper_program(value: str, path: str | None = None) -> Path | None:
     else:
         found = shutil.which("git-credential-" + program, path=path)
     return Path(found) if found else None
+
+
+def kill_group(proc: subprocess.Popen[Any]) -> None:
+    """SIGKILL the process group `proc` leads (`command` starts each child in its own session)."""
+    with suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
 
 
 def child_environment(extra: tuple[str, ...] = ()) -> dict[str, str]:
