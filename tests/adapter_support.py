@@ -18,7 +18,7 @@ from praxis.adapters import (
     GateWatch,
     GitAdapters,
 )
-from praxis.credit import CreditClient
+from praxis.chat import ROUTED, ChatClient, Router
 from praxis.github import GitHubError
 from praxis.process import CLOSING_SECONDS, CLOSING_SHARE, TEARDOWN_SECONDS, TEARDOWN_SHARE, reserve
 from praxis.records import GatePassed
@@ -104,18 +104,26 @@ def drafting(code: str, answer: str = CHANGED) -> list[str]:
             code + "\nimport json; [print(json.dumps(r)) for r in " + repr(event_rows(answer)) + "]"]
 
 
-class _StubCreditClient(CreditClient):
+#: Where the operator's router answers in the tests, and a priced target that it serves.
+ROUTER = Router("https://router.example.test", lambda: "fixture-key")
+ROUTE: dict[str, Any] = {
+    "kind": "api", "provider": "litellm", "route": ROUTED, "wire": "openai", "api_base_url": ROUTER.base_url,
+    "deployment_id": "served-model", "capabilities": {"tool_choice": True},
+    "cache_pricing": {"cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0, "cost_per_1m_cache_read": 0.1}}
+ANSWER: dict[str, Any] = {
+    "id": "msg-test", "model": "claude-sonnet-4-6", "stop_reason": "end_turn",
+    "content": [{"type": "text", "text": "OK"}], "cost_usd": 0.000075,
+    "usage": {"input_tokens": 10, "output_tokens": 3, "cache_read_input_tokens": 0}}
+
+
+class StubClient(ChatClient):
+    """A chat client whose answers come from `handler`, each request kept in `calls`."""
+
     def __init__(self, handler: Callable[[list[dict[str, Any]]], dict[str, Any]]) -> None:
-        super().__init__(
-            lambda _args, _text="": "{}",
-            {"max_tokens": 1, "reserve_microusd": 1},
-            plan="test",
-            source="praxis-test",
-            family="anthropic",
-            timeout=1,
-            emit=lambda _event: None,
-        )
+        super().__init__(ROUTE, source="praxis-test", family="anthropic", max_tokens=1, timeout=1,
+                         emit=lambda _event: None, router=ROUTER)
         self._handler = handler
+        self.calls: list[dict[str, Any]] = []
 
     def send(
         self,
@@ -124,11 +132,16 @@ class _StubCreditClient(CreditClient):
         run_id: str,
         step: str,
         tools: list[dict[str, Any]] | None = None,
-        tool_choice: dict[str, Any] | None = None,
         answer_with: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        del run_id, step, tools, tool_choice, answer_with
+        self.calls.append({"messages": messages, "answer_with": answer_with})
         return self._handler(messages)
+
+
+def verdict_reply(answer: dict[str, Any]) -> dict[str, Any]:
+    """A reviewer's reply through the forced verdict call."""
+    return {**ANSWER, "stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]}
 
 
 def no_gate(_repo: str, _route: dict[str, Any], _base: str, _head: str, _tree: Path,
@@ -140,12 +153,15 @@ def stub_client(
     adapter: GitAdapters,
     monkeypatch: pytest.MonkeyPatch,
     handler: Callable[[list[dict[str, Any]]], dict[str, Any]],
-) -> None:
+) -> StubClient:
+    stub = StubClient(handler)
+
     def get_client(_name: str, _payload: dict[str, Any] | None = None, *,
-                   deadline: float = float("inf")) -> CreditClient:
-        return _StubCreditClient(handler)
+                   deadline: float = float("inf")) -> ChatClient:
+        return stub
 
     monkeypatch.setattr(adapter, "client", get_client)
+    return stub
 
 
 #: Praxis's own GitHub login (the host's `github.login`, `records.github_login`).
@@ -342,7 +358,7 @@ RED_GATE = [sys.executable, "-c",
             f"print({red_document('FAILED tests/test_x.py::test_y - assert 1 == 2')!r}); exit(1)"]
 
 
-def credit_model(
+def chat_model(
     adapter: GitAdapters,
     monkeypatch: pytest.MonkeyPatch,
     replies: list[dict[str, Any]],
@@ -359,7 +375,7 @@ def credit_model(
 WRITE: dict[str, Any] = {
     "stop_reason": "tool_use",
     "content": [{"type": "tool_use", "id": "w", "name": "write_file",
-                 "input": {"path": "example.txt", "content": "credit change"}}],
+                 "input": {"path": "example.txt", "content": "chat change"}}],
 }
 
 

@@ -2303,7 +2303,7 @@ class Ledger:
 
     def payment_refused(self, sources: list[str], since: datetime) -> dict[str, str]:
         """Each call source in `sources` whose newest call since `since` its provider refused for
-        payment (`credit.PaymentRefused`, the receipt's error), with when: the one record admission
+        payment (`chat.PaymentRefused`, the receipt's error), with when: the one record admission
         passes a closed model over by (`run.Runner.refusals`), whichever step's call it was. A
         newer call of the source, answered or not, reopens it."""
         rows = self._execute("""SELECT DISTINCT ON (callsite) callsite, started_at, error_type

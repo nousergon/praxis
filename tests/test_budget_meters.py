@@ -14,7 +14,7 @@ import pytest
 from pydantic import ValidationError
 
 from praxis import budget
-from praxis.records import SIGNALS, BudgetInputs, CreditLine, Pacing, Signals, SpendLine
+from praxis.records import SIGNALS, BudgetInputs, Pacing, Signals, SpendLine
 
 #: Deployment-shaped values are generated per run, so no fixture reads as a real bucket.
 BUCKET = secrets.token_hex(4)
@@ -25,13 +25,6 @@ LINE: SpendLine = {"source": "provider_billing", "reading": f"s3://{BUCKET}/bill
                    "monthly_line_usd": 37.0, "reserve_usd": 0.75, "max_age_hours": 2}
 ROLLUP: SpendLine = {**LINE, "source": "expense_rollup", "reading": f"s3://{BUCKET}/rollup/",
                      "provider": "example", "max_age_hours": 2.5}
-CREDIT_LINE: CreditLine = {"snapshot": f"s3://{BUCKET}/credit.json", "ceiling_microusd": 120,
-                           "period_start_day": 9}
-CREDIT = {
-    "route": "api", "ceiling_microusd": 120,
-    "spent_microusd": 36, "reserved_microusd": 12, "generated_at": NOW.isoformat(),
-    "expires_at": "2032-01-09T00:00:00Z", "tranche": "line-2031-12",
-}
 WEEK = {"used_percent": 31, "week_start": "2031-12-08T00:00:00Z", "resets_at": "2031-12-15T00:00:00Z"}
 OBSERVATION = {"confidence": "measured", "stale": False, "observed_at": "2031-12-14T12:00:00Z"}
 
@@ -57,42 +50,17 @@ def test_budget_imports_only_public_dependencies() -> None:
     assert imported <= allowed, imported - allowed
 
 
-def test_pacing_meters_keep_the_original_observation_and_the_reserved_credit() -> None:
-    result = budget.meters(
-        {"weekly": WEEK, "meter": OBSERVATION, "utc": NOW.isoformat()},
-        CREDIT, "2031-12-09T00:00:00Z", PACING,
-    )
-    assert result == {
-        "draft": {**PACING, "max_age_seconds": 7200, "usage_percent": 31,
-                  "observed_at": OBSERVATION["observed_at"], "window_start": WEEK["week_start"],
-                  "window_end": WEEK["resets_at"]},
-        "review": {**PACING, "max_age_seconds": 900, "usage_percent": 40,
-                   "observed_at": NOW.isoformat(), "window_start": "2031-12-09T00:00:00Z",
-                   "window_end": CREDIT["expires_at"]},
-    }
-    assert budget.evaluate(result["draft"], {}, NOW)["reason"] == "unknown or invalid usage"
+def test_the_pacing_meter_keeps_the_original_observation() -> None:
+    result = budget.draft_meter({"weekly": WEEK, "meter": OBSERVATION, "utc": NOW.isoformat()}, PACING)
+    assert result == {**PACING, "max_age_seconds": 7200, "usage_percent": 31,
+                      "observed_at": OBSERVATION["observed_at"], "window_start": WEEK["week_start"],
+                      "window_end": WEEK["resets_at"]}
+    assert budget.evaluate(result, {}, NOW)["reason"] == "unknown or invalid usage"
 
 
 @pytest.mark.parametrize("reading", [None, {}, {"confidence": "unknown"}, {**OBSERVATION, "stale": True}])
 def test_missing_unmeasured_or_stale_weekly_observation_leaves_no_meter(reading: object) -> None:
-    assert budget.meters({"weekly": WEEK, "meter": reading}, {}, None, PACING) == {"draft": {}, "review": {}}
-
-
-@pytest.mark.parametrize(("credit", "start"), [
-    (CREDIT, None),
-    ({**CREDIT, "route": "hold"}, "2031-12-09T00:00:00Z"),
-    ({**CREDIT, "ceiling_microusd": 0}, "2031-12-09T00:00:00Z"),
-    ({**CREDIT, "spent_microusd": True}, "2031-12-09T00:00:00Z"),
-    ({**CREDIT, "reserved_microusd": -1}, "2031-12-09T00:00:00Z"),
-])
-def test_unknown_or_held_credit_leaves_no_review_meter(credit: budget.Record, start: str | None) -> None:
-    assert budget.meters({}, credit, start, PACING)["review"] == {}
-
-
-@pytest.mark.parametrize("start", ["", "2031-12-09T00:00:00"])
-def test_credit_window_requires_an_explicit_aware_start(start: str) -> None:
-    with pytest.raises(ValueError):
-        budget.meters({}, CREDIT, start, PACING)
+    assert budget.draft_meter({"weekly": WEEK, "meter": reading}, PACING) == {}
 
 
 @pytest.mark.parametrize(("spent", "observed", "start", "end"), [
@@ -148,14 +116,7 @@ def test_rollup_meter_refuses_another_month_a_missing_row_or_an_unclean_reading(
     assert budget.rollup_meter(ROLLUP, doc, NOW) == {}
 
 
-def test_credit_start_is_the_named_period_only_with_the_lines_ceiling_and_end() -> None:
-    assert budget.credit_start(CREDIT, CREDIT_LINE) == "2031-12-09T00:00:00+00:00"
-    for change in ({"tranche": "line-2031-11"}, {"tranche": None}, {"ceiling_microusd": 121},
-                   {"expires_at": "2032-01-10T00:00:00Z"}, {"expires_at": "soon"}):
-        assert budget.credit_start({**CREDIT, **change}, CREDIT_LINE) is None
-
-
-BUDGET: BudgetInputs = {"pacing": PACING, "plan_usage": f"s3://{BUCKET}/plan.json", "credit": CREDIT_LINE,
+BUDGET: BudgetInputs = {"pacing": PACING, "plan_usage": f"s3://{BUCKET}/plan.json",
                         "lines": {"billed": LINE, "rolled": ROLLUP}}
 SIGNALS_SPEC: Signals = {
     "budget": BUDGET,
@@ -178,13 +139,12 @@ class Store:
 
 def test_host_meters_read_each_configured_reading_and_an_unreadable_one_is_unknown() -> None:
     inputs: BudgetInputs = {"pacing": PACING, "plan_usage": f"s3://{BUCKET}/plan.json",
-                            "credit": CREDIT_LINE, "lines": {"billed": LINE, "rolled": ROLLUP}}
-    store = Store({f"s3://{BUCKET}/credit.json": CREDIT,
-                   f"s3://{BUCKET}/billing.json": {"period": "2031.12", "total_cents": 100,
+                            "lines": {"billed": LINE, "rolled": ROLLUP}}
+    store = Store({f"s3://{BUCKET}/billing.json": {"period": "2031.12", "total_cents": 100,
                                                         "fetched_at": NOW.isoformat()},
                    f"s3://{BUCKET}/rollup/2031-12.json": rollup()})
     got = budget.host_meters(inputs, store, NOW)
-    assert got["draft"] == {} and got["review"]["window_start"] == "2031-12-09T00:00:00+00:00"
+    assert got["draft"] == {}
     assert got["billed"]["spent_usd"] == 1.0 and got["rolled"]["spent_usd"] == 2.4
     del store.objects[f"s3://{BUCKET}/rollup/2031-12.json"]
     assert budget.host_meters(inputs, store, NOW)["rolled"] == {}

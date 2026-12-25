@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, cast
 
 import pytest
+from adapter_support import ROUTE, ROUTER
 from test_runner import FINDING, HEAD, MODELS, Adapters
 from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
@@ -52,7 +53,7 @@ class Pool(Adapters):
             if "codex" in self.stopped:
                 del result["models"]["draft"]
             if "claude-api" in self.stopped:
-                del result["credit"]["claude-api"]
+                result["unavailable"] = {"claude-api": "RouteUnavailable"}
             if "gemini" not in self.stopped:
                 result["models"]["gemini"] = self.gemini or gemini_meter()
         if step == "draft":
@@ -465,26 +466,15 @@ def test_off_expired_or_malformed_waiver_means_review_first(ledger: Ledger, waiv
     assert "draft" not in pool.effects
 
 
-def test_gemini_route_must_be_direct_loopback_egress_with_prices() -> None:
-    route: dict[str, Any] = {
-        "kind": "api", "provider": "gemini", "route": "egress_proxy", "wire": "openai",
-        "api_base_url": "http://127.0.0.1:8990", "deployment_id": "gemini-x",
-        "upstream_host": "provider.invalid",
-        "cache_pricing": {"cost_per_1m_input": 1.5, "cost_per_1m_output": 9,
-                          "cost_per_1m_cache_read": 0.15},
-    }
-    assert route_config(route, "gemini")["url"] == "http://127.0.0.1:8990/chat/completions"
+def test_a_route_the_router_does_not_serve_itself_is_refused() -> None:
+    assert route_config(ROUTE, ROUTER)["url"] == ROUTER.base_url + "/chat/completions"
     bad_changes: tuple[dict[str, object], ...] = (
-        {"provider": "litellm", "route": "litellm_proxy"},
-        {"api_base_url": "https://router.invalid"},
-        {"cache_pricing": {}},
-        {"upstream_host": None},
-    )
+        {"route": "egress_proxy"}, {"api_base_url": "https://router.invalid"}, {"cache_pricing": {}})
     for changes in bad_changes:
         with pytest.raises(ValueError):
-            route_config({**route, **changes}, "gemini")
-    with pytest.raises(ValueError, match="router did not resolve a direct loopback egress route"):
-        route_config(route, "another-provider")
+            route_config({**ROUTE, **changes}, ROUTER)
+    with pytest.raises(ValueError, match="no router configured"):
+        route_config(ROUTE, None)
 
 
 def test_head_constant_is_shared() -> None:

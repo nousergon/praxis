@@ -29,8 +29,7 @@ from nousergon_lib.agent_heartbeat import log
 from pydantic import ValidationError
 
 from praxis import github, sandbox
-from praxis.chat import MAX_BODY_BYTES, ChatClient, Router, router_key
-from praxis.credit import CreditClient, CreditClosed, PaymentRefused
+from praxis.chat import MAX_BODY_BYTES, ChatClient, CreditClosed, PaymentRefused, Router, router_key
 from praxis.credit_tools import CALL_BACKSTOP, DEADLINE, GateBusy, SpendShareClosed, StepTimes
 from praxis.gate import declared_checks, run_record
 from praxis.github import (
@@ -1121,31 +1120,25 @@ class GitAdapters:
             self.chat.deadline += add
 
     def client(self, name: str, payload: dict[str, Any] | None = None, *,
-               deadline: float = float("inf")) -> CreditClient | ChatClient:
-        """The router-resolved client for a `credit` or `chat` row; chat sends within `payload`'s headroom."""
+               deadline: float = float("inf")) -> ChatClient:
+        """The router-resolved client for a `chat` row; it sends within `payload`'s headroom."""
         spec = self.models[name]
-
         settings = self.config.get("router")
-
-        def router(args: list[str], text: str = "", resolving: bool = False) -> str:
-            _, command = release_tools()
-            argv = [*command, *args, "--exec-context", self.config["router_context"]]
-            environment = {"LLM_MODEL_REGISTRY_PATH": self.config["router_registry"]}
-            if resolving and _is_dict(settings):
-                # The resolver admits the router's own route only at this address with this
-                # credential; without them it answers with an address that refuses Praxis's key.
-                environment |= {RESOLVER_URL_ENV: settings["base_url"],
-                                RESOLVER_CREDENTIAL_ENV: settings["credential_secret"]}
-            return self.command(argv, Path.cwd(), text, environment=environment)
+        environment = {"LLM_MODEL_REGISTRY_PATH": self.config["router_registry"]}
+        if _is_dict(settings):
+            # The resolver admits the router's own route only at this address with this
+            # credential; without them it answers with an address that refuses Praxis's key.
+            environment |= {RESOLVER_URL_ENV: settings["base_url"],
+                            RESOLVER_CREDENTIAL_ENV: settings["credential_secret"]}
         source, family = "praxis-" + name, str(spec["family"])
         emit = Spool(Path(self.config["trace_spool"])).emit
-        if spec["transport"] == "credit":
-            return CreditClient(router, self.config["credit"], plan=spec["target"], source=source,
-                                family=family, timeout=self.timeout, emit=emit)
         level = spec.get("thinking")
         try:
-            route = json.loads(router(["resolve-target", spec["target"], "--wire", "openai",
-                                       *(["--thinking", level] if level else [])], resolving=True))
+            _, command = release_tools()
+            route = json.loads(self.command(
+                [*command, "resolve-target", spec["target"], "--wire", "openai",
+                 *(["--thinking", level] if level else []), "--exec-context", self.config["router_context"]],
+                Path.cwd(), environment=environment))
         except (CommandFailed, ValueError) as exc:
             # The router down, its credential unreadable, or no answer it can be read from: the
             # runner's, never the item's (`process.runner_fault`).
@@ -1159,7 +1152,7 @@ class GitAdapters:
         at = None if not _is_dict(settings) else Router(
             settings["base_url"],
             lambda: router_key(settings["credential_secret"], settings["base_url"]))
-        return ChatClient(route, provider=spec["provider"], source=source, family=family,
+        return ChatClient(route, source=source, family=family,
                           max_tokens=spec["max_tokens"], timeout=self.timeout, emit=emit,
                           left_usd=left, thinking=level, deadline=deadline, router=at)
 
@@ -1173,7 +1166,7 @@ class GitAdapters:
             at = len(argv) - (argv[-1:] == ["-"])
             argv[at:at] = ["--output-schema", REVIEW_SCHEMA]
         argv += [prompt] if spec["prompt"] == "arg" else []
-        # `records._router_keys` refuses the field without a configured router.
+        # `records._routed_rows` refuses the field without a configured router.
         environment = {variable: router_key(credential, self.config["router"]["base_url"])
                        for variable, credential in spec.get("router_key_env", {}).items()}
         emit = Spool(Path(self.config["trace_spool"])).emit
@@ -1758,9 +1751,8 @@ class GitAdapters:
             else:
                 from praxis.credit_tools import draft
                 said: list[str] = []
-                client = self.client(name, payload, deadline=self.deadline)
-                self.chat = client if isinstance(client, ChatClient) else None
-                why = draft(client, tree, payload, prompt, checks=checks,
+                self.chat = self.client(name, payload, deadline=self.deadline)
+                why = draft(self.chat, tree, payload, prompt, checks=checks,
                             has_changes=lambda: bool(self.changed_paths(tree, base)),
                             deadline=lambda: self.deadline, answer=said,
                             missing_reason=missing_draft_reason, times=self.times,
@@ -1774,7 +1766,7 @@ class GitAdapters:
             self.closing_at = time.monotonic()
             return busy(exc)
         except CreditClosed as exc:
-            # The route or provider refused for credit. Return the item untouched and idle the lane.
+            # The provider refused for payment. Return the item untouched and idle the lane.
             return {"drafted": False, "pushed": False, "unclaim": True, "family": family,
                     "reason": str(exc) if isinstance(exc, SpendShareClosed) else f"credit closed: {exc}"}
         finally:
@@ -2032,9 +2024,8 @@ class GitAdapters:
         spec = self.models.get(name)
         if spec is None or spec["family"] == payload.get("draft_family"):
             raise ValueError("same-family or unknown review refused")
-        family, transport = spec["family"], spec["transport"]
-        answer = ("Answer only by calling the verdict tool. " if transport == "credit" else
-                  "Your whole answer is one JSON object, nothing before or after it, matching this JSON "
+        family = spec["family"]
+        answer = ("Your whole answer is one JSON object, nothing before or after it, matching this JSON "
                   "Schema, naming the exact head; give each finding the changed lines it concerns as "
                   "locations, what triggers it and the wrong result: "
                   + json.dumps(VERDICT_TOOL["input_schema"], separators=(",", ":")) + " ")
@@ -2080,9 +2071,8 @@ class GitAdapters:
         """The one choke point of verdict acquisition: one reviewer call by the row's transport and
         (its verdict at `head`, or why it is none; usage; served model). Every way a call yields no
         verdict leaves here as a `Refused` with its code: a failed agent command, a malformed
-        envelope (`verdict.envelope`), an answer off the findings contract, or another head (a
-        credit tool call binds the head itself). An `events` (codex exec) CLI is given the shipped
-        schema as its output schema."""
+        envelope (`verdict.envelope`), an answer off the findings contract, or another head. An
+        `events` (codex exec) CLI is given the shipped schema as its output schema."""
         spec, run_id = self.models[name], payload.get("run_id", payload["claim"])
         transport: Transport = spec["transport"]
         usage: dict[str, Any] = {}
@@ -2093,17 +2083,9 @@ class GitAdapters:
                 case "cli":
                     reply, usage = self.native_call(name, tree, prompt, payload, "review")
                 case "chat":
-                    chat = cast(ChatClient, self.client(name, payload))
-                    result = chat.send([{"role": "user", "content": prompt}], run_id=run_id,
-                                       step="review", answer_with=VERDICT_TOOL)
-                    reply, usage, model = result, result["usage"], result["model"]
-                case "credit":
-                    api = self.client(name)
-                    if isinstance(api, ChatClient):
-                        raise TypeError("credit transport requires a credit client")
-                    result = api.send([{"role": "user", "content": prompt}], run_id=run_id,
-                                      step="review", tools=[VERDICT_TOOL],
-                                      tool_choice={"type": "tool", "name": VERDICT_TOOL["name"]})
+                    result = self.client(name, payload).send(
+                        [{"role": "user", "content": prompt}], run_id=run_id, step="review",
+                        answer_with=VERDICT_TOOL)
                     reply, usage, model = result, result["usage"], result["model"]
                 case _:
                     assert_never(transport)
@@ -2125,7 +2107,7 @@ class GitAdapters:
         proposal = bool(payload.get("proposal"))
         try:
             verdict = ReviewVerdict.model_validate_json(
-                text, context={"head": head, "head_bound": transport == "credit", "proposal": proposal})
+                text, context={"head": head, "proposal": proposal})
         except ValidationError as exc:
             return verdict_refusal(exc), usage, model
         if verdict.verdict == "findings" and not proposal and not self.cited(tree, payload.get("base"), head,
@@ -2466,7 +2448,7 @@ class GitAdapters:
         return report
 
     def budget(self, names: list[str]) -> dict[str, Any]:
-        """The operator's meters, plus each listed API model's own admission or next-call bound.
+        """The operator's meters, plus each listed API model's own next-call bound.
 
         One model's outage or missing route stops only that model, and is recorded as a refusal.
         """
@@ -2486,21 +2468,9 @@ class GitAdapters:
                         self.client(name)
                     except Exception as exc:  # noqa: BLE001 - recorded as a refusal, never headroom.
                         result.setdefault("unavailable", {})[name] = refusal_name(exc)
-                case "credit":
-                    try:
-                        client = self.client(name)
-                        if isinstance(client, ChatClient):
-                            result.setdefault("unavailable", {})[name] = "TypeError"
-                        else:
-                            result.setdefault("credit", {})[name] = {"allowed": client.admitted()}
-                    except Exception as exc:  # noqa: BLE001 - recorded as a refusal, never headroom.
-                        result.setdefault("unavailable", {})[name] = refusal_name(exc)
                 case "spend":
                     try:
                         client = self.client(name)
-                        if isinstance(client, CreditClient):
-                            result.setdefault("unavailable", {})[name] = "TypeError"
-                            continue
                         raw_models = result.get("models")
                         meter = raw_models.get(spec["meter_key"]) if _is_dict(raw_models) else None
                         if _is_dict(meter) and meter:

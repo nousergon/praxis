@@ -1,8 +1,8 @@
-# Custodial credit lane
+# API lanes
 
-Audience: operators connecting Praxis to a router and a metered credit proxy.
+Audience: operators connecting Praxis to a model router.
 
-A `credit` or `chat` model drafts through the bounded tool loop below and claims only the
+A `chat` model drafts through the bounded tool loop below and claims only the
 complexities its row lists. It shares every other model's ledger, lease and landing gates.
 
 Configure `draft` and `review` explicitly from the model table below; with no table,
@@ -15,14 +15,11 @@ operator-owned settings:
 | --- | --- |
 | `router_context` | Resolver execution context |
 | `interfaces.router_registry` | The host configuration's absolute path to the registry file the router itself runs from, passed only to the resolver; qualification refuses a path that is not a file. There is no default |
-| `router.base_url`, `router.credential_secret` | Optional, for a routed `chat` target: the router's OpenAI-compatible base address (HTTPS, or HTTP to this host's loopback) and the name of Praxis's own router credential (an identifier). Both are given to the resolver (`KREPIS_LITELLM_PROXY_URL`, `KREPIS_ROUTER_CREDENTIAL_SECRET`), and the key is read by the router's own credential reader when a client is built. The HTTPS edge gets the credential itself; this host's loopback, which has no edge in front, gets the router key made from it (`krepis.edge_keys.key_of`) |
+| `router.base_url`, `router.credential_secret` | Needed by a `chat` row and by `router_key_env`: the router's OpenAI-compatible base address (HTTPS, or HTTP to this host's loopback) and the name of Praxis's own router credential (an identifier). Both are given to the resolver (`KREPIS_LITELLM_PROXY_URL`, `KREPIS_ROUTER_CREDENTIAL_SECRET`), and the key is read by the router's own credential reader when a client is built. The HTTPS edge gets the credential itself; this host's loopback, which has no edge in front, gets the router key made from it (`krepis.edge_keys.key_of`) |
 | `trace_spool` | Durable writable directory shared by adapters and runner |
-| `credit.reserve_microusd` | Nonnegative retained credit reserve |
-| `credit.max_tokens` | The Messages API's required output parameter: the model's own maximum, not a spend line |
 
-There is no turn, token, per-run or per-day spend line: the
-only ceiling is the credit tranche, which the custodial proxy reserves against and refuses at, failing
-closed. A draft loop ends when the model finishes with the landing gate green, or at the step's
+There is no turn, token, per-run or per-day spend line beyond the row's own `meter`. A draft loop
+ends when the model finishes with the landing gate green, or at the step's
 command timeout (`command_timeout_seconds`, less the runner's closing minute), when the needs_fix
 reason names the checks that were still red and where the step's time went (`credit_tools.StepTimes`,
 also logged as one `draft_step` line). Two runaway backstops also end it, each named in its reason:
@@ -32,20 +29,11 @@ ends the step at once as `gate_busy`: uncounted, the item back to ready, its dra
 local ref for the next claim to resume. The draft step's kill waits a grace past its end, so a
 gate's permit wait is not charged to the drafter.
 
-Existing repository, worktree, pacing, authority, check and landing configuration
-still applies. A `credit` model is called only through the router's `messages` command:
-the router resolves the plan, shapes each request to the custodial proxy's funded fields,
-gates it on the proxy's credit health, makes one attempt, names the proxy's refusals and
-prices the answer (`krepis.credit_messages`). Praxis records the call and maps the answer:
-the router's refusal (exit 3) is a named needs_fix; any other router failure is a chain error.
-The custodial proxy keeps authentication and must atomically enforce the reserve,
-advertise it in its health response, and prohibit upstream retries.
-
-The Messages transport provides bounded file reads, edits and `run_checks`, which runs the
+The client provides bounded file reads, edits and `run_checks`, which runs the
 repository route's own `check` command, the landing gate, on the draft as it stands: the runner
 commits the changes as the one draft commit on the base, then runs the gate there exactly as
 the check step will. A finish is never taken on the model's word. Whatever the drafter (an agent
-command, a `credit` or a `chat` model), the runner runs that gate itself after the drafter
+command or a `chat` model), the runner runs that gate itself after the drafter
 finishes and before anything is pushed. A drafter that can continue gets the red output back as
 its next turn; an agent command cannot, so a red gate is a needs_fix named `draft checks red`.
 Gate output shown to a model is masked for credentials first. The gate runs on the host as the
@@ -53,8 +41,8 @@ check step does, not in a sandbox, because it is the same command: there is one 
 a drafter and the landing gate run.
 
 API attempts emit durable started and final receipts. The runner drains them into
-the existing `nousergon.llm_trace_v1` and `praxis.runs` tables. Credit-lane records
-use source `praxis-claude-api`; structured step logs carry the run ID. Native CLI
+the existing `nousergon.llm_trace_v1` and `praxis.runs` tables. Their source is
+`praxis-<model row>`; structured step logs carry the run ID. Native CLI
 receipts describe sessions, not physical requests, and leave unavailable model or
 cost fields unknown. Interrupted calls remain incomplete rather than successful.
 An operator's existing run-freshness monitor should treat stale, incomplete or
@@ -72,15 +60,15 @@ code. Adding a model is a row plus its name in an order, and nothing else:
 | Field | Contract |
 | --- | --- |
 | `family` | Review independence: a reviewer is never the drafter's family |
-| `transport` | `cli` (a configured agent command), `credit` (Messages wire with custodial credit admission), `chat` (OpenAI chat wire through the route the router resolves: a direct loopback egress route, or a target the router serves itself (`litellm_proxy`), called at `router.base_url` with Praxis's router key; any other route, an address other than the configured router, or no key is refused by name) |
+| `transport` | `cli` (a configured agent command) or `chat` (OpenAI chat wire, to a target the router serves itself (`litellm_proxy`), called at `router.base_url` with Praxis's router key; any other route, an address other than the configured router, or no key is refused by name) |
 | `draft` | Complexities the model may draft; empty means review only |
 | `visibility` | `public`, `private` or both: what the model may see, drafting or reviewing |
 | `decline` | Item marks the model never drafts or reviews (e.g. `red_line`); it claims only an item whose `marks` the operator's intake wrote and that names none of them, so an unmarked item is not its work. A reviewer ignores `over_tool_cap`: it reads the diff, not whole files |
 | `review_first` | Item marks this model is the first reviewer of (e.g. `red_line`), ahead of the reversed drafting order |
-| `meter` | `pace` (usage meter with a daily allowance, read from `meter_key`), `credit` (proxy admission), `spend` (dollar line per period from `meter_key`, spent by every `spend` row with that `meter_key` together, plus `daily_usd`, this model's own daily line; without it the daily line is the period line over the period's days), `prepaid` (no line here: the provider refuses once the balance is spent; `chat` rows only) |
+| `meter` | `pace` (usage meter with a daily allowance, read from `meter_key`), `spend` (dollar line per period from `meter_key`, spent by every `spend` row with that `meter_key` together, plus `daily_usd`, this model's own daily line; without it the daily line is the period line over the period's days), `prepaid` (no line here: the provider refuses once the balance is spent; `chat` rows only) |
 | `draft_argv`, `review_argv`, `prompt`, `output` | `cli`: the commands, the prompt on `stdin` or as the last `arg`, and an `events` stream or one `result` object |
 | `router_key_env` | `cli`, optional: an environment variable for the agent command and the router credential whose key it holds (`{ROUTER_KEY: MY_CREDENTIAL}`), for a command that calls the router at `router.base_url` itself; the key is the one that address takes, and a configuration without `router` is refused. The command inherits the variable, so each of its `draft_argv` and `review_argv` must hide it from the commands its model runs by the Codex CLI's own environment policy, stated in its arguments (`-c shell_environment_policy.inherit=core`, or an `exclude` naming it); otherwise the table is refused. A policy only in the agent's config file is not seen and does not count. Without a value the command does not start |
-| `target`, `provider`, `max_tokens` | `credit` and `chat`: the router name, the provider the route must name, and the output parameter |
+| `target`, `max_tokens`, `provider` | `chat`: the router's name for the model, the output parameter and, optionally, who serves it |
 | `uncapped_until` | `spend`, optional: an ISO time with a zone. Before it, neither dollar line (the period line nor `daily_usd`) stops the model and a step holds no headroom; every call is still priced and recorded, and an unknown, stale or malformed meter still stops it. At it, both lines apply again with no edit, so a trial without a cap ends on its own |
 | `thinking` | `chat`, optional: a thinking level the target model declares in the router's registry (for example `low`). The router checks it and returns the request fields it sends; a route that does not echo the level refuses the client |
 
@@ -95,7 +83,7 @@ What a refusal means:
 
 | Answer | Meaning | What follows |
 | --- | --- | --- |
-| 402; a 429 with the provider code `credit_balance_exhausted` or `insufficient_quota`; Anthropic's 400 for a spent balance or limit | the balance is spent | at a draft or a review alike, the item returns to ready uncounted (a pushed draft kept for its review), the lane stops at its budget (`budget_stop`) and never counts a review fault, and admission passes the model over for an hour after the refused call, the call's receipt being the record (`Ledger.credit_closed`); the next call after that is the probe |
+| 402; a 429 with the provider code `credit_balance_exhausted` or `insufficient_quota`; Anthropic's 400 for a spent balance or limit | the balance is spent | at a draft or a review alike, the item returns to ready uncounted (a pushed draft kept for its review), the lane stops at its budget (`budget_stop`) and never counts a review fault, and admission passes the model over for an hour after the refused call, the call's receipt being the record (`Ledger.payment_refused`); the next call after that is the probe |
 | 401, 403, any other 429, any 5xx; a refused connection; a route the resolver cannot give | the route is away or not ours | the item returns to ready uncounted and the lane rests on a setup hold |
 | a timeout, any other 4xx | the call's own | a counted chain error |
 

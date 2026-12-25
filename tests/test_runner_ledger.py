@@ -506,8 +506,8 @@ def test_an_item_only_its_last_drafter_may_draft_is_retried_there_once_not_stran
 
 def two_drafter_runner(ledger: Ledger, *, gated: bool, decline: tuple[str, ...] = (),
                        configured: list[str] | None = None) -> Runner:
-    """A codex worker while claude-api, also configured to draft low and mid, is gated (its credit
-    refused; codex then lands low items on checks alone) or busy (it runs in its own lane worker)."""
+    """A codex worker while claude-api, also configured to draft low and mid, is gated (its route
+    unavailable; codex then lands low items on checks alone) or busy (it runs in its own lane worker)."""
     from test_runner import MODELS, Adapters
 
     from praxis.run import Runner
@@ -515,7 +515,9 @@ def two_drafter_runner(ledger: Ledger, *, gated: bool, decline: tuple[str, ...] 
     class Gated(Adapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
             result = super().invoke(step, payload)
-            return {**result, "credit": {"claude-api": {"allowed": False}}} if step == "budget" else result
+            if step == "budget":
+                result["unavailable"] = {"claude-api": "RouteUnavailable"}
+            return result
 
     models = {**MODELS, "claude-api": {**MODELS["claude-api"], "decline": list(decline)}}
     return Runner(ledger, Gated() if gated else Adapters(), lease_seconds=60, models=models,

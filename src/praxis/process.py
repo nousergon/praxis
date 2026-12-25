@@ -112,7 +112,7 @@ def provider_unavailable(status: int) -> bool:
     failure to serve the call, a server error (5xx), a rate limit (429) or a refusal of Praxis's own
     key (401, 403; it was rotated or lost its access), so it says nothing about the draft. Spent
     credit, which a caller names first (`CreditClosed`), is not one; any other 4xx is the request's.
-    The one decision every chat and credit transport raises `RouteUnavailable` by
+    The one decision the chat transport raises `RouteUnavailable` by
     (2026-12-24: a provider 503 mid-draft parked the item as needs_fix)."""
     return status in (401, 403, 429) or 500 <= status <= 599
 
@@ -429,7 +429,7 @@ def runner_fault(exc: BaseException) -> bool:
     helper refused or could not mint keeps its own codes (`credential_failure`); a provider's
     URLError is the model call's, never the runner's; a GitHub validation or permission refusal is
     the request's. A model route the router could not resolve, that could not be reached at all
-    (`RouteUnavailable`, raised at the transport, `credit.read`), or whose provider answered with a
+    (`RouteUnavailable`, raised at the transport, `chat.read`), or whose provider answered with a
     server error, a rate limit or a refusal of the key (`provider_unavailable`), is the runner's, as
     is any other `RunnerUnavailable`. So is a landing gate that could not run for a host or network
     fault (`records.HOST_FAULT_GATE_CODES`: the package index unreachable), by the gate's typed reason

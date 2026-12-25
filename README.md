@@ -7,7 +7,7 @@ pull-request landing, and one usage stop per model.
 **Status: early.** The sequential runner claims ready issues from Postgres, drafts an isolated
 branch, obtains independent exact-head review when required, and lands through the repository's configured route and checks.
 See [the operator contract](docs/ledger.md). Deployment configuration is supplied separately.
-The optional [custodial credit lane](docs/credit-lane.md) adds bounded API drafting
+The optional [API lanes](docs/credit-lane.md) add bounded API drafting
 with durable usage receipts.
 
 ## What it is for

@@ -158,7 +158,7 @@ REVIEW_FAULT_LIMIT = 3
 #: each retry waits out a setup hold (`process.PAUSES`), so it parks only after hours of outage.
 HOST_FAULT_LIMIT = 12
 #: How long admission passes a model over after its provider refused a call for payment
-#: (`credit.PaymentRefused`, at a draft or a review; `Ledger.payment_refused`). A prepaid balance
+#: (`chat.PaymentRefused`, at a draft or a review; `Ledger.payment_refused`). A prepaid balance
 #: gives no other signal that it was topped up, so the next call after the rest is the probe: a
 #: refused call costs nothing, and an item the rest lets through keeps its pushed draft for the
 #: review. One with no pushed draft to keep is counted instead (`Runner.review`).
@@ -902,8 +902,6 @@ class Runner:
         models: dict[str, Any] = raw_models if _is_dict(raw_models) else {}
         raw_unavailable = budget.get("unavailable")
         unavailable: dict[str, Any] = raw_unavailable if _is_dict(raw_unavailable) else {}
-        raw_credit = budget.get("credit")
-        credits_map: dict[str, Any] = raw_credit if _is_dict(raw_credit) else {}
         result: dict[str, str | None] = {}
         closed = self.ledger.payment_refused(["praxis-" + name for name in names], now - CREDIT_REST)
         for name in names:
@@ -919,10 +917,6 @@ class Runner:
             match meter_kind:
                 case "prepaid":
                     result[name] = None  # The provider refuses at zero (`chat.credit_spent`).
-                case "credit":
-                    credit = credits_map.get(name)
-                    allowed = _is_dict(credit) and credit.get("allowed") is True
-                    result[name] = None if allowed else "credit admission not confirmed"
                 case "pace":
                     if not _is_dict(meter) or not meter:
                         result[name] = "no usage meter"

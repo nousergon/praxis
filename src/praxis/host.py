@@ -395,9 +395,7 @@ def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, 
     moment, store = cast(Tick, args.tick), S3(config["region"])
     conditions = declared_conditions(config.get("signals", {}))
     budget = config.get("signals", {}).get("budget")
-    expected_meters: set[str] = set()
-    if budget is not None:
-        expected_meters = {"draft", *budget["lines"], *(["review"] if "credit" in budget else [])}
+    expected_meters = {"draft", *budget["lines"]} if budget is not None else set[str]()
     return metrics.tick(measured, conditions, moment.ledger, store.write, alert_transport(),
                         meters=meters(config, moment.now)["models"], expected_meters=expected_meters,
                         reports={**moment.reports, "gate_runs": {"quarantined": quarantined(config)}},

@@ -7,17 +7,18 @@ from __future__ import annotations
 
 import importlib
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
+from email.message import Message
 from http import HTTPStatus
-from typing import Any, TypeGuard
+from typing import IO, Any, TypeGuard
 
-from praxis.credit import PaymentRefused, loopback, read
-from praxis.process import RouteUnavailable, provider_unavailable
+from praxis.process import Refusal, RouteUnavailable, provider_unavailable
 from praxis.telemetry import receipt
 
 
@@ -60,10 +61,76 @@ def thinking_fields(route: dict[str, Any], level: str | None) -> dict[str, Any]:
     return dict(params)
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str,
+                         headers: Message, newurl: str) -> None:
+        raise urllib.error.HTTPError(req.full_url, code, "redirects refused", headers, fp)
+
+
+def read(request: urllib.request.Request | str, timeout: float) -> dict[str, Any]:
+    """One bounded JSON object, with no ambient forward proxy, redirects, retry middleware or
+    endpoint fallback. `timeout` bounds the whole call, not each socket read: a socket timeout
+    restarts on every byte, so a server that drips keep-alive bytes held a call past the draft
+    deadline. The call runs on a daemon thread; one still running at `timeout` is abandoned, with
+    its connection, and raises TimeoutError (its cost is charged at its bound by the caller)."""
+    done: list[dict[str, Any] | BaseException] = []
+
+    def call() -> None:
+        try:
+            done.append(_read(request, timeout))
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the caller's thread
+            done.append(exc)
+    worker = threading.Thread(target=call, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if not done:
+        raise TimeoutError(f"call not answered within {timeout:.0f}s")
+    if isinstance(done[0], BaseException):
+        raise done[0]
+    return done[0]
+
+
+def _read(request: urllib.request.Request | str, timeout: float) -> dict[str, Any]:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    try:
+        response = opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise  # The route answered: the caller classifies its status.
+    except (urllib.error.URLError, ConnectionError) as exc:
+        # A route that could not be reached at all (refused, reset before any response, no name, no
+        # route) is the runner's, never the item's (`process.runner_fault`): the router stopped
+        # between the route's resolution and this call. A timeout stays the caller's deadline. Named
+        # by the socket error's class alone, never the address.
+        cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(cause, OSError) and not isinstance(cause, TimeoutError):
+            raise RouteUnavailable(f"model route unreachable: {type(cause).__name__}") from None
+        raise
+    with response:
+        data = response.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise ValueError("response too large")
+    result = json.loads(data)
+    if not _is_dict(result):
+        raise TypeError("invalid response")
+    return result
+
+
+class CreditClosed(Refusal):
+    """A call refused for money: unsent, as its draft's held share cannot fit it
+    (`credit_tools.SpendShareClosed`), or by the provider (`PaymentRefused`). A draft returns to ready
+    and the lane idles."""
+
+
+class PaymentRefused(CreditClosed):
+    """The provider itself refused a call for payment, which leaves billing unknown. Nothing else says
+    when the balance is topped up, so admission rests the lane on its receipt
+    (`Ledger.payment_refused`)."""
+
+
 #: The wire every route this client calls speaks: OpenAI chat completions.
 WIRE = "openai"
 #: The resolved route kind of a target the router serves itself: called at the operator's router
-#: address with Praxis's own router key. `egress_proxy` is the direct loopback egress route.
+#: address with Praxis's own router key.
 ROUTED = "litellm_proxy"
 #: The provider codes the router passes through on an HTTP 429 (`error.provider_specific_fields.code`;
 #: the router's own `error.code` is the status) that mean the provider credit is spent: the lane is
@@ -114,19 +181,12 @@ def routed(route: dict[str, Any], router: Router | None) -> tuple[str, dict[str,
     return router.base_url.rstrip("/"), {"Authorization": f"Bearer {router.key()}"}
 
 
-def route_config(route: dict[str, Any], provider: str, thinking: str | None = None,
-                 router: Router | None = None) -> dict[str, Any]:
-    """The route the router resolved, with registry prices. Its `route` kind decides the form: a
-    direct loopback egress route for the configured provider, or a target the router serves itself
-    (`ROUTED`) at the operator's router address; anything else is refused by name."""
-    kind = route.get("route")
-    if kind == "egress_proxy":
-        base = loopback(route, {"provider": provider, "wire": WIRE})
-        headers = {"X-Upstream-Host": route["upstream_host"]}
-    elif kind == ROUTED:
-        base, headers = routed(route, router)
-    else:
-        raise RouteUnavailable("router resolved neither a loopback egress route nor a routed target")
+def route_config(route: dict[str, Any], router: Router | None, thinking: str | None = None) -> dict[str, Any]:
+    """The target the router resolved and serves itself (`ROUTED`), at the operator's router address,
+    with registry prices; any other route is refused by name."""
+    if route.get("route") != ROUTED:
+        raise RouteUnavailable("router did not resolve a target that it serves itself")
+    base, headers = routed(route, router)
     raw_pricing = route.get("cache_pricing")
     pricing: dict[str, Any] = raw_pricing if _is_dict(raw_pricing) else {}
     rates: dict[str, Decimal] = {}
@@ -147,7 +207,7 @@ def route_config(route: dict[str, Any], provider: str, thinking: str | None = No
     raw_capabilities = route.get("capabilities")
     capabilities: dict[str, Any] = raw_capabilities if _is_dict(raw_capabilities) else {}
     return {"model": route["deployment_id"], "rates": rates, "fields": fields,
-            "forces_tools": capabilities.get("tool_choice") is True, "routed": kind == ROUTED,
+            "forces_tools": capabilities.get("tool_choice") is True,
             "url": base + "/chat/completions", "headers": headers}
 
 
@@ -231,11 +291,11 @@ class RequestTooLarge(ValueError):
 
 
 class ChatClient:
-    def __init__(self, route: dict[str, Any], *, provider: str, source: str, family: str,
+    def __init__(self, route: dict[str, Any], *, source: str, family: str,
                  max_tokens: int, timeout: int, emit: Callable[[dict[str, Any]], None],
                  left_usd: float | None = None, thinking: str | None = None,
                  deadline: float = float("inf"), router: Router | None = None) -> None:
-        self.route = route_config(route, provider, thinking, router)
+        self.route = route_config(route, router, thinking)
         # The headroom the runner held in the ledger for this step: within the daily line less today's
         # own spend and every other live hold, and the period line less every known spend and the
         # reserve. None sends nothing.
@@ -322,16 +382,14 @@ class ChatClient:
         # Durable before the physical request, with the request's admitted bound: a call whose answer is
         # lost or unpriced counts at its own bound wherever its line is summed (`Ledger.spend`).
         with receipt(self.emit, run_id=run_id, source=self.source, family=self.family, step=step,
-                     model=self.route["model"], bound_usd=bound,
-                     **({"provider": ROUTED} if self.route["routed"] else {})) as event:
+                     model=self.route["model"], bound_usd=bound, provider=ROUTED) as event:
             headers = {**self.route["headers"], "Content-Type": "application/json",
-                       "x-llm-trace-id": event["call_id"]}
-            if self.route["routed"]:
-                # The router logs the call too. This names the receipt on the router's row, and the
-                # receipt names the router as its provider: a reader of both counts the call once.
-                headers["x-litellm-spend-logs-metadata"] = json.dumps({
-                    "callsite_id": self.source, "run_id": run_id,
-                    "trace_id": run_id, "span_id": event["call_id"]})
+                       "x-llm-trace-id": event["call_id"],
+                       # The router logs the call too. This names the receipt on the router's row, and the
+                       # receipt names the router as its provider: a reader of both counts the call once.
+                       "x-litellm-spend-logs-metadata": json.dumps({
+                           "callsite_id": self.source, "run_id": run_id,
+                           "trace_id": run_id, "span_id": event["call_id"]})}
             try:
                 timeout = min(self.timeout, max(1.0, self.deadline - time.monotonic()))
                 try:

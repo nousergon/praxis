@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from adapter_support import ROUTE, ROUTER
 from test_runner import HEAD, MODELS, Adapters
 from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
@@ -264,7 +265,6 @@ def own_meter(now: datetime, next_call_usd: float = 0.5) -> dict[str, Any]:
     inputs: BudgetInputs = {
         "pacing": {"pace_cap_percent": 80, "pace_hours": 120, "daily_allowance_points": 7},
         "plan_usage": "s3://fixture/plan.json",
-        "credit": {"snapshot": "s3://fixture/credit.json", "ceiling_microusd": 1, "period_start_day": 1},
         "lines": {"own": OWN_LINE}}
     return {**host_meters(inputs, Unpublished(), now)["own"], "next_call_usd": next_call_usd}
 
@@ -302,11 +302,8 @@ def test_an_unreadable_trace_table_stops_the_row(ledger: Ledger) -> None:
 
 
 #: A routed chat route priced so that one request's admitted bound is far above the line's floor.
-PRICED_ROUTE: dict[str, Any] = {
-    "kind": "api", "provider": "chat-provider", "route": "egress_proxy", "wire": "openai",
-    "api_base_url": "http://127.0.0.1:8990", "deployment_id": "chat-model",
-    "upstream_host": "provider.invalid",
-    "cache_pricing": {"cost_per_1m_input": 10.0, "cost_per_1m_output": 40.0, "cost_per_1m_cache_read": 1.0}}
+PRICED_ROUTE: dict[str, Any] = {**ROUTE, "cache_pricing": {
+    "cost_per_1m_input": 10.0, "cost_per_1m_output": 40.0, "cost_per_1m_cache_read": 1.0}}
 
 
 def test_a_lost_response_counts_at_its_admitted_bound(
@@ -329,7 +326,7 @@ def test_a_lost_response_counts_at_its_admitted_bound(
         return Lost()
 
     monkeypatch.setattr("urllib.request.build_opener", opener)
-    client = ChatClient(PRICED_ROUTE, provider="chat-provider", source="praxis-gemini", family="google",
+    client = ChatClient(PRICED_ROUTE, router=ROUTER, source="praxis-gemini", family="google",
                         max_tokens=8192, timeout=5, emit=Spool(tmp_path).emit, left_usd=10.0)
     with pytest.raises(urllib.error.URLError):
         client.send([{"role": "user", "content": "x" * 50_000}], run_id="r", step="draft")

@@ -98,7 +98,7 @@ def test_native_config_can_preview_without_runtime_fields(
     assert main() == 0
 
 
-def test_cli_cannot_enable_disabled_credit_lane(
+def test_cli_cannot_enable_disabled_lane(
     ledger: Ledger, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = tmp_path / "config.json"

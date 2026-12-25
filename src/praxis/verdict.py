@@ -78,7 +78,7 @@ class _Block(BaseModel):
 
 
 class _Reply(BaseModel):
-    """A chat or credit client's reply: its content blocks."""
+    """A chat client's reply: its content blocks."""
     model_config = _ENVELOPE
     content: list[_Block]
 
@@ -123,9 +123,8 @@ def verdict_call(calls: list[_Block]) -> str:
 
 
 def envelope(transport: Transport, reply: object, form: OutputForm) -> str:
-    """A reviewer reply's answer text, read from its transport's envelope: a CLI's final message, a
-    chat reply's forced verdict call or else its text, or the one forced verdict call's input as JSON.
-    A malformed envelope is a ValueError."""
+    """A reviewer reply's answer text, read from its transport's envelope: a CLI's final message, or
+    a chat reply's forced verdict call, else its text. A malformed envelope is a ValueError."""
     match transport:
         case "cli":
             if not isinstance(reply, str):
@@ -139,7 +138,5 @@ def envelope(transport: Transport, reply: object, form: OutputForm) -> str:
             if None in texts:
                 raise ValueError("text block without text")
             return "".join(t for t in texts if t is not None)
-        case "credit":
-            return verdict_call([b for b in _Reply.model_validate(reply).content if b.type == "tool_use"])
         case _:
             assert_never(transport)

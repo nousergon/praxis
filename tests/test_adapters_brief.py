@@ -230,7 +230,7 @@ RED_WHEN_FLAGGED = (
 
 class _WaivedRedRun(Adapters):
     """The runner's adapters for a waived review whose landing gate is red: the real Git draft and
-    check steps (credit lanes through a stub client), the gate going red at the check (`flag`)."""
+    check steps (API lanes through a stub client), the gate going red at the check (`flag`)."""
     commands: ClassVar[dict[str, list[str]]] = {}
 
     def __init__(self, git_adapters: GitAdapters, flag: Path) -> None:
@@ -245,9 +245,6 @@ class _WaivedRedRun(Adapters):
             self.effects.append(step)
             self.flag.touch()  # The draft's own gate run was green; the landing gate is red.
             return self.git_adapters.invoke("check", payload)
-        if step == "budget":
-            return {**super().invoke(step, payload),
-                    "credit": {name: {"allowed": True} for name in ("claude-api", "other-api")}}
         if step == "review":
             raise AssertionError("a waived review calls no reviewer")
         return super().invoke(step, payload)
@@ -260,9 +257,9 @@ class _WaivedRedRun(Adapters):
 def test_a_waived_review_then_red_checks_over_the_bound_reaches_the_retry_and_the_fix_job(
     repository: Repository, ledger: Ledger, monkeypatch: pytest.MonkeyPatch, cited: str, form: str
 ) -> None:
-    """Codex's regression for praxis PR 94, through the real runner: a credit draft whose single patch
+    """Codex's regression for praxis PR 94, through the real runner: an API draft whose single patch
     is over the review bound lands on a waived review, its checks go red with a gate verdict locating
-    the patch's last line, and both the retry (another family's credit lane) and then the fix job are
+    the patch's last line, and both the retry (another family's API lane) and then the fix job are
     briefed, in their first model turn, with the located hunk. The located path is any valid Git
     path: an underscore, a space, a non-ASCII character, a nested directory, and a `\r` or `\n`
     beside its twin. A location the draft did not change is dropped and counted; a path in the

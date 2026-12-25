@@ -162,8 +162,6 @@ def own_receipts_host(tmp_path: Path, rows: dict[str, dict[str, Any]], router: b
     line = {"source": "own_receipts", "monthly_line_usd": 20.0, "reserve_usd": 0.0, "max_age_hours": 1}
     budget = {"pacing": {"pace_cap_percent": 80, "pace_hours": 120, "daily_allowance_points": 7},
               "plan_usage": f"s3://{FIXTURE}/plan.json",
-              "credit": {"snapshot": f"s3://{FIXTURE}/credit.json", "ceiling_microusd": 1,
-                         "period_start_day": 1},
               "lines": {"own": line}}
     adapters: dict[str, object] = {"timeout_seconds": 840}
     if router:
@@ -179,7 +177,6 @@ CHAT_ROW = {"family": "h", "transport": "chat", "meter": "spend", "meter_key": "
 
 @pytest.mark.parametrize(("rows", "router"), [
     ({"a": CHAT_ROW, "b": CHAT_ROW}, True),
-    ({"a": {**CHAT_ROW, "transport": "credit"}}, True),
     ({"a": CHAT_ROW}, False),
     ({}, True),
 ])
@@ -193,16 +190,16 @@ def test_own_receipts_on_a_shared_line_or_off_the_routers_credential_is_refused(
     assert "own_receipts line own must be the spend line of exactly one chat row" in capsys.readouterr().err
 
 
-def test_an_agent_command_given_a_router_key_without_a_router_is_refused(tmp_path: Path) -> None:
-    """The configured router's address decides which key the command gets, so without one every step
-    of such a row would fail on the host."""
+def test_a_row_that_calls_the_router_without_one_configured_is_refused(tmp_path: Path) -> None:
+    """Such a row would pass the check and hold its lane at its first call on the host."""
     policy = ["agent", "-c", "shell_environment_policy.inherit=core"]
-    row = {**ROW, "family": "h", "draft_argv": policy, "review_argv": policy,
-           "router_key_env": {"ROUTER_KEY": "FIXTURE"}}
-    host.load(own_receipts_host(tmp_path, {"a": CHAT_ROW, "h": row}))
-    with pytest.raises(ValueError, match=r"router_key_env of model h needs adapters\.router"):
-        host.load(write(tmp_path, {**CONFIG, "runner": {**RUNNER, "models": {
-            **cast(dict[str, Any], RUNNER["models"]), "h": row}}}))
+    agent = {**ROW, "family": "h", "draft_argv": policy, "review_argv": policy,
+             "router_key_env": {"ROUTER_KEY": "FIXTURE"}}
+    host.load(own_receipts_host(tmp_path, {"a": CHAT_ROW, "h": agent}))
+    for row in (agent, {**CHAT_ROW, "meter": "prepaid"}):
+        with pytest.raises(ValueError, match=r"model h calls the router and needs adapters\.router"):
+            host.load(write(tmp_path, {**CONFIG, "runner": {**RUNNER, "models": {
+                **cast(dict[str, Any], RUNNER["models"]), "h": row}}}))
 
 
 def test_config_check_names_every_combination_no_drafter_or_reviewer_covers(
@@ -351,8 +348,6 @@ def gate_item(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
 SIGNALS = {
     "budget": {"pacing": {"pace_cap_percent": 98, "pace_hours": 153, "daily_allowance_points": 5},
                "plan_usage": f"s3://{FIXTURE}/plan.json",
-               "credit": {"snapshot": f"s3://{FIXTURE}/credit.json", "ceiling_microusd": 100,
-                          "period_start_day": 8},
                "lines": {"m": {"source": "provider_billing", "reading": f"s3://{FIXTURE}/billing.json",
                                "monthly_line_usd": 10.0, "reserve_usd": 0.0, "max_age_hours": 2}}},
     "alerts": {"log": f"s3://{FIXTURE}/alerts/", "registry": f"s3://{FIXTURE}/registry/", "label": "alerts",
@@ -2148,7 +2143,7 @@ def test_the_host_runs_the_budget_step_and_the_alert_intake_and_reports_an_unrea
     path = write(tmp_path, {**CONFIG, "signals": SIGNALS})
     monkeypatch.setattr(host, "S3", Unreadable)
     assert host.main(["--config", str(path), "budget"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"models": {"draft": {}, "review": {}, "m": {}}}
+    assert json.loads(capsys.readouterr().out) == {"models": {"draft": {}, "m": {}}}
     monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
     monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]

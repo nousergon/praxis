@@ -247,7 +247,7 @@ def test_found_done_review_is_of_the_base_with_the_claim_and_no_diff(
     def handle(messages: list[dict[str, Any]]) -> dict[str, Any]:
         seen.append(str(messages[0]["content"]))
         return {"content": [{"type": "tool_use", "name": "verdict", "input": {
-            "head": None, "verdict": "pass", "reason": "line 1 says it", "findings": []}}],
+            "head": p["head"], "verdict": "pass", "reason": "line 1 says it", "findings": []}}],
             "usage": {}, "model": "m"}
 
     _stub_client(adapter, monkeypatch, handle)
@@ -448,7 +448,7 @@ def test_a_proposal_review_is_of_the_base_with_the_stop_and_the_proposal(
     def handle(messages: list[dict[str, Any]]) -> dict[str, Any]:
         seen.append(str(messages[0]["content"]))
         return {"content": [{"type": "tool_use", "name": "verdict", "input": {
-            "head": None, "verdict": "pass", "reason": "covers it", "findings": []}}],
+            "head": p["head"], "verdict": "pass", "reason": "covers it", "findings": []}}],
             "usage": {}, "model": "m"}
 
     _stub_client(adapter, monkeypatch, handle)
@@ -479,7 +479,7 @@ def test_a_proposal_review_records_that_the_proposal_met_the_contract(
              draft_family="openai", reviewer="claude-api")
     _stub_client(adapter, monkeypatch, lambda messages: {
         "content": [{"type": "tool_use", "name": "verdict",
-                     "input": {"head": None, "verdict": "pass", "reason": "covers it",
+                     "input": {"head": p["head"], "verdict": "pass", "reason": "covers it",
                                "findings": []}}], "usage": {}, "model": "m"})
     assert adapter.invoke("review", p)["proposal_checked"] is True
 

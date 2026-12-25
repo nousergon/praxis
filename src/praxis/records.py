@@ -389,11 +389,10 @@ class Finding(BaseModel):
 
 class ReviewVerdict(BaseModel):
     """A reviewer's answer for the head supplied in validation context. Its JSON Schema is
-    the credit tool input and the CLI output schema, with every field required (`STRICT`)."""
+    the verdict tool input and the CLI output schema, with every field required (`STRICT`)."""
     model_config = CONTRACT
-    #: The exact head reviewed; a CLI or chat reviewer must name it (`adapters.review`), null when the
-    #: transport binds the head itself (the credit tool call).
-    head: Sha | None
+    #: The exact head reviewed; the reviewer must name it (`adapters.review`).
+    head: Sha
     verdict: VerdictKind
     reason: Text
     findings: list[Finding]
@@ -421,8 +420,7 @@ class ReviewVerdict(BaseModel):
                                       "a verdict names at most {most} tests to reproduce",
                                       {"most": MAX_REPRODUCE})
         expected = context.get("head")
-        if expected is None or (self.head != expected and
-                                not (self.head is None and context.get("head_bound") is True)):
+        if expected is None or self.head != expected:
             raise PydanticCustomError("wrong_head", "review did not name the exact head")
         return self
 
@@ -437,7 +435,7 @@ class ReviewVerdict(BaseModel):
 #: the whole verdict is none and another reviewer decides. A reproduction the landing gate's sandbox
 #: could not run is the runner's (`reproduction_could_not_run`: the item is held uncounted).
 #: The runner counts each (`invalid_verdicts`), except a reviewer refused for payment
-#: (`credit_closed`, `credit.PaymentRefused`): that is its lane's budget stop, never a fault
+#: (`credit_closed`, `chat.PaymentRefused`): that is its lane's budget stop, never a fault
 #: (`run.Runner.review`).
 VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head",
                          "route_unavailable", "refuted", "reproduction_could_not_run", "credit_closed"]
@@ -1037,20 +1035,10 @@ Usd = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 @with_config(CLOSED)
 class Pacing(TypedDict):
-    """The pace a plan window or credit line is spent at (`budget.evaluate`)."""
+    """The pace a plan window is spent at (`budget.evaluate`)."""
     pace_cap_percent: Annotated[float, Field(ge=0, le=100)]
     pace_hours: Annotated[float, Field(gt=0)]
     daily_allowance_points: Annotated[float, Field(ge=0, le=100)]
-
-
-@with_config(CLOSED)
-class CreditLine(TypedDict):
-    """A recurring prepaid line: the ledger snapshot its proxy publishes, and the line itself. A
-    snapshot counts only when it names one of the line's monthly periods with this ceiling."""
-    snapshot: S3Url
-    ceiling_microusd: Annotated[int, Field(gt=0)]
-    #: Each period starts at 00:00Z on this day of a month (1-28, present in every month).
-    period_start_day: Annotated[int, Field(ge=1, le=28)]
 
 
 @with_config(CLOSED)
@@ -1086,8 +1074,6 @@ class BudgetInputs(TypedDict):
     pacing: Pacing
     #: The plan's weekly usage window reading (the `draft` pace meter).
     plan_usage: S3Url
-    #: The review line's credit ledger (the `review` pace meter), where a model has the `credit` meter.
-    credit: NotRequired[CreditLine]
     #: Dollar lines by the model row whose meter they are.
     lines: dict[Name, Annotated[SpendLine, AfterValidator(_spend_line)]]
 
@@ -1541,7 +1527,6 @@ class AdapterSettings(TypedDict):
     draft_call_backstop: NotRequired[Positive]
     router_context: NotRequired[Text]
     router: NotRequired[RouterSettings]
-    credit: NotRequired[Settings]
 
 
 @with_config(CLOSED)
@@ -1658,17 +1643,18 @@ def _own_receipts(config: HostConfigSpec) -> None:
                              "on the router's credential")
 
 
-def _router_keys(config: HostConfigSpec) -> None:
-    """A row's `router_key_env` holds the key that the configured router takes, so it needs one."""
+def _routed_rows(config: HostConfigSpec) -> None:
+    """A `chat` row calls the configured router, and a row's `router_key_env` holds the key that it
+    takes, so each needs one; without it the lane would hold at its first call."""
     for name, row in config["runner"]["models"].items():
-        if "router_key_env" in row and "router" not in config["adapters"]:
-            raise ValueError(f"router_key_env of model {name} needs adapters.router")
+        if "router" not in config["adapters"] and (row.get("transport") == "chat" or "router_key_env" in row):
+            raise ValueError(f"model {name} calls the router and needs adapters.router")
 
 
 def _host(config: HostConfigSpec) -> HostConfigSpec:
     _worker_room(config)
     _own_receipts(config)
-    _router_keys(config)
+    _routed_rows(config)
     names = [repo.split("/")[1] for repo in config["routes"]]
     if len(names) != len(set(names)):
         raise ValueError("two routed repositories share a checkout name")
@@ -1716,7 +1702,7 @@ APPLY: Final[Mapping[str, str | Mapping[str, str]]] = MappingProxyType({
     "adapters": MappingProxyType({
         "timeout_seconds": "reload", "step_seconds": "reload", "found_done_gate": "reload",
         "gate_concurrency": "reload", "gate_permit_wait_seconds": "reload", "draft_call_backstop": "reload",
-        "router_context": "restart", "router": "restart", "credit": "restart"}),
+        "router_context": "restart", "router": "restart"}),
     "review_requests": "reload", "retention": "reload", "signals": "reload", "deploy": "restart",
     "systemd": "restart"})
 

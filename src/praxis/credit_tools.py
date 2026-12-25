@@ -10,8 +10,7 @@ from pathlib import Path
 from time import perf_counter  # A request's seconds, apart from the deadline clock tests replace.
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast
 
-from praxis.chat import RequestTooLarge, SpendLineReached
-from praxis.credit import CreditClosed
+from praxis.chat import CreditClosed, RequestTooLarge, SpendLineReached
 from praxis.ledger import SPEND_LINE_STOP, SPEND_SHARE_WAIT
 from praxis.records import GATE_PHASES
 
@@ -289,8 +288,8 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
     ``checks`` runs the repository's landing gate on the current changes: "" when green, else what
     is red, its first line naming the red checks. A finish is never taken on the model's word:
     the runner runs ``checks`` itself, and a red answer goes back to the model as its next turn.
-    No turn or token line: the only spend ceiling is the family's monthly budget (the credit
-    tranche), which fails closed at the router. ``deadline`` (a monotonic time, or a callable that
+    No turn or token line: the only spend ceiling is the row's own line, or its
+    provider's prepaid balance. ``deadline`` (a monotonic time, or a callable that
     answers it as it stands, since the step grants a gate's permit wait back) is the step's own
     timeout less the runner's closing work; past it, the draft stops with the red checks named.
     ``call_backstop`` caps the model calls (`CALL_BACKSTOP`), and the same tool call with the same
@@ -364,7 +363,6 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
             continue
         if result["stop_reason"] != "tool_use" or not calls:
             return "incomplete tool turn"
-        # The router repeats the turn in the proxy's funded vocabulary, or refuses it by name.
         messages.append({"role": "assistant", "content": content})
         outputs: list[dict[str, Any]] = []
         for call in calls:

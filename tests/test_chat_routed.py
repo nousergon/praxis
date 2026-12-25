@@ -25,8 +25,7 @@ from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
 from praxis.adapters import RESOLVER_CREDENTIAL_ENV, RESOLVER_URL_ENV, GitAdapters
-from praxis.chat import CREDIT_EXHAUSTED, ROUTED, ChatClient, router_key
-from praxis.credit import CreditClosed, PaymentRefused
+from praxis.chat import CREDIT_EXHAUSTED, ROUTED, CreditClosed, PaymentRefused, router_key
 from praxis.ledger import RUNNER_FAILED, Ledger
 from praxis.models import table
 from praxis.process import CommandFailed, RouteUnavailable, runner_fault
@@ -130,8 +129,8 @@ def test_a_routed_chat_target_is_called_through_the_router_not_refused(
 ) -> None:
     """The resolver is given the operator's router address and credential name, so it admits the
     router's own route; the call goes there with Praxis's router key, and its cost (cached prompt
-    tokens at the cache-read price) is recorded on the call's receipt exactly as a loopback egress
-    call's is, where the spend meter reads it."""
+    tokens at the cache-read price) is recorded on the call's receipt, where the
+    spend meter reads it."""
     adapter, _, _ = repository
     resolved: list[dict[str, str]] = []
     routed(adapter, monkeypatch, ROUTE, resolved=resolved)
@@ -316,24 +315,23 @@ def test_a_prepaid_reviewer_whose_balance_is_spent_is_a_budget_stop_never_a_revi
     assert not claim.runner_faults and claim.review_retry is not None and claim.review_retry["faults"] == 0
 
 
-def refused_call(ledger: Ledger, lane: str, error: type[CreditClosed]) -> None:
+def refused_call(ledger: Ledger, lane: str, error: type[Exception]) -> None:
     """The receipt of a call of `lane` that ended with `error`."""
     record_call(ledger, {"call_id": uuid.uuid4().hex, "run_id": "r", "source": "praxis-" + lane,
                          "started_at": datetime.now(UTC).isoformat(), "family": "x", "status": "failed",
                          "error_type": error.__name__})
 
 
-def test_a_credit_proxy_that_restarted_never_rests_its_lane_for_an_hour(ledger: Ledger) -> None:
-    """The credit proxy answers for its lane at every pass, so a call it refused while it restarted says
-    nothing about the next: only a provider's refusal for payment rests a lane."""
+def test_a_call_that_failed_for_another_reason_never_rests_its_lane_for_an_hour(ledger: Ledger) -> None:
+    """A call its router could not serve says nothing about the balance: only a provider's refusal for
+    payment rests a lane."""
     ledger.admit(issue(complexity="low"))
     runner = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, admission=READY,
                     drafters=["claude-api"])
-    now, budget = datetime.now(UTC), {"credit": {"claude-api": {"allowed": True}}}
-    refused_call(ledger, "claude-api", CreditClosed)
-    assert runner.refusals(budget, now, ["claude-api"]) == {"claude-api": None}
+    refused_call(ledger, "claude-api", RouteUnavailable)
+    assert runner.refusals({}, datetime.now(UTC), ["claude-api"]) == {"claude-api": None}
     refused_call(ledger, "claude-api", PaymentRefused)
-    assert "for payment" in str(runner.refusals(budget, datetime.now(UTC), ["claude-api"])["claude-api"])
+    assert "for payment" in str(runner.refusals({}, datetime.now(UTC), ["claude-api"])["claude-api"])
 
 
 def test_an_agent_job_whose_reviewer_has_no_credit_is_not_drafted_without_end(ledger: Ledger) -> None:
@@ -361,7 +359,7 @@ def test_an_agent_job_whose_reviewer_has_no_credit_is_not_drafted_without_end(le
 
 def closing(ledger: Ledger, closed: set[str], opened: set[str],
             models: dict[str, dict[str, Any]] | None = None) -> Adapters:
-    """Lanes on one credit meter each, `opened` with headroom; the reviewers in `closed` are refused for
+    """Prepaid lanes, those in `opened` with a route; the reviewers in `closed` are refused for
     payment, any other passes."""
     lanes = models or LANES
 
@@ -377,7 +375,7 @@ def closing(ledger: Ledger, closed: set[str], opened: set[str],
                 return {"head": HEAD, "family": family, "verdict": "pass", "reason": "ok", "findings": []}
             result = super().invoke(step, payload)
             if step == "budget":
-                result["credit"] = {name: {"allowed": name in opened} for name in lanes}
+                result["unavailable"] = {name: "RouteUnavailable" for name in lanes if name not in opened}
             elif step == "draft":
                 kept: dict[str, Any] = payload.get("review_retry") or {}
                 result["family"] = kept.get("family") or payload["draft_family"]
@@ -461,7 +459,7 @@ def test_a_model_that_caches_on_request_is_asked_priced_and_answers_by_the_force
     routed(adapter, monkeypatch, route)
     sent: list[urllib.request.Request] = []
     answering(monkeypatch, sent)
-    client = cast(ChatClient, adapter.client(LANE, {"spend_left_usd": {LANE: 1.0}}))
+    client = adapter.client(LANE, {"spend_left_usd": {LANE: 1.0}})
     tool = {"name": "verdict", "description": "d", "input_schema": {"type": "object"}}
     client.send([{"role": "user", "content": "x"}], run_id="r", step="review", answer_with=tool)
     request = json.loads(cast(bytes, sent[0].data))
@@ -472,7 +470,7 @@ def test_a_model_that_caches_on_request_is_asked_priced_and_answers_by_the_force
     assert client.cost(usage) == pytest.approx((100 * 2.0 + 500 * 2.5 + 400 * 0.5 + 100 * 8.0) / 1e6)
     assert client.bound_usd(0) == pytest.approx((8192 * 2.5 + client.max_tokens * 8.0) / 1e6, abs=1e-6)
     routed(adapter, monkeypatch, {**route, "cache_pricing": ROUTE["cache_pricing"]})
-    unpriced = cast(ChatClient, adapter.client(LANE))
+    unpriced = adapter.client(LANE)
     assert "cache_control" not in unpriced.route["fields"]  # Never asked for what cannot be priced.
     with pytest.raises(ValueError, match="no registry price"):
         unpriced.cost(usage)
@@ -525,7 +523,7 @@ def test_a_resolver_that_cannot_reach_the_router_holds_the_lane_and_never_fails_
     ({**ROUTE, "wire": "anthropic"}, None, "router did not resolve an OpenAI-wire API target"),
     ({**ROUTE, "deployment_id": ""}, None, "router did not resolve an OpenAI-wire API target"),
     ({**ROUTE, "route": "openrouter"}, None,
-     "router resolved neither a loopback egress route nor a routed target"),
+     "router did not resolve a target that it serves itself"),
     ({**ROUTE, "cache_pricing": {}}, None, "chat route carries no complete registry price"),
     (ROUTE, {"base_url": BASE, "credential_secret": "UNSET_CREDENTIAL"},
      "no value for the router credential UNSET_CREDENTIAL"),
@@ -701,3 +699,56 @@ def test_a_provider_503_is_a_runner_fault_not_a_finding(
     refused, _, _ = adapter.ask(LANE, repository[1], "review", {
         "claim": "review-test", "spend_left_usd": {LANE: 1.0}}, "a" * 40)
     assert isinstance(refused, Refused) and refused.code == "route_unavailable"
+
+
+def test_read_rejects_non_object_json_with_type_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import urllib.request
+
+    from praxis.chat import read
+
+    class Opener:
+        def open(self, request: urllib.request.Request | str, timeout: int) -> io.BytesIO:
+            return io.BytesIO(b"[]")
+
+    def build_opener(*handlers: object) -> Opener:
+        return Opener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", build_opener)
+    with pytest.raises(TypeError, match="invalid response"):
+        read("http://127.0.0.1:1/test", timeout=1)
+
+
+def test_a_model_call_that_drips_keep_alive_bytes_is_cut_at_its_deadline() -> None:
+    """2026-12-21: a socket timeout restarts on every byte, so a provider sending keep-alive bytes
+    held a draft's model call past the step deadline. The whole call is now bounded."""
+    import socket
+    import threading
+    import time
+
+    from praxis.chat import read
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    stop = threading.Event()
+
+    def drip() -> None:
+        conn, _ = server.accept()
+        conn.recv(65536)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
+        with conn:
+            # Ten seconds at most, so an unbounded read fails this test instead of hanging it.
+            for _ in range(100):
+                if stop.wait(0.1):
+                    return
+                conn.sendall(b"\n")
+            conn.sendall(b"{}")
+
+    threading.Thread(target=drip, daemon=True).start()
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        read(f"http://127.0.0.1:{server.getsockname()[1]}/", timeout=1.0)
+    stop.set()
+    server.close()
+    assert time.monotonic() - started < 2
