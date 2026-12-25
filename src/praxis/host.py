@@ -63,6 +63,7 @@ from praxis import (
     policy,
     records,
     retention,
+    review_request,
     sandbox,
     work_policy,
 )
@@ -180,8 +181,10 @@ PROGRESS_SECONDS = PROGRESS_TICKS * TICK_SECONDS + FRESH_SECONDS
 #: A slot that exited is restarted no sooner than this.
 RESTART_SECONDS = 60.0
 MAX_SLOTS_PER_LANE = 8
-#: The intake counts that mean an item became claimable.
-READY_COUNTS = ("admitted", "refreshed", intake.ADOPTED, "requeued")
+#: The intake count of review requests newly waiting (`review_intake`), and of all that wait.
+REVIEWS_ADMITTED, REVIEWS_WAITING = "review requests admitted", "review requests waiting"
+#: The intake counts that mean an item, or a review request, became claimable.
+READY_COUNTS = ("admitted", "refreshed", intake.ADOPTED, "requeued", REVIEWS_ADMITTED)
 #: The steps whose GitHub calls are made on the tracker, not on the item's repository.
 TRACKER_STEPS = frozenset({"file"})
 #: The Git host the GitHub App serves (its credential helper refuses any other).
@@ -545,7 +548,9 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         **{key: argv for key, argv in rendered.items() if " " not in key},
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
-                           "native": native}
+                           "native": native,
+                           **({"review_requests": dict(requests)}
+                              if (requests := config.get("review_requests")) is not None else {})}
     return {**config["runner"], **top, "native": {**config["adapters"], **native}}
 
 
@@ -920,6 +925,19 @@ class Watch:
     settled: tuple[tuple[object, ...], ...] | None = None
     asked: tuple[tuple[tuple[object, ...], ...], tuple[object, ...]] | None = None
     since: float | None = None
+    #: The review list as the last ledger pass read it (`review_request.list_print`), and how many
+    #: review requests that pass left waiting.
+    reviews: tuple[object, ...] | None = None
+    waiting: int = 0
+
+    def read_reviews(self, config: HostConfigSpec) -> tuple[object, ...] | None:
+        """The review list's print, or None when none is configured or it is unreadable (a change)."""
+        if (settings := config.get("review_requests")) is None:
+            return None
+        try:
+            return review_request.list_print(tracker_transport(config, settings["repo"]), settings)
+        except Exception:  # noqa: BLE001 - unreadable is a change, so the ledger pass runs.
+            return None
 
     def read_listing(self, config: HostConfigSpec) -> tuple[tuple[int, str], ...] | None:
         try:
@@ -943,14 +961,17 @@ class Watch:
         """Whether GitHub still shows what the last ledger pass left: the same ready listing and the
         same state of every waiting pull request."""
         return (self.listing is not None and self.read_listing(config) == self.listing
-                and self.read_pulls(config, self.pulls) == self.prints)
+                and self.read_pulls(config, self.pulls) == self.prints
+                and ("review_requests" not in config
+                     or (self.reviews is not None and self.read_reviews(config) == self.reviews)))
 
     def busy(self, config: HostConfigSpec) -> bool:
         """Whether the listing holds an issue other than a waiting pull request's, which intake may
         act on by time alone (a retry's backoff, a blocker closed), so the idle tick gives it intake."""
         tracker = issue_spec.tracker_key(config["tracker"])
         waiting = {issue for issue_repo, issue, *_ in self.pulls if issue_repo == tracker}
-        return any(number not in waiting for number, _ in self.listing or ())
+        # A review request left waiting (no reviewer could run) is retried on each idle tick.
+        return bool(self.waiting) or any(number not in waiting for number, _ in self.listing or ())
 
     def settle(self, prints: tuple[tuple[object, ...], ...] | None,
                answered: tuple[object, ...]) -> tuple[bool, bool]:
@@ -1032,7 +1053,17 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
                 watch.settled, watch.asked = prints, None
             elif woken and (settling or retrying) and prints is not None:
                 watch.asked = (prints, tuple(requested.get((row[0], row[1])) for row in pulls))
-        return {**counts, "woken": woken}
+        if "review_requests" not in config:
+            return {**counts, "woken": woken}
+        # After the items' intake and wake, so an unreadable review list fails this step without
+        # holding back an item; a request it admitted or left waiting wakes the slots, any of which
+        # answers it (`reviews_wake`).
+        reviews = review_intake(config, ledger, watch)
+        if reviews_wake(reviews):
+            woken += wake_workers(processes, lanes, ready=True, agent_jobs=False, awaiting_github=False,
+                                  agent_lanes=document.get("agent_lanes") or [],
+                                  drafts=lambda lane: drafts(document, lane))
+        return {**counts, **reviews, "woken": woken}
 
     if resting is None:
         step("intake", admit)
@@ -1041,6 +1072,33 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
             context = argparse.Namespace(tick=Tick(now, ledger, dict(reports)))
             step(registered.key, lambda run=registered.run, context=context: run(config, context))
     return {**reports.pop("intake", {"outcome": "ok", "resting": True}), **reports}
+
+
+def reviews_wake(reviews: Mapping[str, int]) -> bool:
+    """Pure. Whether a ledger pass's review intake wakes the slots: a request it admitted, or one
+    still waiting because no reviewer could run when last claimed (a spend, credit or route refusal
+    that may since have cleared). The idle tick's pass forced by `Watch.busy` reads the list
+    unchanged and admits nothing, so waking on admissions alone would retry a waiting request at most
+    once; waking on waiting requests retries it on every idle tick."""
+    return bool(reviews[REVIEWS_ADMITTED] or reviews[REVIEWS_WAITING])
+
+
+def review_intake(config: HostConfigSpec, ledger: Ledger, watch: Watch | None) -> dict[str, int]:
+    """Read the review list into the ledger (`review_request.intake`) when its print changed since
+    the last pass read it (always without a `watch`), and count the requests waiting. Called only
+    from a ledger pass, so a resting serve never reaches it."""
+    settings = config.get("review_requests")
+    if settings is None:
+        return {REVIEWS_ADMITTED: 0, REVIEWS_WAITING: 0}
+    transport = tracker_transport(config, settings["repo"])
+    printed = review_request.list_print(transport, settings)
+    admitted = 0
+    if watch is None or printed != watch.reviews:
+        admitted = review_request.intake(transport, ledger, settings, config["routes"])
+    waiting = ledger.waiting_requests()
+    if watch is not None:
+        watch.reviews, watch.waiting = printed, waiting
+    return {REVIEWS_ADMITTED: admitted, REVIEWS_WAITING: waiting}
 
 
 def meters(config: HostConfigSpec, now: datetime | None = None) -> dict[str, Any]:

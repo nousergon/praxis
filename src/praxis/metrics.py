@@ -43,6 +43,7 @@ from praxis.ledger import (
     PERSON_PARKS,
     PROPOSAL_REFUSED,
     REASONS,
+    REQUEST_WAITING,
     SPEND_LINE_STOPPED,
     SPEND_SHARE_WAIT,
     STOP_NOTICE_WINDOW,
@@ -273,6 +274,9 @@ QUERIES = {
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge'""",
     #: The same, among Praxis's own pull requests handed to GitHub's auto-merge (no red line, no
     #: adoption): these merge with no person, so a long wait is a stuck merge, not a review.
+    #: The review request that has waited longest for a verdict or a cancellation (`review_request`).
+    "review_waiting": """SELECT repo||'#'||pull||' r'||round item, requested_at entered
+        FROM praxis.review_requests WHERE """ + REQUEST_WAITING + """ ORDER BY requested_at LIMIT 1""",
     "pending_armed": """SELECT repo||'#'||issue item, """ + PENDING_ENTERED + """
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge'
           AND receipt->>'auto_merge'='true' AND receipt->'red_lines'='[]'::jsonb
@@ -516,6 +520,11 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
         if pending := rows(query, ENGINE):
             out[name] = minutes(now, pending[0]["entered"])
             detail[name] = f"Oldest {pending[0]['item']}, since {pending[0]['entered']}."
+    out["review_request_oldest_minutes"] = 0
+    if waiting := rows("review_waiting"):
+        out["review_request_oldest_minutes"] = minutes(now, waiting[0]["entered"])
+        detail["review_request_oldest_minutes"] = (f"Oldest {waiting[0]['item']}, requested "
+                                                   f"{waiting[0]['entered']}.")
     person = rows("pending_person", ENGINE)
     out["waiting_for_person"] = len(person)
     out["waiting_for_person_oldest_hours"] = (
