@@ -371,137 +371,6 @@
       "title": "CreditLine",
       "type": "object"
     },
-    "Deploy": {
-      "additionalProperties": false,
-      "description": "How `praxis deploy` installs this host: the one definition of the worker's identity, the\nrelease root (`releases/`, `venvs/`, `current`, `previous`, `activation.json`)\nand the units rendered from them.",
-      "properties": {
-        "caps": {
-          "$ref": "#/$defs/UnitCaps"
-        },
-        "group": {
-          "minLength": 1,
-          "title": "Group",
-          "type": "string"
-        },
-        "health_seconds": {
-          "minimum": 0,
-          "title": "Health Seconds",
-          "type": "integer"
-        },
-        "home": {
-          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
-          "title": "Home",
-          "type": "string"
-        },
-        "python": {
-          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
-          "title": "Python",
-          "type": "string"
-        },
-        "release": {
-          "$ref": "#/$defs/DeployRelease"
-        },
-        "root": {
-          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
-          "title": "Root",
-          "type": "string"
-        },
-        "service": {
-          "patternProperties": {
-            "^[A-Z][A-Za-z]+$": {
-              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-              "type": "string"
-            }
-          },
-          "title": "Service",
-          "type": "object"
-        },
-        "source": {
-          "$ref": "#/$defs/DeploySource"
-        },
-        "unit": {
-          "patternProperties": {
-            "^[A-Z][A-Za-z]+$": {
-              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-              "type": "string"
-            }
-          },
-          "title": "Unit",
-          "type": "object"
-        },
-        "user": {
-          "minLength": 1,
-          "title": "User",
-          "type": "string"
-        }
-      },
-      "required": [
-        "user",
-        "group",
-        "home",
-        "root",
-        "python",
-        "release",
-        "source"
-      ],
-      "title": "Deploy",
-      "type": "object"
-    },
-    "DeployRelease": {
-      "additionalProperties": false,
-      "description": "The Praxis release a host runs: its version and the SHA-256 of its published host lock\n(`praxis-host.lock`), which pins every transitive package by hash, the wheel's own included.",
-      "properties": {
-        "lock_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
-          "title": "Lock Sha256",
-          "type": "string"
-        },
-        "version": {
-          "pattern": "^[0-9]+(?:\\.[0-9]+)*(?:\\.post[0-9]+)?$",
-          "title": "Version",
-          "type": "string"
-        }
-      },
-      "required": [
-        "version",
-        "lock_sha256"
-      ],
-      "title": "DeployRelease",
-      "type": "object"
-    },
-    "DeploySource": {
-      "additionalProperties": false,
-      "description": "The operator's configuration repository: fetched by `praxis deploy`, checked out on the host.",
-      "properties": {
-        "branch": {
-          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-          "title": "Branch",
-          "type": "string"
-        },
-        "checkout": {
-          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
-          "title": "Checkout",
-          "type": "string"
-        },
-        "config": {
-          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
-          "title": "Config",
-          "type": "string"
-        },
-        "repository": {
-          "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",
-          "title": "Repository",
-          "type": "string"
-        }
-      },
-      "required": [
-        "repository",
-        "checkout",
-        "config"
-      ],
-      "title": "DeploySource",
-      "type": "object"
-    },
     "HeartbeatMetric": {
       "additionalProperties": false,
       "description": "The service's liveness metric (CloudWatch `PutMetricData`), which an off-host alarm reads.",
@@ -1262,6 +1131,45 @@
       "title": "SweepDaySettings",
       "type": "object"
     },
+    "Systemd": {
+      "additionalProperties": false,
+      "description": "What Praxis adds to the units it renders (`praxis deploy --render`), beside the `deploy`\nsection that `nousergon_lib.host_deploy` owns and validates: directives for the worker unit's\n[Unit] and [Service] sections (dependencies, slice, CPU and stop bounds) and each unit's memory\ncap. A directive Praxis sets itself is refused (`deploy.SET`), and the memory directives a\n`caps.worker` entry renders are refused beside it (`CAP_DIRECTIVES`). `deploy_paths` are\nfurther paths the deploy unit may write, each skipped where absent: while a host's cutover from\nPraxis's own deployer is open, either deployer may run under the other's loaded unit, and that\ndeployer fetched into a checkout outside the release root.",
+      "properties": {
+        "caps": {
+          "$ref": "#/$defs/UnitCaps"
+        },
+        "deploy_paths": {
+          "items": {
+            "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+            "type": "string"
+          },
+          "title": "Deploy Paths",
+          "type": "array"
+        },
+        "service": {
+          "patternProperties": {
+            "^[A-Z][A-Za-z]+$": {
+              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            }
+          },
+          "title": "Service",
+          "type": "object"
+        },
+        "unit": {
+          "patternProperties": {
+            "^[A-Z][A-Za-z]+$": {
+              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            }
+          },
+          "title": "Unit",
+          "type": "object"
+        }
+      },
+      "title": "Systemd",
+      "type": "object"
+    },
     "UnitCap": {
       "additionalProperties": false,
       "description": "One unit's memory bounds: `high` throttles and reclaims (`MemoryHigh=`), `max` is the hard\nlimit past which the kernel kills it (`MemoryMax=`).",
@@ -1286,7 +1194,7 @@
     },
     "UnitCaps": {
       "additionalProperties": false,
-      "description": "The memory caps rendered into each unit `praxis deploy` installs; a unit without one renders\nnone.",
+      "description": "The memory caps rendered into each unit `praxis deploy --render` writes; a unit without one\nrenders none.",
       "properties": {
         "beat": {
           "$ref": "#/$defs/UnitCap"
@@ -1374,7 +1282,9 @@
       "type": "string"
     },
     "deploy": {
-      "$ref": "#/$defs/Deploy"
+      "additionalProperties": true,
+      "title": "Deploy",
+      "type": "object"
     },
     "dsn_parameter": {
       "pattern": "^(?:/[A-Za-z0-9_.-]+)+(?![\\s\\S])",
@@ -1454,6 +1364,9 @@
       "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
       "title": "State Root",
       "type": "string"
+    },
+    "systemd": {
+      "$ref": "#/$defs/Systemd"
     },
     "tracker": {
       "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",

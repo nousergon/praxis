@@ -19,7 +19,7 @@ wake-up. `praxis.working_now` lists each item a worker holds now (claimed, draft
 lease past `lease_until` as not responding. `praxis.recently_finished` lists the 20 items that most
 recently reached a terminal stage, newest first: `repo`, `issue`, `item`, `stage` and `finished_at`
 (`done_at`, or `updated_at` where a needs_fix move left `done_at` unset).
-With the host configuration's `console_views_schema` set, `qualify` also exposes them in that
+With the host configuration's `console_views_schema` set, `migrate` also exposes them in that
 existing schema as `praxis_working` and `praxis_done`; a missing schema is refused by name, never
 created.
 Tracker intake validates the [issue admission contract](decisions/2026-12-20-issue-admission-contract.md)
