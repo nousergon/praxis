@@ -355,6 +355,15 @@ RUN_WAITS_FOR_MERGE = """observed AS (
               WHERE run_id IN (SELECT claim_token FROM advanced) RETURNING run_id)"""
 
 
+#: A claim the ledger takes back without a terminal stage (`unclaim`, `retire`) ends its run in the
+#: same statement, after a `retired` step, so the run owes its ending record (`publish_ends`) even
+#: when the runner's own terminal step never follows; that step, when it does, overwrites the outcome.
+RUN_ENDS = """observed AS (
+              UPDATE praxis.runs SET outcome={outcome},reason=%s,updated_at=now(),last_seen=now(),
+                ended_at=coalesce(ended_at,now())
+              WHERE run_id=%s AND EXISTS (SELECT 1 FROM retired) RETURNING run_id)"""
+
+
 #: SQL: the `reason_code` a withdrawal's history entry records, from intake's reason `{why}`, which
 #: leads with its code when it has one (`intake.ContractRefused.reason`): each withdrawal records it,
 #: so a count, an alarm or a notice reads the code rather than parsing the reason.
@@ -890,7 +899,8 @@ class Ledger:
                    terminal: bool = False, reviewer: str = "", family: str = "",
                    policy_rule: str | None = None, policy_sha: str | None = None) -> None:
         """The run row with its call totals from the trace rows: every call's count and cost, and the
-        draft step's turns, output tokens and largest single turn, and the largest request."""
+        draft step's turns, output tokens and largest single turn, and the largest request. A terminal
+        step ends the run, which then owes its ending record again (`publish_ends`)."""
         source = "praxis-" + lane
         self._execute("""WITH t AS (SELECT *,record->'krepis' k,record->'krepis'->>'step'='draft' d
               FROM nousergon.llm_trace_v1 WHERE run_id=%s), c AS (SELECT count(*) n,
@@ -908,6 +918,7 @@ class Ledger:
                    %s,%s,%s,now(),c.n,c.usd,%s,%s,c.turns,c.tokens_out,c.max_turn,c.max_request,%s,%s FROM c
             ON CONFLICT(run_id) DO UPDATE SET doing=EXCLUDED.doing,last_seen=now(),state_changed_at=now(),
              ended_at=EXCLUDED.ended_at,outcome=EXCLUDED.outcome,reason=EXCLUDED.reason,
+             end_published_at=CASE WHEN EXCLUDED.ended_at IS NULL THEN praxis.runs.end_published_at END,
              updated_at=now(),call_count=EXCLUDED.call_count,cost_usd=EXCLUDED.cost_usd,
              reviewer=CASE WHEN EXCLUDED.reviewer='' THEN praxis.runs.reviewer ELSE EXCLUDED.reviewer END,
              family=CASE WHEN EXCLUDED.family='' THEN praxis.runs.family ELSE EXCLUDED.family END,
@@ -1417,14 +1428,17 @@ class Ledger:
         reason = f"withdrawn: {reason_code}: {why}"
         left = "needs_fix" if claim.job else "ready"
         rows = self._execute("""
-            UPDATE praxis.issue_ledger SET stage=%s,reason=%s,holder='',claim_token='',lease_until=NULL,
-              updated_at=now(),since=now(),history=history || jsonb_build_array(jsonb_build_object(
-                'stage',%s,'at',now(),'reason',%s,'reason_code',%s,'from',%s,'run',claim_token)
+            WITH retired AS (UPDATE praxis.issue_ledger SET stage=%s,reason=%s,holder='',claim_token='',
+              lease_until=NULL,updated_at=now(),since=now(),history=history || jsonb_build_array(
+                jsonb_build_object('stage',%s,'at',now(),'reason',%s,'reason_code',%s,'from',%s,
+                  'run',claim_token)
                 || CASE WHEN %s THEN jsonb_build_object('held_reason',%s::text) ELSE '{}'::jsonb END)
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage='claimed'
-            RETURNING issue""", (WITHDRAWN, reason, WITHDRAWN, reason, reason_code, left, bool(claim.job),
-                                 claim.job, claim.repo, claim.issue, ENGINE, claim.token, ENGINE))
+            RETURNING issue), """ + RUN_ENDS.format(outcome="%s") + """
+            SELECT issue FROM retired""", (WITHDRAWN, reason, WITHDRAWN, reason, reason_code, left,
+                                           bool(claim.job), claim.job, claim.repo, claim.issue, ENGINE,
+                                           claim.token, ENGINE, WITHDRAWN, reason, claim.token))
         if not rows:
             raise LostLease("claim lost, expired, or already past drafting")
 
@@ -1589,14 +1603,16 @@ class Ledger:
         entry = {"stage": stage, "reason": reason, **({"evidence": evidence} if evidence else {}),
                  **({"review_retry": review_retry} if review_retry else {})}
         rows = self._execute("""
-            UPDATE praxis.issue_ledger SET stage=%s,reason=%s,holder='',claim_token='',
+            WITH retired AS (UPDATE praxis.issue_ledger SET stage=%s,reason=%s,holder='',claim_token='',
               lease_until=NULL,updated_at=now(),since=now(),done_at=CASE WHEN %s THEN now() END,
               history=history || jsonb_build_array(
                 %s::jsonb || jsonb_build_object('at',now(),'run',claim_token))
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage=ANY(%s)
-            RETURNING issue""", (stage, why, bool(claim.job), json.dumps(entry), claim.repo, claim.issue,
-                                 ENGINE, claim.token, ENGINE, list(ACTIVE)))
+            RETURNING issue), """ + RUN_ENDS.format(outcome="'released'") + """
+            SELECT issue FROM retired""", (stage, why, bool(claim.job), json.dumps(entry), claim.repo,
+                                           claim.issue, ENGINE, claim.token, ENGINE, list(ACTIVE),
+                                           reason, claim.token))
         if not rows:
             raise LostLease("claim lost, expired, or already settled")
 
@@ -2020,6 +2036,22 @@ class Ledger:
             WHERE run_id IN (SELECT claim_token FROM expired) RETURNING run_id)
             SELECT claim_token FROM expired
             """, (reason, reason, code(reason), ENGINE, list(ACTIVE), reason)))
+
+    def publish_ends(self, send: Callable[[dict[str, Any]], bool], limit: int = 100) -> int:
+        """Give each run the ledger ended (`ended_at` set, by whatever path: a terminal step, lease
+        expiry, an orphan's release, a settled merge, an unclaim) and whose ending is unpublished its
+        ending record: `send` writes it and says whether it was written, and only those are marked
+        (`end_published_at`), under row locks that concurrent slots skip, so each is sent once and a
+        failed write is retried by the next pass. Returns how many were published.
+        2026-12-24: three runs parked by lease expiry still read 'working' a day later, because only
+        the runner's own terminal step wrote an ending record."""
+        with self._cursor() as cur:
+            cur.execute("""SELECT run_id,lane,repo,issue,outcome,started_at FROM praxis.runs
+                WHERE ended_at IS NOT NULL AND end_published_at IS NULL AND kind='issue'
+                ORDER BY ended_at LIMIT %s FOR UPDATE SKIP LOCKED""", (limit,))
+            sent = [row["run_id"] for row in cur.fetchall() if send(dict(row))]
+            cur.execute("UPDATE praxis.runs SET end_published_at=now() WHERE run_id=ANY(%s)", (sent,))
+        return len(sent)
 
     def daily(self, day: date) -> dict[str, Any]:
         """Sweep-day outcomes for claims made by this engine, never draft counts as output."""

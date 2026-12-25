@@ -43,6 +43,13 @@ ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS max_turn_tokens_out bigint;
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS max_request_tokens bigint;
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS policy_rule text;
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS policy_sha text;
+DO $$ BEGIN
+ IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='praxis'
+                AND table_name='runs' AND column_name='end_published_at') THEN
+  ALTER TABLE praxis.runs ADD COLUMN end_published_at timestamptz;
+  UPDATE praxis.runs SET end_published_at=ended_at WHERE ended_at<now()-interval '2 days';
+ END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS praxis.model_policy (
  policy_sha text NOT NULL, model text NOT NULL, complexity text NOT NULL, visibility text NOT NULL,
  may_draft boolean NOT NULL, review text NOT NULL CHECK (review IN ('required','tests_alone')),
