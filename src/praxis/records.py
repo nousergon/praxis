@@ -12,7 +12,7 @@ import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from functools import cache
 from graphlib import CycleError, TopologicalSorter
 from importlib.resources import files
@@ -27,7 +27,6 @@ from nousergon_lib.pr_rubric import PASSES as RUBRIC_STATUSES
 from nousergon_lib.pr_rubric import check_rubric
 from pydantic import (
     AfterValidator,
-    AwareDatetime,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -2014,35 +2013,6 @@ def json_sequence(text: str, record: TypeAdapter[Record]) -> tuple[list[Record],
         except ValidationError:
             rejected += 1
     return out, rejected
-
-
-class AlertDetail(BaseModel):
-    """An alert record's detail: open, but its own time, when present, is a zoned instant."""
-    model_config = ConfigDict(extra="allow", frozen=True)
-    occurred_at: AwareDatetime | None = None
-
-
-class AlertRecord(BaseModel):
-    """One stored alert record (`alerts.read_window`): a detail object and a zoned time, its own
-    `detail.occurred_at` or else the record's `time`. A record without both is refused, never kept
-    as evidence without a time or dropped silently."""
-    model_config = ConfigDict(extra="allow", frozen=True)
-    id: str = ""
-    time: AwareDatetime | None = None
-    detail: AlertDetail
-
-    @model_validator(mode="after")
-    def _timed(self) -> AlertRecord:
-        if self.detail.occurred_at is None and self.time is None:
-            raise ValueError("alert record has no zoned time")
-        return self
-
-    @property
-    def when(self) -> datetime:
-        return cast(datetime, self.detail.occurred_at or self.time).astimezone(UTC)
-
-
-ALERT_RECORD = TypeAdapter(AlertRecord)
 
 
 def refusal(error: ValidationError) -> str:
