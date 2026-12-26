@@ -2040,6 +2040,46 @@ def test_qualify_staged_release_before_first_activation_has_no_current_link(
     }
 
 
+def test_qualify_refusal_writes_one_structured_stderr_line_naming_the_missing_check(
+        tmp_path: Path, release_bin: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-26: a deploy keeps only structured lines from a failed command, so a free-text
+    `qualify refused: ...` line left the failed check invisible. Refusal is one JSON object on
+    stderr naming each missing check; the stdout result and exit code are unchanged."""
+    release = tmp_path / "releases" / "candidate"
+    (release / "config").mkdir(parents=True)
+    (release / "venv").symlink_to(release_bin.parent, target_is_directory=True)
+    (release_bin / "python3").touch(mode=0o755)
+    monkeypatch.setattr(sys, "executable", str(release / "venv" / "bin" / "python3"))
+    (release_bin / "agent").touch(mode=0o755)
+    agent = {"draft_argv": [str(release_bin / "agent")], "review_argv": [str(release_bin / "agent")]}
+    runner = {**RUNNER, "models": {"m": {**ROW, "family": "f", "draft": ["low"], **agent},
+                                  "r": {**ROW, "family": "g", **agent}}}
+    repo = "example/app"
+    checkout_root = repository(tmp_path / "repos" / "app", host.checkout_url(repo))
+    for field, value in COMMIT_IDENTITY.items():
+        subprocess.run(["git", "-C", str(checkout_root), "config", f"user.{field}", value], check=True)
+    path = write(release / "config", {**CONFIG, "state_root": str(tmp_path), "runner": runner,
+                                     "routes": {repo: {}},
+                                     "interfaces": {"router_registry": str(tmp_path / "absent.yaml")}})
+
+    def policy_ready(_config: host.HostConfigSpec, _repo: str) -> None:
+        pass
+
+    def protection_ready(_config: host.HostConfigSpec) -> list[str]:
+        return []
+
+    monkeypatch.setattr(host, "branch_policy", policy_ready)
+    monkeypatch.setattr(host, "protection_refusals", protection_ready)
+    assert host.main(["--config", str(path), "qualify"]) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"qualified": False, "missing": ["router_registry"]}
+    lines = captured.err.splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0]) == {"step": "qualify", "outcome": "refused",
+                                    "missing": ["router_registry"]}
+
+
 def test_a_checkout_qualifies_only_as_the_routes_own_repository_by_gits_answer(tmp_path: Path) -> None:
     """Any `.git` entry, or any valid work tree, passed before: a malformed file, an empty
     directory, a subdirectory, or another repository's checkout would qualify, and the first item
