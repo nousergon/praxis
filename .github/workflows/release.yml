@@ -57,7 +57,7 @@ jobs:
           python -m pip install "candidate/${WHEEL}[dev]"
           review=$(python -m praxis.release_review "$GITHUB_REPOSITORY" "$GITHUB_SHA" verify)
           echo "$review"
-          echo "evidence=$review" >> "$GITHUB_OUTPUT"
+          printf 'evidence<<REVIEW_EVIDENCE\n%s\nREVIEW_EVIDENCE\n' "$review" >> "$GITHUB_OUTPUT"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: |
@@ -86,11 +86,13 @@ jobs:
             printf -- '- Version: %s\n- Source SHA: %s\n- Wheel SHA-256: %s\n' "$VERSION" "$GITHUB_SHA" "$DIGEST"
             printf -- '- [Exact main CI](%s/%s/actions/runs/%s/attempts/%s)\n' \
               "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$CI_RUN" "$CI_ATTEMPT"
-            if [[ "$REVIEW_EVIDENCE" == waived:* ]]; then
-              printf -- '- Cross-family review %s\n' "$REVIEW_EVIDENCE"
-            else
-              printf -- '- [Cross-family review](%s)\n' "$REVIEW_EVIDENCE"
-            fi
+            while IFS= read -r evidence; do
+              if [[ "$evidence" == waived:* ]]; then
+                printf -- '- Cross-family review %s\n' "$evidence"
+              else
+                printf -- '- [Cross-family review](%s)\n' "$evidence"
+              fi
+            done <<< "$REVIEW_EVIDENCE"
           } > release-notes.md
           gh release create "$tag" "candidate/$WHEEL" candidate/praxis-wheel.json candidate/praxis-host.lock \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "Praxis $VERSION" --notes-file release-notes.md
