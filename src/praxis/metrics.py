@@ -318,6 +318,12 @@ QUERIES = {
     "line_spend": "SELECT " + OWN_CALLS,
     #: Each spend meter's unpriced-call figure and call sources, as admission last counted them
     #: (`Ledger.record_selection`).
+    #: Each lane's latest idle-pass account of why it claimed no ready row, by drafter and first
+    #: claim rule failed (`Runner.explain_idle`), if written within the window.
+    "unclaimable": """SELECT lane name, entry->'reasons' reasons FROM praxis.sweep_day,
+          jsonb_each(budget_metrics->'unclaimable') u(lane, entry)
+        WHERE day=(SELECT max(day) FROM praxis.sweep_day WHERE budget_metrics ? 'unclaimable')
+          AND (entry->>'at')::timestamptz>=%s ORDER BY lane""",
     "unpriced": """SELECT budget_metrics->'unpriced_call_usd' figures, budget_metrics->'line_sources' sources
         FROM praxis.sweep_day WHERE budget_metrics ? 'unpriced_call_usd' ORDER BY day DESC LIMIT 1""",
     "credit": """SELECT max((evidence->>'request_bytes')::bigint) max_bytes,
@@ -517,6 +523,8 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     if needs_fix:
         top = min(needs_fix, key=lambda k: (-needs_fix[k], k))
         notes.append(f"Top needs_fix reason in 24 hours: {top} ({needs_fix[top]}).")
+    if ready and (why := unclaimable_note(rows("unclaimable", now - UNCLAIMABLE_WINDOW))):
+        notes.append(why)
     detail["stall_minutes"] = " ".join(notes)
     # The previous complete sweep day's completions, and the cause a page names: too few admissible
     # items (supply), else the day's failed attempts and their largest reason class.
@@ -787,6 +795,25 @@ def page(name: str, subject: str, rule: AlertCondition, link: str, what: str, ac
 
 
 _INSTALLED: list[bool] = []
+
+
+#: How old a lane's idle-pass account (`Runner.explain_idle`) may be and still explain a stall: every
+#: idle tick wakes each slot, so a running lane's account is never older than a few ticks.
+UNCLAIMABLE_WINDOW = timedelta(hours=1)
+
+
+def unclaimable_note(found: list[Row]) -> str:
+    """Pure. Each lane's (and drafter's) top reason its last idle pass could not claim a ready row,
+    with its count, or "" with none: the stall page then names why the ready rows wait."""
+    tops: list[str] = []
+    for row in found:
+        # Each drafter a pass tried counts every ready row, so a lane's drafters are named apart.
+        for drafter, reasons in sorted(cast(Mapping[str, Mapping[str, int]], row["reasons"] or {}).items()):
+            if reasons:
+                top = min(reasons, key=lambda k: (-int(reasons[k]), k))
+                name = row["name"] if drafter == row["name"] else f"{row['name']}/{drafter}"
+                tops.append(f"{name}: {top} ({reasons[top]})")
+    return ("Top unclaimable reason by lane's last idle pass: " + "; ".join(tops) + ".") if tops else ""
 
 
 def install(ledger: Ledger) -> None:

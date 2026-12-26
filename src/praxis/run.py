@@ -1277,6 +1277,7 @@ class Runner:
             selection.update(result="claimed", author_family=family, reviewers_for_item=reviewers,
                              waived=waived, item=f"{adopted.repo}#{adopted.issue}")
             self.ledger.record_selection(now, selection, self.unpriced, self.sources)
+            self.ledger.record_unclaimable(now, self.lane, None)
             self.claimed_at = ""
             self.beat(adopted, "claimed", "working")
             return adopted, reviewers, waived
@@ -1287,9 +1288,7 @@ class Runner:
         for drafter, reviewers, same_drafter in [(d, r, same) for same in (False, True) for d, r in pairs]:
             declined: tuple[str, ...] = tuple(self.models[drafter]["decline"])
             passed = self.passed(drafter, refusals)
-            # A canary's one pinned item is the operator's choice of lane, so it walks no chain.
-            before = () if self.item else drafting_rows(
-                self.models, [n for n in self.ahead(drafter) if n not in passed], self.reviewers)
+            before = self.chain_ahead(drafter, passed)
             # Agent jobs first, then ready items by each row the drafter may claim with now.
             filters: list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = [
                 *[(*found, declined) for found in self.claim_filters(drafter, reviewers)],
@@ -1311,7 +1310,9 @@ class Runner:
             paired = any(reviewers for _, reviewers in pairs)
             selection["result"] = "idle" if paired else "wait: no allowed drafter with an allowed reviewer"
             self.ledger.record_selection(now, selection, self.unpriced, self.sources)
+            self.explain_idle(now, pairs, refusals, rule, eligible)
             return "idle" if paired else "budget_stop"
+        self.ledger.record_unclaimable(now, self.lane, None)
         marks = list(claim.specification.get("marks") or [])
         # The draft is this lane's, or the one the item keeps for its review, which another family may
         # have written: then this lane's own model may be its reviewer.
@@ -1329,6 +1330,31 @@ class Runner:
         self.claimed_at = ""
         self.beat(claim, "claimed", "working")
         return claim, reviewers, waiver
+
+    def chain_ahead(self, drafter: str, passed: Mapping[str, str]) -> tuple[dict[str, Any], ...]:
+        """The static rows of the lanes ahead of `drafter` that may take work now (`Ledger.claim`'s
+        `before`). A canary's one pinned item is the operator's choice of lane, so it walks no chain."""
+        return () if self.item else drafting_rows(
+            self.models, [n for n in self.ahead(drafter) if n not in passed], self.reviewers)
+
+    def explain_idle(self, now: datetime, pairs: list[tuple[str, list[str]]],
+                     refusals: Mapping[str, str | None], rule: tuple[tuple[str, ...], tuple[str, ...]],
+                     eligible: list[str]) -> None:
+        """After a pass that claimed nothing: the unleased ready rows counted, per drafter it tried, by
+        the first claim rule that kept it from each (`Ledger.unclaimable_reasons`, with the arguments of
+        its last claim, `retry_own` included), kept for the stall alert (`Ledger.record_unclaimable`)
+        and logged as one line when the counts changed since this lane's last account. With no ready
+        row there is nothing to explain."""
+        found = {drafter: self.ledger.unclaimable_reasons(
+            lane=drafter, rows=drafting_rows(self.models, [drafter], reviewers, rule),
+            others=self.alternates(drafter), retry_own=True,
+            before=self.chain_ahead(drafter, self.passed(drafter, refusals)), item=self.item,
+            tracker_key=self.tracker_key, open_reviewers=reviewing_rows(self.models, eligible))
+            for drafter, reviewers in pairs}
+        found = {drafter: reasons for drafter, reasons in found.items() if reasons}
+        if self.ledger.record_unclaimable(now, self.lane, found or None):
+            log(f"praxis-idle:{self.lane}", "unclaimable", json.dumps(found, sort_keys=True),
+                "praxis-" + self.lane)
 
     def admitted(self, take: Callable[[], Claim | None]) -> Claim | None:
         """The first item `take` (`Ledger.claim` under this runner's tracker key) claims that may be
