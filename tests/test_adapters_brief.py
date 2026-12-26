@@ -357,7 +357,7 @@ def test_an_older_refused_draft_that_does_not_fit_beside_newer_ones_is_named_not
     size = len(git(repo, "diff", "--no-ext-diff", f"origin/stage...{newer}").encode())
     # Room for the lead, both headings, the newer patch and a note naming the older one: not its patch.
     headings = len(f"=== {newer} on praxis/newer\n=== {older} on praxis/older\n")
-    monkeypatch.setattr("praxis.brief.REVIEW_DIFF_BYTES", len(REJECTED) + headings + size + 80)
+    monkeypatch.setattr("praxis.adapters.REVIEW_DIFF_BYTES", len(REJECTED) + headings + size + 80)
     base = git(repo, "rev-parse", "origin/stage")
     drafts: list[RejectedDraft] = [
         {"head": older, "branch": "praxis/older", "locations": [], "dropped": {}},
