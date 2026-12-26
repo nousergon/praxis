@@ -9,7 +9,14 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from praxis.models import Transport
 from praxis.process import failure_tail
-from praxis.records import REVIEW_VERDICT_SCHEMA, Refused, json_lines, refusal
+from praxis.records import (
+    OWN_CODE_REFUSALS,
+    REVIEW_VERDICT_SCHEMA,
+    Refused,
+    VerdictRefusal,
+    json_lines,
+    refusal,
+)
 
 OutputForm = Literal["events", "result"]
 #: A Messages-wire reviewer answers through this forced tool, so its verdict arrives as
@@ -87,7 +94,8 @@ class _Reply(BaseModel):
 def verdict_refusal(error: ValidationError) -> Refused:
     """Report the model's validation error by code, with masked detail."""
     kind = error.errors(include_input=False)[0]["type"]
-    code = "wrong_head" if kind == "wrong_head" else "contract_refused"
+    own: list[VerdictRefusal] = [code for code in OWN_CODE_REFUSALS if code == kind]
+    code: VerdictRefusal = own[0] if own else "contract_refused"
     return Refused(code=code, detail=failure_tail("review verdict refused: " + refusal(error)))
 
 

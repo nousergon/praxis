@@ -12,7 +12,7 @@ from types import SimpleNamespace, TracebackType
 from typing import Any, NoReturn, Self
 
 import pytest
-from adapter_support import Repository, payload
+from adapter_support import MET, Repository, payload
 from adapter_support import repository as repository
 from test_runner import MODELS, Adapters
 from test_runner_ledger import READY, issue
@@ -116,7 +116,8 @@ def test_a_new_agent_model_is_one_config_row(repository: Repository) -> None:
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
-    verdict = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked", "findings": []})
+    verdict = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked", "findings": [],
+                          "acceptance": MET})
     adapter.models["newcomer"] = table({"newcomer": {
         "family": "another-family", "transport": "cli", "visibility": ["public"], "meter": "pace",
         "prompt": "arg", "output": "result", "review_argv": agent({
