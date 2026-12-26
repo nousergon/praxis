@@ -6,6 +6,7 @@ import ast
 import fcntl
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
@@ -325,6 +326,36 @@ def junit_failed(report: Path) -> bool:
         return any(int(suite.get("failures", "0")) + int(suite.get("errors", "0")) for suite in suites)
     except (OSError, ElementTree.ParseError, ValueError) as exc:
         raise GateCouldNotRun(f"pytest wrote no readable JUnit report: {type(exc).__name__}",
+                              "gate_step_failed", step="tests") from exc
+
+
+def pytest_failing_ids(report: Path) -> set[str]:
+    """The test ids pytest's own JUnit report records as failed or errored, read from the XML only.
+    A missing or unreadable report is a step that could not run, never a pass."""
+    try:
+        root = ElementTree.parse(report).getroot()
+    except (OSError, ElementTree.ParseError) as exc:
+        raise GateCouldNotRun(f"pytest wrote no readable JUnit report: {type(exc).__name__}",
+                              "gate_step_failed", step="tests") from exc
+    failed: set[str] = set()
+    for case in root.iter("testcase"):
+        if any(child.tag in ("failure", "error") for child in case):
+            classname, name = case.get("classname", ""), case.get("name", "")
+            failed.add(f"{classname}::{name}" if classname else name)
+    return failed
+
+
+def checkout_base(base: str, destination: Path) -> None:
+    """Extract the tracked tree of `base` into `destination`, so the base run judges the base's own
+    tests and source rather than the draft's. An unreadable base raises `GateCouldNotRun`."""
+    try:
+        archive = subprocess.run(["git", "archive", "--format=tar", base], capture_output=True,
+                                 check=True, timeout=120).stdout
+        destination.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
+            tar.extractall(destination, filter="data")
+    except (OSError, subprocess.SubprocessError, tarfile.TarError) as exc:
+        raise GateCouldNotRun(f"the base's repository could not be checked out: {type(exc).__name__}",
                               "gate_step_failed", step="tests") from exc
 
 
@@ -851,6 +882,9 @@ class GateRunner:
     phases: Json = field(default_factory=dict[str, object])
     #: The issue's own checks the `tests` step runs after the repository's (`declared_checks`).
     declared: Sequence[Sequence[str]] = ()
+    #: The test ids the `tests` step set aside because the base fails them too (`pytest_outcome`),
+    #: recorded in the gate document (`failing_at_base`).
+    base_failing: list[str] = field(default_factory=list[str])
 
     def refuse_runtime_download(self, name: str, text: str) -> None:
         if url := runtime_download_url(text):
@@ -903,14 +937,15 @@ class GateRunner:
             tests = touched_tests(python + deleted, lambda path: Path(path).is_file(), {
                 path: Path(path).read_text(encoding="utf-8", errors="replace") for path in candidates}, roots)
             if (lint or typed or whole or tests or self.declared) and (found := self.checks(
-                    repository, lint, typed, tests, extras or DEFAULT_EXTRAS, whole=whole)):
+                    repository, lint, typed, tests, extras or DEFAULT_EXTRAS, whole=whole, base=base)):
                 return found
             version = f" for Python {repository.python}" if repository.python else ""
             ran = [*(["the repository's ruff check on the changed files"] if lint else []),
                    *([f"the repository's basedpyright on the {'project' if whole else 'changed files'}"
                       + version] if typed or whole else []), *map(shlex.join, self.declared)]
-            return passed([s for s in ("publication", "credentials", "tests") if s in wanted], tests=tests,
-                          checks=ran)
+            properties = {"failing_at_base": self.base_failing} if self.base_failing else None
+            return passed([s for s in ("publication", "credentials", "tests") if s in wanted], properties,
+                          tests=tests, checks=ran)
         return passed([s for s in ("publication", "credentials", "tests") if s in wanted])
 
     def reproduce(self, base: str, nodes: Sequence[str], extras: Sequence[str] = ()) -> Json:
@@ -993,18 +1028,21 @@ class GateRunner:
         return interpreter
 
     def inside(self, venv: Path, interpreter: Path, argv: list[str], *, timeout: int, name: str,
-               environment_only: bool = False, read_only: bool = False,
+               environment_only: bool = False, read_only: bool = False, cwd: Path | None = None,
+               extra_env: Mapping[str, str] | None = None,
                ) -> tuple[subprocess.CompletedProcess[str], int | None, int | None]:
         """`argv` in the sandbox with only the draft's checkout and its virtualenv writable, the
-        checkout read only too when `read_only`. When `environment_only`, any failure is an environment
-        failure; else the caller judges it."""
+        checkout read only too when `read_only`; in `cwd` (the draft's checkout by default) and with
+        `extra_env` added to the cleared environment. When `environment_only`, any failure is an
+        environment failure; else the caller judges it."""
         env = {**SANDBOX_ENVIRONMENT, "VIRTUAL_ENV": str(venv),
-               "PATH": f"{interpreter.parent}:/usr/local/bin:/usr/bin:/bin"}
+               "PATH": f"{interpreter.parent}:/usr/local/bin:/usr/bin:/bin", **(extra_env or {})}
+        where = cwd if cwd is not None else Path.cwd()
         try:
             sources = venv.parent / "sources"  # the fetched source archives (`fetch_plan`)
             readable = [*self.readable(interpreter), *([sources] if sources.is_dir() else []),
-                        *([Path.cwd()] if read_only else [])]
-            ran = run_sandboxed(argv, timeout=timeout, cwd=Path.cwd(), readable=readable, env=env,
+                        *([Path.cwd()] if read_only and cwd is None else [])]
+            ran = run_sandboxed(argv, timeout=timeout, cwd=where, readable=readable, env=env,
                                 writable=[venv] if read_only else [Path.cwd(), venv])
         except subprocess.TimeoutExpired as exc:
             raise GateCouldNotRun(f"{name} did not finish in {timeout}s", "gate_step_failed",
@@ -1015,7 +1053,7 @@ class GateRunner:
         return ran
 
     def checks(self, repository: Declared, lint: list[str], typed: list[str], tests: list[str],
-               extras: Sequence[str], *, whole: bool = False) -> Json | None:
+               extras: Sequence[str], *, whole: bool = False, base: str = "") -> Json | None:
         """The repository's own checks on the draft, sandboxed in its own environment (`install`,
         with `extras`): `ruff check` on `lint`, basedpyright on `typed` (the whole project when
         `whole`) under the repository's configuration and the draft's baseline (copied out of the
@@ -1024,12 +1062,57 @@ class GateRunner:
         status the tool itself gives: a check the issue misdeclared is the item's, not the host's.
         Each tool is the environment's when its extras install one, else the release's pin. Every
         red check is in the step's one red document, each with its masked output tail, so the writer
-        repairs them in one turn; None when every one passes."""
+        repairs them in one turn; None when every one passes. A pytest failure the base fails too is
+        set aside (`pytest_outcome`) when `base` is given."""
         try:
             with self.environment(repository, extras) as (venv, interpreter):
-                return self.run_checks(venv, interpreter, repository, lint, typed, tests, whole=whole)
+                return self.run_checks(venv, interpreter, repository, lint, typed, tests, whole=whole,
+                                       base=base)
         except DependencyRefused as exc:
             return red("tests", str(exc), ["dependency data"])
+
+    def pytest_outcome(self, venv: Path, interpreter: Path, report: Path, tests: Sequence[str],
+                       base: str) -> tuple[bool, list[str]]:
+        """Whether a pytest run that exited 1 makes the step red, and the test ids set aside because
+        the base fails them too (`base_failing_ids`). A draft report that cannot be read, or a base run
+        or report that cannot be read, leaves the step red as today: unknown is never a pass."""
+        try:
+            draft = pytest_failing_ids(report)
+        except GateCouldNotRun:
+            return True, []
+        if not draft:
+            return True, []
+        base_failing = self.base_failing_ids(venv, interpreter, tests, base)
+        if base_failing is None:
+            return True, []
+        return bool(draft - base_failing), sorted(draft & base_failing)
+
+    def base_failing_ids(self, venv: Path, interpreter: Path, tests: Sequence[str],
+                         base: str) -> set[str] | None:
+        """The test ids that fail on the base's version of the repository, run once more in the same
+        sandbox and environment (`inside`) over only the test files that exist at `base`; None when
+        the base run or its report cannot be read, never an empty pass."""
+        if not base:
+            return None
+        destination = venv / "base"
+        try:
+            checkout_base(base, destination)
+            present = [path for path in tests if (destination / path).is_file()]
+            if not present:
+                return set()
+            report = venv / "pytest-base-report.xml"
+            argv = [str(interpreter), "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                    "--continue-on-collection-errors", f"--junitxml={report}", *present]
+            pythonpath = os.pathsep.join([str(destination / "src"), str(destination)])
+            with self.phase("pytest"):
+                result, _, _ = self.inside(venv, interpreter, argv, timeout=CHECK_SECONDS,
+                                           name="pytest at base", read_only=True, cwd=destination,
+                                           extra_env={"PYTHONPATH": pythonpath})
+            if result.returncode not in (0, 1):
+                return None
+            return pytest_failing_ids(report)
+        except Exception:  # noqa: BLE001 - an unknown base result is never a pass; the draft stays red
+            return None
 
     @contextmanager
     def environment(self, repository: Declared, extras: Sequence[str],
@@ -1058,7 +1141,8 @@ class GateRunner:
             print(phase_line(name, seconds), file=sys.stderr, flush=True)
 
     def run_checks(self, venv: Path, interpreter: Path, repository: Declared, lint: list[str],
-                   typed: list[str], tests: list[str], *, whole: bool = False) -> Json | None:
+                   typed: list[str], tests: list[str], *, whole: bool = False, base: str = "",
+                   ) -> Json | None:
         """`checks` in the installed environment."""
         def tool(name: str) -> str:
             own = interpreter.parent / name
@@ -1066,20 +1150,23 @@ class GateRunner:
         baseline, copy = Path.cwd() / repository.baseline, venv / "baseline.json"
         if (typed or whole) and baseline.is_file():
             shutil.copyfile(baseline, copy)
+        report = venv / "pytest-report.xml"
         runs = ([("ruff check", "ruff", [tool("ruff"), "check", "--no-cache", "--force-exclude", *lint])]
                 if lint else []) + (
             [("basedpyright", "basedpyright",
               [tool("basedpyright"), "--pythonpath", str(interpreter),
                *(["--baselinefile", str(copy)] if baseline.is_file() else []),
                *([] if whole else typed)])] if typed or whole else []) + (
-            [("pytest", "pytest", [str(interpreter), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
-                                   "--continue-on-collection-errors", *tests])] if tests else [])
+            [("pytest", "pytest", [str(interpreter), "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                                   "--continue-on-collection-errors", f"--junitxml={report}", *tests])]
+            if tests else [])
         # The issue's text is untrusted, so its checks see the checkout read only, and what a `--config`
         # asks to fix is reported, not hidden by the attempt.
         issue_runs = [(shlex.join(argv), argv[0], [tool(argv[0]), *argv[1:], *(
             ["--no-cache", "--no-fix", "--no-fix-only"] if argv[0] == "ruff" else
             ["--pythonpath", str(interpreter), "--baselinemode", "discard"])]) for argv in self.declared]
         found: list[tuple[str, str]] = []
+        self.base_failing = []
         for (check, phase, argv), issues in chain(((run, False) for run in runs),
                                                   ((run, True) for run in issue_runs)):
             with self.phase(phase):
@@ -1088,10 +1175,19 @@ class GateRunner:
             output = result.stdout + result.stderr
             if result.returncode:
                 self.refuse_runtime_download("tests", output)
-            if result.returncode == 1 or (issues and 1 < result.returncode < 5):
+            if phase == "pytest" and not issues:
+                if result.returncode == 1:
+                    step_red, set_aside = self.pytest_outcome(venv, interpreter, report, tests, base)
+                    self.base_failing = set_aside
+                    if step_red:
+                        found.append((check, masked(output)))
+                elif result.returncode == NO_TESTS_COLLECTED:
+                    found.append((check, "pytest found no test in what the draft touches: "
+                                  + ", ".join(tests)))
+                elif result.returncode:
+                    raise could_not_run("tests", result, oom_before, oom_after)
+            elif result.returncode == 1 or (issues and 1 < result.returncode < 5):
                 found.append((check, masked(output)))
-            elif phase == "pytest" and result.returncode == NO_TESTS_COLLECTED:
-                found.append((check, "pytest found no test in what the draft touches: " + ", ".join(tests)))
             elif result.returncode:
                 raise could_not_run("tests", result, oom_before, oom_after)
             if phase == "basedpyright" and not issues and self.regenerated is not None and copy.is_file():
@@ -1100,7 +1196,8 @@ class GateRunner:
             return None
         share = RED_OUTPUT_CHARS // len(found)
         return red("tests", "\n".join(f"== {check} ==\n{output[-share:]}" for check, output in found),
-                   [check for check, _ in found])
+                   [check for check, _ in found],
+                   {"failing_at_base": self.base_failing} if self.base_failing else None)
 
 
 #: The `tests` step's cache layout under the gate's cache directory (`GateHost.cache`): uv's package

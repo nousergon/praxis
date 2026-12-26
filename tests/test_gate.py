@@ -149,3 +149,73 @@ def test_memory_killed_classifies_only_by_exit_status_signal_and_cgroup_oom_coun
     )
     assert str(message) == "no tests ran | gate step tests could not run (exit 4)"
     assert "oom_kill counter unknown for gate step tests" in capsys.readouterr().err
+
+
+def _junit_report(path: Path, failures: list[str]) -> None:
+    """A pytest JUnit report in the shape pytest writes, with one failure per test name."""
+    cases = "".join(
+        f'<testcase classname="tests.test_x" name="{name}"><failure message="boom" /></testcase>'
+        for name in failures
+    )
+    path.write_text(
+        f'<testsuite name="pytest" tests="{len(failures)}" failures="{len(failures)}" errors="0">'
+        f"{cases}</testsuite>"
+    )
+
+
+def _fake_base_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base_failures: list[str] | None
+) -> tuple[gate.GateRunner, Path, Path, Path]:
+    """A runner whose base checkout and base pytest run are faked. `base_failures` None writes no
+    base report, as a base run that could not produce one."""
+    venv = tmp_path / "venv"
+    venv.mkdir()
+    interpreter = venv / "bin" / "python"
+    report = venv / "pytest-report.xml"
+    base_report = venv / "pytest-base-report.xml"
+
+    def fake_checkout(base: str, destination: Path) -> None:
+        (destination / "tests").mkdir(parents=True, exist_ok=True)
+        (destination / "tests" / "test_x.py").write_text("")
+
+    def fake_inside(self, venv_arg, interpreter_arg, argv, *, timeout, name, **kwargs):
+        if base_failures is not None:
+            _junit_report(base_report, base_failures)
+        return subprocess.CompletedProcess(argv, 1, "", ""), 0, 0
+
+    monkeypatch.setattr(gate, "checkout_base", fake_checkout)
+    monkeypatch.setattr(gate.GateRunner, "inside", fake_inside)
+    return gate.GateRunner(tmp_path, {}), venv, interpreter, report
+
+
+def test_a_failure_the_base_also_has_does_not_send_the_draft_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, venv, interpreter, report = _fake_base_run(tmp_path, monkeypatch, ["test_shared"])
+    _junit_report(report, ["test_shared"])
+    step_red, set_aside = runner.pytest_outcome(
+        venv, interpreter, report, ["tests/test_x.py"], "0" * 40)
+    assert step_red is False
+    assert set_aside == ["tests.test_x::test_shared"]
+
+
+def test_a_failure_only_the_draft_has_is_still_red_beside_one_the_base_has(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, venv, interpreter, report = _fake_base_run(tmp_path, monkeypatch, ["test_shared"])
+    _junit_report(report, ["test_shared", "test_draft_only"])
+    step_red, set_aside = runner.pytest_outcome(
+        venv, interpreter, report, ["tests/test_x.py"], "0" * 40)
+    assert step_red is True
+    assert set_aside == ["tests.test_x::test_shared"]
+
+
+def test_a_base_run_that_gives_no_report_leaves_the_step_red(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, venv, interpreter, report = _fake_base_run(tmp_path, monkeypatch, None)
+    _junit_report(report, ["test_shared"])
+    step_red, set_aside = runner.pytest_outcome(
+        venv, interpreter, report, ["tests/test_x.py"], "0" * 40)
+    assert step_red is True
+    assert set_aside == []
