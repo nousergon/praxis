@@ -86,7 +86,6 @@ repository's copy differs.
 python -m pip install -e ".[dev]"
 ruff check .
 pytest -q
-python scripts/check_publication.py
 ```
 
 ## License

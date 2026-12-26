@@ -22,7 +22,6 @@ def _is_dict(value: object) -> TypeGuard[Mapping[object, object]]:
 
 #: Generic deployment-fact shapes. They name no private system; the operator's configured
 #: `publication_patterns` add the facts only it knows (its buckets, paths, hosts, rulings).
-#: `scripts/check_publication.py` reads these same patterns for the repository's own files.
 PATTERNS: dict[str, str] = {
     "cloud resource name": r"arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:\d{12}:",
     "cloud account id": r"(?i)account[^\n]{0,20}\b\d{12}\b",
