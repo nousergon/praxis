@@ -45,7 +45,7 @@ from praxis.sweep_day import SweepCalendar
 AdmissionReason = Literal[
     "issue_required_field", "issue_file_missing_at_base", "issue_checks_missing", "issue_size_exceeded",
     "base_fetch_failed", "no_drafter", "no_reviewer", "issue_foreign_repository",
-    "issue_acceptance_outside_pull_request", "issue_base_inputs_missing",
+    "issue_acceptance_outside_pull_request", "issue_base_inputs_missing", "issue_acceptance_without_lines",
 ]
 ADMISSION_REASONS: tuple[AdmissionReason, ...] = get_args(AdmissionReason)
 ReasonCode = Literal[
@@ -269,7 +269,7 @@ OTHER: ReasonCode = "draft_failed"
 ISSUE_STOPS: tuple[ReasonCode, ...] = (
     "issue_required_field", "issue_file_missing_at_base", "issue_checks_missing", "issue_size_exceeded",
     "issue_foreign_repository", "issue_acceptance_outside_pull_request", "issue_base_inputs_missing",
-    "agent_job_failed", REVIEW_EXHAUSTED,
+    "issue_acceptance_without_lines", "agent_job_failed", REVIEW_EXHAUSTED,
 )
 #: A stop older than this is not announced: it predates the notice, or its notice kept failing for a
 #: day.

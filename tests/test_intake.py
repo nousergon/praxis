@@ -776,6 +776,24 @@ def test_an_issue_whose_acceptance_needs_a_production_change_is_refused(
     assert code == "issue_acceptance_outside_pull_request" and acceptance.splitlines()[-1] in reason
 
 
+@pytest.mark.reason("issue_acceptance_outside_pull_request")
+@pytest.mark.parametrize("acceptance", [
+    "**Works as described.**\n\nDone when the next scheduled run records a row.",
+    "**Works as described.**\n\nDone after merge, when the nightly job writes the report.",
+    "- Works.\n\n### Verification\n\nThe dashboard shows the figure in production.",
+])
+def test_a_bold_line_inside_the_acceptance_does_not_hide_an_after_merge_line_from_intake(
+    config: intake.Config, ledger: Ledger, acceptance: str,
+) -> None:
+    """Review of praxis PR 255: the check cut the Acceptance at its first bold line or heading, so a
+    Done line after one was admitted, though a reviewer must answer it and no draft can meet it. The
+    whole section `_sections` returns is read."""
+    body = BODY.replace("Works as described.", acceptance)
+    assert run(config, ledger, listing(ready(body=body)))["issue_acceptance_outside_pull_request"] == 1
+    code, reason = refusal(ledger)
+    assert code == "issue_acceptance_outside_pull_request" and acceptance.splitlines()[-1] in reason
+
+
 @pytest.mark.parametrize("acceptance", [
     "`pytest -q` passes.\n\n### Implementation\n- `src/app.py`: rerun the test after the production change.",
     "Works as described.\n\nDone means the production code returns the row.",
@@ -786,8 +804,7 @@ def test_an_acceptance_about_production_code_is_admitted(
 ) -> None:
     """Codex review of PR 187: a fully local acceptance was refused because its nested Implementation
     section said to rerun a test "after the production change", the repository's production code.
-    Only the Acceptance section's own lines and each Done line are read, and production code or a
-    change to it is what a pull request holds."""
+    Production code, or a change to it, is what a pull request holds."""
     body = BODY.replace("Works as described.", acceptance)
     assert run(config, ledger, listing(ready(body=body)))["admitted"] == 1
 
@@ -800,6 +817,31 @@ def test_an_acceptance_verified_in_production_is_refused(config: intake.Config, 
 def test_background_about_production_does_not_refuse_an_issue(config: intake.Config, ledger: Ledger) -> None:
     body = "In production the report is late.\n\n" + BODY
     assert run(config, ledger, listing(ready(body=body)))["admitted"] == 1
+
+
+@pytest.mark.reason("issue_acceptance_without_lines")
+@pytest.mark.parametrize("acceptance", ["<div>Works as described.</div>",
+                                        "### Done when"])
+def test_an_acceptance_section_with_no_line_to_answer_is_refused(
+    config: intake.Config, ledger: Ledger, acceptance: str,
+) -> None:
+    """Review of strategy#62: an Acceptance section that held text but parsed to no line let review
+    pass with no acceptance answered, and a review-free item land unchecked."""
+    body = BODY.replace("Works as described.", acceptance)
+    assert run(config, ledger, listing(ready(body=body)))["issue_acceptance_without_lines"] == 1
+    assert refusal(ledger)[0] == "issue_acceptance_without_lines"
+
+
+@pytest.mark.parametrize("acceptance", ["### Done when\n- Works as described.",
+                                        "**`src/app.py` works**\n\n- Works as described.",
+                                        "**Works as described.**\n\n- Works as described."])
+def test_a_deeper_heading_or_bold_line_opening_the_acceptance_is_its_content(
+    config: intake.Config, acceptance: str,
+) -> None:
+    """Review of strategy#62: a leading `### Done when` or bold criterion cut the section to nothing."""
+    item = row(config, ready(body=BODY.replace("Works as described.", acceptance)))
+    assert isinstance(item, Issue)
+    assert "Works as described." in issue_spec.acceptance_lines(item.acceptance)[-1]
 
 
 @pytest.mark.reason("issue_base_inputs_missing")

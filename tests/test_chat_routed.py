@@ -20,7 +20,7 @@ import pytest
 from adapter_support import Repository, git, payload
 from adapter_support import repository as repository
 from test_adapters_draft import Replay
-from test_runner import HEAD, MODELS, Adapters, JobAdapters, stop_for_an_agent
+from test_runner import HEAD, MODELS, Adapters, JobAdapters, met, stop_for_an_agent
 from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
@@ -374,7 +374,8 @@ def closing(ledger: Ledger, closed: set[str], opened: set[str],
                     refused_call(ledger, payload["reviewer"], PaymentRefused)
                     return {"head": HEAD, "family": family,
                             "invalid_verdict": {"code": "credit_closed", "detail": "HTTP 400"}}
-                return {"head": HEAD, "family": family, "verdict": "pass", "reason": "ok", "findings": []}
+                return {"head": HEAD, "family": family, "verdict": "pass", "reason": "ok", "findings": [],
+                        "acceptance": met(payload)}
             result = super().invoke(step, payload)
             if step == "budget":
                 result["credit"] = {name: {"allowed": name in opened} for name in lanes}

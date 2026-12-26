@@ -332,6 +332,10 @@ def repository(tmp_path: Path) -> Repository:
     return adapter, repo, remote
 
 
+#: A reviewer's answer to `payload`'s one acceptance line, met (`records.ReviewVerdict.acceptance`).
+MET: list[dict[str, Any]] = [{"line": 1, "met": True, "evidence": "example.txt:1 holds the new value"}]
+
+
 def payload() -> dict[str, Any]:
     return {"repo": "example/project", "issue": 1, "claim": "test-claim", "lane": "codex",
             "specification": {"files": ["example.txt"], "checks": ["test"], "complexity": "low", "marks": [],

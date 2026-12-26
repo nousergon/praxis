@@ -87,6 +87,13 @@
     {
       "at": "<time>",
       "evidence": {
+        "acceptance": [
+          {
+            "evidence": "example.txt:1 reads after",
+            "line": 1,
+            "met": true
+          }
+        ],
         "dropped": {},
         "failed_reviewers": [],
         "family": "anthropic",

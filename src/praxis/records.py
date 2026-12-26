@@ -405,16 +405,39 @@ class Finding(BaseModel):
     model_config: ClassVar[ConfigDict] = {**CONTRACT, "json_schema_extra": wire_fields}
 
 
+class AcceptanceAnswer(BaseModel):
+    """A reviewer's answer to one numbered acceptance line (`issue_spec.acceptance_lines`): whether
+    the change meets it, and the evidence from the diff."""
+    model_config = CONTRACT
+    line: Positive
+    met: bool
+    evidence: Text = Field(description=(
+        "Where the diff shows the line met (a file and line), or what it lacks."))
+
+
 class ReviewVerdict(BaseModel):
     """A reviewer's answer for the head supplied in validation context. Its JSON Schema is
     the credit tool input and the CLI output schema, with every field required (`STRICT`)."""
-    model_config = CONTRACT
     #: The exact head reviewed; a CLI or chat reviewer must name it (`adapters.review`), null when the
     #: transport binds the head itself (the credit tool call).
     head: Sha | None
     verdict: VerdictKind
     reason: Text
     findings: list[Finding]
+    #: 2026-12-25: an item closed as landed while the files its issue asked to change were still
+    #: there. Each acceptance line the context counts (`acceptance`) is answered by its number, and
+    #: only a verdict that meets every one may pass. A context that counts none (a release, proposal
+    #: or requested review) checks no answer.
+    acceptance: list[AcceptanceAnswer] = Field(default=[], description=(
+        "Each numbered acceptance line, answered once by its number."))
+
+    @staticmethod
+    def wire_fields(schema: dict[str, Any]) -> None:
+        # Strict structured outputs list every property as required.
+        schema["properties"]["acceptance"].pop("default", None)
+        schema["required"].append("acceptance")
+
+    model_config: ClassVar[ConfigDict] = {**CONTRACT, "json_schema_extra": wire_fields}
 
     @model_validator(mode="after")
     def _check_verdict(self, info: ValidationInfo) -> ReviewVerdict:
@@ -442,6 +465,17 @@ class ReviewVerdict(BaseModel):
         if expected is None or (self.head != expected and
                                 not (self.head is None and context.get("head_bound") is True)):
             raise PydanticCustomError("wrong_head", "review did not name the exact head")
+        lines = context.get("acceptance")
+        if isinstance(lines, int) and lines and sorted(answer.line for answer in self.acceptance) != list(
+                range(1, lines + 1)):
+            raise PydanticCustomError("unanswered_acceptance",
+                                      "a verdict answers each of the {lines} acceptance lines once, by its "
+                                      "number", {"lines": lines})
+        unmet = [answer.line for answer in self.acceptance if not answer.met]
+        if self.verdict == "pass" and unmet and isinstance(lines, int) and lines:
+            raise PydanticCustomError("unmet_acceptance",
+                                      "a pass verdict cannot leave acceptance line {line} unmet",
+                                      {"line": unmet[0]})
         return self
 
 
@@ -458,7 +492,11 @@ class ReviewVerdict(BaseModel):
 #: (`credit_closed`, `credit.PaymentRefused`): that is its lane's budget stop, never a fault
 #: (`run.Runner.review`).
 VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head",
-                         "route_unavailable", "refuted", "reproduction_could_not_run", "credit_closed"]
+                         "route_unavailable", "refuted", "reproduction_could_not_run", "credit_closed",
+                         "unanswered_acceptance", "unmet_acceptance"]
+#: The verdict checks recorded under their own code (`verdict.verdict_refusal`); every other broken
+#: contract is `contract_refused`.
+OWN_CODE_REFUSALS: tuple[VerdictRefusal, ...] = ("wrong_head", "unanswered_acceptance", "unmet_acceptance")
 
 
 class Refused(BaseModel):
