@@ -16,6 +16,7 @@ from nousergon_lib import review_rubric
 from pydantic import ValidationError
 
 from praxis.gate import declared_checks
+from praxis.guards import is_dict, is_list
 from praxis.process import (
     REFUSAL_CHARS,
     STDOUT_BYTES,
@@ -47,21 +48,13 @@ from praxis.records import (
 from praxis.verdict import OutputForm, cli_rows, cli_text
 
 
-def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
-    return isinstance(value, dict)
-
-
-def _is_list(value: object) -> TypeGuard[list[object]]:
-    return isinstance(value, list)
-
-
 def _is_output_form(value: object) -> TypeGuard[OutputForm]:
     return value in ("events", "result")
 
 
 def bullets(header: str, lines: object) -> str:
     """`header` then one bullet per line, or "" unless `lines` is a list of nonempty strings."""
-    if not _is_list(lines) or not lines or not all(isinstance(x, str) and x for x in lines):
+    if not is_list(lines) or not lines or not all(isinstance(x, str) and x for x in lines):
         return ""
     return header + "\n".join(f"- {line}" for line in lines) + "\n"
 #: The files a draft may change, stated before the task: a change to any other file fails the draft
@@ -660,7 +653,7 @@ def issue_checks(payload: dict[str, Any]) -> list[str]:
     """Pure. The issue's checks the landing gate runs on a draft of it (`declared_checks`); none for a done
     claim, which changes nothing to check."""
     declared: object = payload["specification"].get("checks")
-    if _is_dict(payload.get("found_done")) or not _is_list(declared):
+    if is_dict(payload.get("found_done")) or not is_list(declared):
         return []
     return [check for check in declared if isinstance(check, str) and declared_checks([check])]
 

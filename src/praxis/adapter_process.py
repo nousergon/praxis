@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, TypeGuard, cast
+from typing import Any, cast
 
 from nousergon_lib.agent_heartbeat import log
 
@@ -29,6 +29,7 @@ from praxis.github import (
     http_transport,
 )
 from praxis.github import Transport as GitHubTransport
+from praxis.guards import is_dict
 from praxis.issue_spec import landing_route
 from praxis.ledger import SHA
 from praxis.models import table
@@ -57,11 +58,6 @@ from praxis.records import (
 from praxis.run import LOG_KEYS
 from praxis.telemetry import Spool, receipt
 from praxis.verdict import cli_rows
-
-
-def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
-    return isinstance(value, dict)
-
 
 #: The router resolver's own variables for its router address and the name of the credential it
 #: admits the router's route with (`krepis.router`); set from `RouterSettings`, never a second setting.
@@ -393,7 +389,7 @@ class AdapterProcess:
             _, command = release_tools()
             argv = [*command, *args, "--exec-context", self.config["router_context"]]
             environment = {"LLM_MODEL_REGISTRY_PATH": self.config["router_registry"]}
-            if resolving and _is_dict(settings):
+            if resolving and is_dict(settings):
                 # The resolver admits the router's own route only at this address with this
                 # credential; without them it answers with an address that refuses Praxis's key.
                 environment |= {RESOLVER_URL_ENV: settings["base_url"],
@@ -413,12 +409,12 @@ class AdapterProcess:
             # runner's, never the item's (`process.runner_fault`).
             raise RouteUnavailable("router could not resolve the chat target: "
                                    + failure_summary(exc)) from exc
-        if not _is_dict(route):
+        if not is_dict(route):
             raise RouteUnavailable("router could not resolve the chat target: not an object")
         raw_left = (payload or {}).get("spend_left_usd")
         left = (math.inf if spec["meter"] == "prepaid"
-                else raw_left.get(name) if _is_dict(raw_left) else None)
-        at = None if not _is_dict(settings) else Router(
+                else raw_left.get(name) if is_dict(raw_left) else None)
+        at = None if not is_dict(settings) else Router(
             settings["base_url"],
             lambda: router_key(settings["credential_secret"], settings["base_url"]))
         return ChatClient(route, provider=spec["provider"], source=source, family=family,
@@ -536,11 +532,11 @@ class AdapterProcess:
         if self.github is not None:
             return self.github
         github = self.config.get("github")
-        token_env = github.get("token_env") if _is_dict(github) else None
+        token_env = github.get("token_env") if is_dict(github) else None
         if not isinstance(token_env, str) or not token_env:
             raise Refusal("no GitHub client configured")
         token = os.environ.get(token_env, "")
         if not token:
             raise Refusal("no GitHub token in the configured environment")
-        api = github.get("api") if _is_dict(github) else None
+        api = github.get("api") if is_dict(github) else None
         return http_transport(token, api=api if isinstance(api, str) and api else API)

@@ -3,20 +3,13 @@ from __future__ import annotations
 
 from typing import Any, TypeGuard
 
+from praxis.guards import is_dict, is_list
 from praxis.models import table
 from praxis.records import WORK_POLICY, LaneScope, validated
 
 
-def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
-    return isinstance(value, dict)
-
-
-def _is_list(value: object) -> TypeGuard[list[object]]:
-    return isinstance(value, list)
-
-
 def _is_str_list(value: object) -> TypeGuard[list[str]]:
-    return _is_list(value) and all(isinstance(item, str) for item in value)
+    return is_list(value) and all(isinstance(item, str) for item in value)
 
 
 def load(config: dict[str, Any]) -> dict[str, Any]:
@@ -32,14 +25,14 @@ def load(config: dict[str, Any]) -> dict[str, Any]:
     except ValueError as error:
         raise ValueError(f"malformed work policy: {error}") from None
     configured: object = config.get("models")
-    if not _is_dict(configured):
+    if not is_dict(configured):
         raise ValueError("no model table configured")
     rows: dict[str, dict[str, Any]] = {}
     scopes: dict[str, LaneScope] = {}
     for rule in policy["lanes"]:
         name = rule["lane"]
         raw_row = configured.get(name)
-        if not _is_dict(raw_row):
+        if not is_dict(raw_row):
             raise ValueError("work policy lane has no config row")
         rows[name] = raw_row
         scopes[name] = {"draft": rule["draft"], "visibility": rule["visibility"],

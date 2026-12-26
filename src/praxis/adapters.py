@@ -93,6 +93,7 @@ from praxis.github import (
     supersede_conflict,
     update_behind,
 )
+from praxis.guards import is_dict, is_list
 from praxis.issue_spec import named_tests, readiness, reviewed_lines
 from praxis.ledger import (
     RUNNER_FAILED,
@@ -170,14 +171,6 @@ ADAPTER_STEPS: tuple[AdapterStep, ...] = (
 )
 
 
-def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
-    return isinstance(value, dict)
-
-
-def _is_list(value: object) -> TypeGuard[list[object]]:
-    return isinstance(value, list)
-
-
 def _is_adapter_step(value: str) -> TypeGuard[AdapterStep]:
     return value in ADAPTER_STEPS
 #: A draft that reaches its step deadline while this process's cgroup was CPU-throttled for at least
@@ -220,7 +213,7 @@ def policy(
     files = subprocess.run(["git", "diff", "--name-only", "-z", fork, head], cwd=root,
                            check=True, capture_output=True, timeout=120).stdout
     raw_found = payload.get("found_done")
-    found = raw_found if _is_dict(raw_found) else {}
+    found = raw_found if is_dict(raw_found) else {}
     done_gate = (found_done_gate is True and head == base
                  and all(isinstance(found.get(key), list) and found[key] for key in ("locations", "excerpts"))
                  and any(isinstance(found.get(key), list) and found[key] for key in ("commits", "pulls")))
@@ -246,10 +239,10 @@ class GitAdapters(AdapterProcess):
         """The next drafter's brief on each earlier counted failure (EARLIER): `failed <code>:
         <evidence>`. A public-only model gets the evidence only when it passes the publication
         check, else the codes alone, so a private fact never turns an item away from a public lane."""
-        reasons = [(code(str(f)), str(f)) for f in failures if f] if _is_list(failures) else []
-        if _is_list(reviews):
+        reasons = [(code(str(f)), str(f)) for f in failures if f] if is_list(failures) else []
+        if is_list(reviews):
             for review in reviews:
-                if _is_dict(review):
+                if is_dict(review):
                     reasons.append(("review_findings" if review.get("verdict") == "findings"
                                     else "review_unavailable", json.dumps(review)))
         note = bullets(EARLIER, [f"failed {reason}: {detail[:FAILURE_CHARS]}" for reason, detail in reasons])
@@ -697,7 +690,7 @@ class GitAdapters(AdapterProcess):
         self.cutoff, self.at = self.deadline, "fetch"
         if adoption := payload["specification"].get("adopt"):
             return self.adopt(payload, adoption)
-        if _is_dict(retry := payload.get("review_retry")) and (resumed := self.resume(payload, retry)):
+        if is_dict(retry := payload.get("review_retry")) and (resumed := self.resume(payload, retry)):
             return resumed
         name = payload["lane"]
         spec = self.models[name]
@@ -986,7 +979,7 @@ class GitAdapters(AdapterProcess):
             raise Refusal("no close command configured")
         repo, tree = self.pinned(payload)
         found, check = payload.get("found_done"), payload.get("check")
-        if (not _is_dict(found) or not _is_dict(check)
+        if (not is_dict(found) or not is_dict(check)
                 or check.get("head") != payload["head"] or check.get("passed") is not True):
             raise Refusal("found_done_gate_green requires a green check at the exact base")
         if why := self.done_base_moved(payload, repo):
@@ -996,14 +989,14 @@ class GitAdapters(AdapterProcess):
         request = {"repo": payload["tracker_repo"], "issue": payload["tracker_issue"],
                    "comment": payload["comment"]}
         receipt = json.loads(self.command(list(argv), tree, json.dumps(request)))
-        if not _is_dict(receipt) or receipt.get("closed") is not True:
+        if not is_dict(receipt) or receipt.get("closed") is not True:
             raise ValueError("close receipt is missing or does not say closed")
         return receipt
 
     def file(self, payload: dict[str, Any]) -> FileReceipt:
         """File the reviewed records over the same native transport as landing."""
         settings = self.config.get("github")
-        tracker = settings.get("tracker_repo") if _is_dict(settings) else None
+        tracker = settings.get("tracker_repo") if is_dict(settings) else None
         if not isinstance(tracker, str) or payload["tracker_repo"] not in (tracker, tracker.split("/")[-1]):
             raise Refusal("filing requires the configured GitHub tracker")
         self.pinned(payload)
@@ -1080,7 +1073,7 @@ class GitAdapters(AdapterProcess):
                   "Schema, naming the exact head; give each finding the changed lines it concerns as "
                   "locations, what triggers it and the wrong result: "
                   + json.dumps(VERDICT_TOOL["input_schema"], separators=(",", ":")) + " ")
-        ran = ([entry for entry in given if isinstance(entry, str)] if _is_list(
+        ran = ([entry for entry in given if isinstance(entry, str)] if is_list(
             given := cast(object, payload.get(key))) else [] for key in ("gated_tests", "gated_checks"))
         lines = reviewed_lines(payload)
         numbered = acceptance_brief(lines)
@@ -1098,7 +1091,7 @@ class GitAdapters(AdapterProcess):
                   + gate_facts(*ran)
                   + bullets(NAMED_FINDINGS,
                             finding_tests(payload.get("review_failures"), payload.get("issue"))[0])
-                  + (UNTOUCHED_REVIEW + json.dumps(left) + "\n" if _is_dict(left := payload.get("untouched"))
+                  + (UNTOUCHED_REVIEW + json.dumps(left) + "\n" if is_dict(left := payload.get("untouched"))
                      and left else "") + f"Diff:\n{diff}")
         if why := self.unreadable(name, payload["specification"], prompt):
             raise Refusal(f"a public-only model may not read this issue: {why}")
@@ -1192,7 +1185,7 @@ class GitAdapters(AdapterProcess):
         reproduction that could not run, or whose red document proves nothing, is the runner's."""
         nodes = sorted({finding.reproduce for finding in verdict.findings if finding.reproduce is not None})
         given: object = payload.get("gated_tests")
-        green = {path for path in given if isinstance(path, str)} if _is_list(given) else set[str]()
+        green = {path for path in given if isinstance(path, str)} if is_list(given) else set[str]()
         rerun = [node for node in nodes if node.split("::", 1)[0] not in green]
         failing: set[str] = set()
         if rerun:
@@ -1284,17 +1277,17 @@ class GitAdapters(AdapterProcess):
         result = self.checked(payload, tree, repo)
         # A draft's check carries its exact range's red-line lines, for the runner: a review waiver
         # never reaches a red line (`Runner.carry`). A done check's record is closed.
-        return result if _is_dict(payload.get("found_done")) else {**result, "red_lines": found_lines}
+        return result if is_dict(payload.get("found_done")) else {**result, "red_lines": found_lines}
 
     def checked(self, payload: dict[str, Any], tree: Path, repo: Path) -> dict[str, Any]:
         """The landing gate (and any done check) on an authorized exact head."""
         measures = self.measure(payload, tree)
         found = payload.get("found_done")
         # A done claim is gated over the range its evidence names (`since`).
-        since = found.get("since") if _is_dict(found) else None
+        since = found.get("since") if is_dict(found) else None
         since = since if isinstance(since, str) and SHA.fullmatch(since) else payload["base"]
         head = payload["head"]
-        changed = self.tree_changed(tree, since, head) if _is_dict(found) else False
+        changed = self.tree_changed(tree, since, head) if is_dict(found) else False
         with tempfile.TemporaryDirectory() as scratch:
             report = Path(scratch) / "report-log.jsonl"
             try:
@@ -1316,11 +1309,11 @@ class GitAdapters(AdapterProcess):
             return {"head": payload["head"], "passed": False, "detail": red_detail(failed, verdict),
                     "measures": measures, **located,
                     **({} if parsed else {"gate_refusal": verdict[0]})}
-        if not _is_dict(found):
+        if not is_dict(found):
             return {"head": payload["head"], "passed": True, "measures": measures}
         # What the gate ran, for the runner to decide whether it proves the claim (`run.unproven`).
         given: object = found.get("tests")
-        cited = [t for t in given if isinstance(t, str)] if _is_list(given) else []
+        cited = [t for t in given if isinstance(t, str)] if is_list(given) else []
         tests = ({"report": outcomes} if isinstance(outcomes, str) else
                  {"selected": len(outcomes), "tests": {t: outcomes.get(t, "not_selected") for t in cited}})
         check = DoneCheck.model_validate({"head": head, "since": since, "changed": changed,
@@ -1385,7 +1378,7 @@ class GitAdapters(AdapterProcess):
         if lines:
             # Held for a person: on their list of asks (`github.ask_person`), whatever its answer.
             settings = self.config.get("github")
-            label = settings.get("ask_label") if _is_dict(settings) else None
+            label = settings.get("ask_label") if is_dict(settings) else None
             ask_person(transport, payload["repo"], opened["number"],
                        label if isinstance(label, str) else None)
         # The state step hands it to GitHub only when it asks to merge.
@@ -1417,7 +1410,7 @@ class GitAdapters(AdapterProcess):
         reviewed = reviewed if isinstance(reviewed, str) and SHA.fullmatch(reviewed) else None
         transport = self.github_transport()
         answer = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
-        read: dict[str, Any] = answer if _is_dict(answer) else {}
+        read: dict[str, Any] = answer if is_dict(answer) else {}
         # Handed to GitHub's merge only when its landing recorded no red line
         # (`policy.hands_merge`): a red line, or a receipt that records none (a recovered or
         # older landing), is held (`github.hold`: auto-merge off, out of the merge queue) and never armed.
@@ -1427,7 +1420,7 @@ class GitAdapters(AdapterProcess):
         # Only what Praxis's own login did is undone; a person's handoff is left, and a merge is
         # settled by who merged it (`github.held_merged`).
         settings = self.config.get("github")
-        own = settings.get("login") if _is_dict(settings) else None
+        own = settings.get("login") if is_dict(settings) else None
         own = own if isinstance(own, str) else ""
         if held and read.get("state") == "open":
             outcome = hold(transport, repo=repo, number=pull, pull=read, own=own)
@@ -1504,7 +1497,7 @@ class GitAdapters(AdapterProcess):
         One model's outage or missing route stops only that model, and is recorded as a refusal.
         """
         result = json.loads(self.command(self.config["budget_command"], Path.cwd()))
-        if not _is_dict(result):
+        if not is_dict(result):
             raise TypeError("invalid budget result")
         for name in names:
             spec = self.models.get(name)
@@ -1535,8 +1528,8 @@ class GitAdapters(AdapterProcess):
                             result.setdefault("unavailable", {})[name] = "TypeError"
                             continue
                         raw_models = result.get("models")
-                        meter = raw_models.get(spec["meter_key"]) if _is_dict(raw_models) else None
-                        if _is_dict(meter) and meter:
+                        meter = raw_models.get(spec["meter_key"]) if is_dict(raw_models) else None
+                        if is_dict(meter) and meter:
                             # Admission needs room for the smallest call, a review holds its largest;
                             # each real call is admitted at its own bound against the hold (chat.send).
                             meter.update(next_call_usd=client.bound_usd(0),

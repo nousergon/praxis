@@ -8,10 +8,11 @@ import tempfile
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, TypeGuard, cast
+from typing import Any, cast
 
 from praxis.github import Transport as GitHubTransport
 from praxis.github import update_parent
+from praxis.guards import is_dict
 from praxis.ledger import SHA
 from praxis.process import (
     CommandFailed,
@@ -21,11 +22,6 @@ from praxis.process import (
 )
 from praxis.records import CommitIdentity
 
-
-def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
-    return isinstance(value, dict)
-
-
 #: The first Git whose `merge-tree --write-tree` computes a merge without a work tree.
 MERGE_TREE_GIT = (2, 38)
 
@@ -34,7 +30,7 @@ def followed_to(receipt: Mapping[str, Any], head: str) -> bool:
     """Pure. Whether the receipt records `head` as an update merge it followed (`Ledger._follow_head`)."""
     moves = receipt.get("followed")
     return isinstance(moves, list) and any(
-        _is_dict(move) and move.get("to") == head for move in cast(list[object], moves))
+        is_dict(move) and move.get("to") == head for move in cast(list[object], moves))
 
 
 def follow_update(transport: GitHubTransport, git: Callable[..., str] | None, *, repo: str, pull: int,
@@ -46,8 +42,8 @@ def follow_update(transport: GitHubTransport, git: Callable[..., str] | None, *,
     checkout through `git`, is clean and has the new head's tree). (None, why) when the head moved
     and is not followed, so it stays unknown with that reason; (None, "") when it did not move."""
     source, target = read.get("head"), read.get("base")
-    moved = source.get("sha") if _is_dict(source) else None
-    base = target.get("ref") if _is_dict(target) else None
+    moved = source.get("sha") if is_dict(source) else None
+    base = target.get("ref") if is_dict(target) else None
     if not isinstance(moved, str) or not SHA.fullmatch(moved) or moved == head or not isinstance(base, str):
         return None, ""
     upstream = update_parent(transport, repo=repo, pull=read, head=head)

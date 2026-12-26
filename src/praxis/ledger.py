@@ -17,6 +17,7 @@ from psycopg2.extras import Json, RealDictCursor
 from pydantic import ValidationError
 
 from praxis.github import UNAPPROVED_MERGE, HoldUnconfirmed
+from praxis.guards import is_dict
 from praxis.issue_spec import ClaimRefusal
 from praxis.models import marks, words
 from praxis.process import REMOTE_REJECTED, failure_tail, identity_alive, masked, process_identity
@@ -66,10 +67,6 @@ ActiveStage = Literal["claimed", "drafted", "reviewed"]
 TerminalStage = Literal["landed", "found_done", "refiled", "needs_fix"]
 AdvanceStage = Literal["drafted", "reviewed", "landed", "found_done", "refiled", "needs_fix"]
 RequeueBucket = Literal["requeue", "stop", "park"]
-
-
-def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
-    return isinstance(value, dict)
 
 
 def _is_advance_stage(value: str) -> TypeGuard[AdvanceStage]:
@@ -414,11 +411,11 @@ REVIEW_TEXT_CHARS = 4000
 def finding_text(finding: object) -> str:
     """Pure. One review finding in its structured form, masked (`process.masked`): each located line
     as `file:line`, its message, then what triggers it and the wrong result; "" for no finding."""
-    if not _is_dict(finding):
+    if not is_dict(finding):
         return ""
     located = finding.get("locations")
     lines = [loc for loc in (cast(list[object], located) if isinstance(located, list) else [])
-             if _is_dict(loc) and _nonempty_str(loc.get("path"))
+             if is_dict(loc) and _nonempty_str(loc.get("path"))
              and type(loc.get("startLine")) is int and loc["startLine"] >= 1]
     where = ", ".join(f"`{loc['path']}:{loc['startLine']}`" for loc in lines) or "`no line given`"
     parts = [f"- {where}" + (f": {finding['message']}" if _nonempty_str(finding.get("message")) else "")]
@@ -432,7 +429,7 @@ def round_units(failure: object) -> list[str]:
     """Pure. A failed review round's evidence (`review_failure`, written by `run.Runner.refuse_review`)
     as whole units an operator reads: each finding (`finding_text`), else the reviewer's reason (an
     unclear issue), else that no reviewer gave a verdict."""
-    if not _is_dict(failure):
+    if not is_dict(failure):
         return []
     findings = failure.get("findings")
     units = [text for f in (cast(list[object], findings) if isinstance(findings, list) else [])
@@ -489,11 +486,11 @@ def review_rounds(history: object) -> list[dict[str, Any]]:
     relabel, or a recorded redesign in older history, as `REVIEW_EPOCH` counts them), oldest first:
     each `needs_fix` entry's evidence that carries a `review_failure`."""
     entries = cast(list[object], history) if isinstance(history, list) else []
-    epoch = max((n for n, h in enumerate(entries) if _is_dict(h) and h.get("stage") == "ready"
+    epoch = max((n for n, h in enumerate(entries) if is_dict(h) and h.get("stage") == "ready"
                  and ("redesign_issue" in h or "relabelled" in h)), default=-1)
     return [h["evidence"] for h in entries[epoch + 1:]
-            if _is_dict(h) and h.get("stage") == "needs_fix" and _is_dict(h.get("evidence"))
-            and _is_dict(h["evidence"].get("review_failure"))]
+            if is_dict(h) and h.get("stage") == "needs_fix" and is_dict(h.get("evidence"))
+            and is_dict(h["evidence"].get("review_failure"))]
 
 
 def reviews_text(history: object) -> str:
@@ -515,7 +512,7 @@ def finding_test(finding: object, issue: object) -> str | None:
     not a defect: 2026-12-25 (PR #254 review), a name from it alone was shared by two findings of one
     rule, and the second redraft passed on the first's test. Read from the stored finding, so it is
     the same name in every later round."""
-    if not _is_dict(finding):
+    if not is_dict(finding):
         return None
     if isinstance(given := finding.get("test"), str) and TEST_NAME.fullmatch(given):
         return given
@@ -535,7 +532,7 @@ def finding_tests(failures: object, issue: object) -> tuple[list[str], int]:
     names: list[str] = []
     unnamed = 0
     for failure in cast(list[object], failures) if isinstance(failures, list) else []:
-        found = failure.get("findings") if _is_dict(failure) else None
+        found = failure.get("findings") if is_dict(failure) else None
         for finding in cast(list[object], found) if isinstance(found, list) else []:
             if (name := finding_test(finding, issue)) is None:
                 unnamed += 1
@@ -570,7 +567,7 @@ def repeated_finding(failures: object, issue: object) -> bool:
 
 def relabel_epoch(entries: list[object]) -> int:
     """Pure Python face of `RELABEL_EPOCH`: last relabelled ready index, else -1."""
-    return max((n for n, h in enumerate(entries) if _is_dict(h) and h.get("stage") == "ready"
+    return max((n for n, h in enumerate(entries) if is_dict(h) and h.get("stage") == "ready"
                 and "relabelled" in h), default=-1)
 
 
@@ -582,8 +579,8 @@ def retry_spent(history: object) -> bool:
     epoch = relabel_epoch(entries)
     return sum(
         1 for row in entries[epoch + 1:]
-        if _is_dict(row) and row.get("stage") == "needs_fix"
-        and not (_is_dict(row.get("evidence")) and "review_failure" in row["evidence"])
+        if is_dict(row) and row.get("stage") == "needs_fix"
+        and not (is_dict(row.get("evidence")) and "review_failure" in row["evidence"])
         and not ("reason_code" not in row and str(row.get("reason") or "").startswith(REVIEW_REFUSED))
         and not re.search(SETUP_FAILURE, str(row.get("reason") or ""))
         and (("reason_code" in row and row["reason_code"] not in UNCOUNTED_CODES)
@@ -605,7 +602,7 @@ def repeat_code(reason_code: ReasonCode, history: object) -> ReasonCode:
     if reason_code not in COUNTED_ON_REPEAT or not isinstance(history, list):
         return reason_code
     entries = cast(list[object], history)
-    earlier = any(_is_dict(h) and h.get("stage") == "needs_fix"
+    earlier = any(is_dict(h) and h.get("stage") == "needs_fix"
                   and re.search(REASONS[reason_code][0], str(h.get("reason") or ""))
                   for h in entries[relabel_epoch(entries) + 1:])
     return OTHER if earlier else reason_code
@@ -619,7 +616,7 @@ def legacy_proposal_refusal(row: dict[str, Any]) -> bool:
         return False
     entry = history[-1]
     evidence: object = entry.get("evidence")
-    checked = _is_dict(evidence) and evidence.get("proposal_checked") is True
+    checked = is_dict(evidence) and evidence.get("proposal_checked") is True
     return entry.get("stage") == "needs_fix" and entry.get("reason") == reason and not checked
 
 
@@ -921,7 +918,7 @@ def refused_drafts(evidence: list[object]) -> dict[str, Any]:
     reviewer that gave missing or wrong locations. A rise in `invalid_verdicts` points to a reviewer
     emitter. The `done_refusals` codes name the missing or unreadable closure evidence; the
     `replacement_refusals` codes name a failed receipt, key or record."""
-    entries = [e for e in evidence if _is_dict(e)]
+    entries = [e for e in evidence if is_dict(e)]
     records = [validated(REJECTED_DRAFT, e["rejected"]) for e in entries if "rejected" in e]
     dropped: dict[str, int] = {}
     for record in records:
@@ -1526,7 +1523,7 @@ class Ledger:
                      rows[0]["job"], tuple(rows[0]["rejected"]),
                      tuple(rows[0]["review_failures"]),
                      tuple(str(r) for r in rows[0]["runner_faults"]),
-                     rows[0]["review_retry"] if _is_dict(rows[0]["review_retry"]) else None) if rows else None
+                     rows[0]["review_retry"] if is_dict(rows[0]["review_retry"]) else None) if rows else None
 
     def retire(self, claim: Claim, reason_code: ClaimRefusal, why: str) -> None:
         """Rest a claimed item no lane may draft now (`run.Admission`) as withdrawn, with its reason
@@ -1934,7 +1931,7 @@ class Ledger:
         for row in self.pending(limit):
             if (wake := self._inspected(row, read_again_seconds)) is None:
                 continue
-            receipt = row["receipt"] if _is_dict(row["receipt"]) else {}
+            receipt = row["receipt"] if is_dict(row["receipt"]) else {}
             repo = str(receipt.get("repo") or row["repo"])
             url = str(receipt.get("url") or "")
             pull = row["pull"]

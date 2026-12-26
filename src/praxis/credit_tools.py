@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast
 
 from praxis.chat import RequestTooLarge, SpendLineReached
 from praxis.credit import CreditClosed
+from praxis.guards import is_list
 from praxis.ledger import SPEND_LINE_STOP, SPEND_SHARE_WAIT, editable, finding_tests
 from praxis.records import GATE_PHASES
 
@@ -113,12 +114,8 @@ class SpendShareClosed(CreditClosed):
     like a closed credit, but its reason (`SPEND_SHARE_WAIT`) never says the provider refused."""
 
 
-def _is_list(value: object) -> TypeGuard[list[object]]:
-    return isinstance(value, list)
-
-
 def _is_block_list(value: object) -> TypeGuard[list[dict[str, Any]]]:
-    return _is_list(value) and all(isinstance(b, dict) for b in value)
+    return is_list(value) and all(isinstance(b, dict) for b in value)
 
 
 class Messages(Protocol):

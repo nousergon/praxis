@@ -19,7 +19,7 @@ from functools import partial
 from itertools import combinations
 from pathlib import Path
 from select import select as select_fds
-from typing import Any, Literal, NamedTuple, Protocol, TypeGuard, TypeVar, assert_never, cast, get_args
+from typing import Any, Literal, NamedTuple, Protocol, TypeVar, assert_never, cast, get_args
 
 import psycopg2
 from nousergon_lib.agent_heartbeat import log
@@ -45,6 +45,7 @@ from praxis.github import (
     tracker_closed,
     unarmed_open,
 )
+from praxis.guards import is_dict, is_list
 from praxis.issue_spec import OVER_TOOL_CAP_MARK, RED_LINE_MARK, UNCLASSIFIED_MARK
 from praxis.ledger import (
     CHECKS_REFUSED,
@@ -117,14 +118,6 @@ DEFAULT_REVIEW_ROUND_LIMIT = 2
 
 SettledKind = Literal["found_done", "proposal"]
 RefusalStep = Literal["draft", "land"]
-
-
-def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
-    return isinstance(value, dict)
-
-
-def _is_list(value: object) -> TypeGuard[list[object]]:
-    return isinstance(value, list)
 
 
 #: The no-change outcomes a draft step may end with instead of a draft: a found-done claim, or an agent
@@ -237,7 +230,7 @@ def follow_up(callbacks: LandingCallbacks, row: dict[str, Any]) -> bool:
     item's earlier open drafts closed (`github.close_earlier_drafts`), or the open pull request of a
     row withdrawn `tracker_closed` commented once (`github.notify_withdrawn`). True once done; False
     leaves it due, so the next pass retries it. The row's outcome never depends on it."""
-    receipt = row["receipt"] if _is_dict(row["receipt"]) else {}
+    receipt = row["receipt"] if is_dict(row["receipt"]) else {}
     repo, pull = str(receipt.get("repo") or row["repo"]), int(row["pull"])
     if callbacks.repo_transport is None:
         log(f"{repo}#{pull}", "follow_up", "retry:no_repo_transport", "praxis-tracker")
@@ -315,7 +308,7 @@ def forward_lines(pending: bytearray) -> None:
             record = json.loads(line)
         except ValueError:
             continue
-        if (_is_dict(record) and frozenset(record) == LOG_KEYS
+        if (is_dict(record) and frozenset(record) == LOG_KEYS
                 and all(isinstance(v, str) for v in record.values())):
             print(json.dumps(record), file=sys.stderr, flush=True)
 
@@ -466,7 +459,7 @@ class CommandAdapters:
                     logging.getLogger(__name__).error("%s: %s: %s", step, failed, failed.stderr_tail)
                 raise failed
         result = json.loads(document)
-        if not _is_dict(result):
+        if not is_dict(result):
             raise TypeError("adapter must return a JSON object")
         return result
 
@@ -542,7 +535,7 @@ def unproven(found: dict[str, Any], base: str, check: dict[str, Any] | None = No
     the claim itself decides, so a claim that cannot close spends no gate run. Reads only the
     adapters' typed fields, never prose."""
     cited = found.get("tests")
-    if not _is_list(cited) or not cited:
+    if not is_list(cited) or not cited:
         return "no_cited_test"
     if check is None:
         return None
@@ -580,7 +573,7 @@ def found_done_comment(claim: Claim, found: dict[str, Any], check: dict[str, Any
 
 
 def validate_order(names: object, kind: str, models: dict[str, dict[str, Any]]) -> list[str]:
-    if not _is_list(names) or not names or not all(isinstance(n, str) for n in names):
+    if not is_list(names) or not names or not all(isinstance(n, str) for n in names):
         raise ValueError(f"invalid {kind} order")
     ordered = [n for n in names if isinstance(n, str)]
     if len(ordered) != len(set(ordered)) or not set(ordered) <= set(models):
@@ -918,11 +911,11 @@ class Runner:
         """Return the shared review-free complexities and any active dated drafter waivers."""
         free = REVIEW_FREE
         waiver = self.review_waiver
-        if not _is_dict(waiver) or waiver.get("active") is not True:
+        if not is_dict(waiver) or waiver.get("active") is not True:
             return free, ()
         drafters = waiver.get("drafters")
         until = waiver.get("until")
-        if (not _is_list(drafters) or not drafters or not isinstance(until, str)
+        if (not is_list(drafters) or not drafters or not isinstance(until, str)
                 or not all(isinstance(name, str) and name in self.models for name in drafters)):
             return free, ()
         try:
@@ -937,11 +930,11 @@ class Runner:
                  names: list[str]) -> dict[str, str | None]:
         """Why each listed model may not run now, or None. Unknown is always a refusal."""
         raw_models = budget.get("models")
-        models: dict[str, Any] = raw_models if _is_dict(raw_models) else {}
+        models: dict[str, Any] = raw_models if is_dict(raw_models) else {}
         raw_unavailable = budget.get("unavailable")
-        unavailable: dict[str, Any] = raw_unavailable if _is_dict(raw_unavailable) else {}
+        unavailable: dict[str, Any] = raw_unavailable if is_dict(raw_unavailable) else {}
         raw_credit = budget.get("credit")
-        credits_map: dict[str, Any] = raw_credit if _is_dict(raw_credit) else {}
+        credits_map: dict[str, Any] = raw_credit if is_dict(raw_credit) else {}
         result: dict[str, str | None] = {}
         closed = self.ledger.payment_refused(["praxis-" + name for name in names], now - CREDIT_REST)
         for name in names:
@@ -959,17 +952,17 @@ class Runner:
                     result[name] = None  # The provider refuses at zero (`chat.credit_spent`).
                 case "credit":
                     credit = credits_map.get(name)
-                    allowed = _is_dict(credit) and credit.get("allowed") is True
+                    allowed = is_dict(credit) and credit.get("allowed") is True
                     result[name] = None if allowed else "credit admission not confirmed"
                 case "pace":
-                    if not _is_dict(meter) or not meter:
+                    if not is_dict(meter) or not meter:
                         result[name] = "no usage meter"
                     else:
                         key = spec["meter_key"]
                         verdict = self.ledger.budget({key: meter}, now)["models"][key]
                         result[name] = None if verdict["allowed"] is True else verdict["reason"]
                 case "spend":
-                    if not _is_dict(meter) or not meter:
+                    if not is_dict(meter) or not meter:
                         result[name] = "no spend meter"
                     else:
                         verdict = self.ledger.spend(
@@ -1021,7 +1014,7 @@ class Runner:
         # A claim's draft or review spends only what it held for its own model; nothing else. An
         # adopted pull request's draft step only checks out its head and calls no model: it holds none.
         specification: object = payload.get("specification")
-        adopted = step == "draft" and _is_dict(specification) and bool(specification.get("adopt"))
+        adopted = step == "draft" and is_dict(specification) and bool(specification.get("adopt"))
         claimed, model = step in ("draft", "review") and not adopted, payload.get("reviewer", self.lane)
         held, left = claimed and model in self.meters, {} if claimed else dict(self.spend_left)
         outcome, why = "error", ""
@@ -1048,7 +1041,7 @@ class Runner:
                     why = failure_tail(refused.detail)
                 label = review_label(str(payload.get("reviewer", "")), result, refused)
                 return result
-            answered = result.get("reason") if _is_dict(result) and result.get("pushed") is False else None
+            answered = result.get("reason") if is_dict(result) and result.get("pushed") is False else None
             if answered is not None and result.get("unclaim") is True:
                 label = "setup_failed" if result.get("setup") else "budget_stop"
             elif isinstance(answered, str) and answered:
@@ -1906,7 +1899,7 @@ def draft_grace(config: dict[str, Any], timeout: int, lease: int) -> int:
     seconds, so a claim never outlives its lease, and to STEP_SECONDS_MAX. None for an operator's
     own commands, whose gate Praxis does not run."""
     native = config.get("native")
-    if not _is_dict(native):
+    if not is_dict(native):
         return 0
     from praxis.records import GateHost
     wait = native.get("gate_permit_wait_seconds", GateHost.model_fields["permit_wait_seconds"].default)
@@ -1930,14 +1923,14 @@ def runner(
     token_env = None
     if "native" in config:
         github = config["native"].get("github")
-        if _is_dict(github) and isinstance(github.get("token_env"), str):
+        if is_dict(github) and isinstance(github.get("token_env"), str):
             token_env = github["token_env"]
         module = [sys.executable, "-m", "praxis.adapters", "--config", str(args.config.resolve())]
         from praxis.adapters import ADAPTER_STEPS
         commands = {step: [*module, step] for step in ADAPTER_STEPS}
     else:
         raw_commands = config.get("commands")
-        if not _is_dict(raw_commands):
+        if not is_dict(raw_commands):
             raise ValueError("five step argv command lists, and optionally probe, release, close and file, "
                              "are required")
         commands = raw_commands
@@ -1946,13 +1939,13 @@ def runner(
     if agents and "native" in config:
         native = config["native"]
         github = native.get("github")
-        if not native.get("close_command") or not _is_dict(github) or not github.get("tracker_repo"):
+        if not native.get("close_command") or not is_dict(github) or not github.get("tracker_repo"):
             raise ValueError("agent lanes need native close_command and github.tracker_repo")
     now = datetime.now(UTC)
     drafters, reviewers = roles(config, models, args, draft_order(config, now, models))
     native: dict[str, Any] = config.get("native") or {}
     settings: object = native.get("github")
-    named: object = settings.get("tracker_repo") if _is_dict(settings) else None
+    named: object = settings.get("tracker_repo") if is_dict(settings) else None
     tracker = named if isinstance(named, str) else landing.tracker_repo if landing is not None else None
     admission = admission_of(native, tracker, landing)
     spool = config.get("native", {}).get("trace_spool")
@@ -1981,11 +1974,11 @@ def requests_desk(config: Mapping[str, Any], landing: LandingCallbacks | None) -
     review list settings), with GitHub reached through the operator's per-repository token; None
     without a list or an operator's credentials, so such a runner answers no request."""
     settings = config.get("review_requests")
-    if not _is_dict(settings) or landing is None:
+    if not is_dict(settings) or landing is None:
         return None
     native: Mapping[str, Any] = config.get("native") or {}
     hub: object = native.get("github")
-    api: object = hub.get("api") if _is_dict(hub) else None
+    api: object = hub.get("api") if is_dict(hub) else None
     address = api if isinstance(api, str) and api else API
     return review_request.Desk(settings=cast(Any, settings), connect=lambda repo: http_transport(
         landing.github_token("review", {"repo": repo}), api=address))
@@ -2002,7 +1995,7 @@ def admission_of(native: Mapping[str, Any], tracker: str | None,
     through the operator's tracker transport, else through the token the native adapters read
     (`github.token_env`). Whatever is missing makes a reader that holds every claim, naming it."""
     settings: object = native.get("github")
-    github: Mapping[str, Any] = settings if _is_dict(settings) else {}
+    github: Mapping[str, Any] = settings if is_dict(settings) else {}
     label: object = github.get("ready_label")
     routes: object = native.get("routes")
     token_env: object = github.get("token_env")
@@ -2022,7 +2015,7 @@ def admission_of(native: Mapping[str, Any], tracker: str | None,
     if not isinstance(label, str) or not label.strip():
         label, reader = UNLABELLED, no_reader("no ready label configured")
     routable = (frozenset(repo for repo, route in routes.items() if issue_spec.draft_route(route))
-                if _is_dict(routes) else None)
+                if is_dict(routes) else None)
     return Admission(tracker=tracker or "", ready_label=label, routable=routable, read_issue=reader)
 
 
