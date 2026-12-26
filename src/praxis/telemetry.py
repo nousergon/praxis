@@ -42,6 +42,7 @@ ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS reviewer text NOT NULL DEFAULT 
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS family text NOT NULL DEFAULT '';
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS tokens_out bigint;
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS max_turn_tokens_out bigint;
+ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS reasoning_tokens_out bigint;
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS max_request_tokens bigint;
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS policy_rule text;
 ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS policy_sha text;
@@ -124,6 +125,7 @@ def record_call(ledger: Ledger, event: dict[str, Any]) -> None:
            "gen_ai": {"request.model": model, "response.model": served,
                       "usage.input_tokens": usage.get("input_tokens"),
                       "usage.output_tokens": usage.get("output_tokens"),
+                      "usage.reasoning.output_tokens": usage.get("reasoning_output_tokens"),
                       "usage.cache_read.input_tokens": usage.get("cache_read_input_tokens")},
            "krepis": {"call_id": event["call_id"], "run_id": event["run_id"],
                       "callsite_id": event["source"], "source": event["source"],
@@ -132,7 +134,9 @@ def record_call(ledger: Ledger, event: dict[str, Any]) -> None:
                       "granularity": event.get("granularity", "physical-request"),
                       "step": event.get("step"), "turns": event.get("turns"),
                       "max_turn_output_tokens": event.get("max_turn_output_tokens"),
-                      "route": {"fallback_used": False},
+                      "route": {"fallback_used": False,
+                                # Connections the route refused and were retried (`credit.read`).
+                                "refused_retries": event.get("route_retries", 0)},
                       "cost": {"usd_estimate": event.get("cost_usd"),
                                "basis": "custodial policy times reported usage",
                                # The request's admitted bound, written before the call: what an

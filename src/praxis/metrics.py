@@ -331,8 +331,8 @@ PAGE_QUERIES = {
     "day": f"""SELECT day, {PAGE_COLUMNS} FROM praxis.sweep_day WHERE praxis_metrics_at IS NOT NULL
         ORDER BY day DESC LIMIT 14""",
     "run": """SELECT run_id, repo||'#'||issue AS item, lane, family, outcome, reason, turns, tokens_out,
-        max_turn_tokens_out, max_request_tokens, cost_usd, call_count, red_line, lint_violations,
-        typing_violations, cost_gate_findings, started_at, ended_at,
+        reasoning_tokens_out, max_turn_tokens_out, max_request_tokens, cost_usd, call_count, red_line,
+        lint_violations, typing_violations, cost_gate_findings, started_at, ended_at,
         (SELECT h->'evidence'->'review_failure' FROM praxis.issue_ledger l, jsonb_array_elements(l.history) h
           WHERE l.repo=r.repo AND l.issue=r.issue AND h->>'run'=r.run_id
             AND h->'evidence' ? 'review_failure' LIMIT 1) review_failure

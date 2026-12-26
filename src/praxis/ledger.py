@@ -982,22 +982,25 @@ class Ledger:
                    terminal: bool = False, reviewer: str = "", family: str = "",
                    policy_rule: str | None = None, policy_sha: str | None = None) -> None:
         """The run row with its call totals from the trace rows: every call's count and cost, and the
-        draft step's turns, output tokens and largest single turn, and the largest request."""
+        draft step's turns, output tokens (and of them, thinking) and largest single turn, and the
+        largest request."""
         source = "praxis-" + lane
         self._execute("""WITH t AS (SELECT *,record->'krepis' k,record->'krepis'->>'step'='draft' d
               FROM nousergon.llm_trace_v1 WHERE run_id=%s), c AS (SELECT count(*) n,
               CASE WHEN count(cost_usd_estimate)=count(*) THEN sum(cost_usd_estimate) END usd,
               sum(coalesce((k->>'turns')::int,1)) FILTER (WHERE d) turns,
               sum(tokens_out) FILTER (WHERE d) tokens_out,
+              sum((record->'gen_ai'->>'usage.reasoning.output_tokens')::bigint) FILTER (WHERE d) reasoning,
               max(coalesce((k->>'max_turn_output_tokens')::bigint,tokens_out)) FILTER (WHERE d) max_turn,
               max(tokens_in+CASE WHEN family='anthropic' THEN coalesce(tokens_cached,0) ELSE 0 END)
                 FILTER (WHERE k->>'granularity'<>'cli-session') max_request FROM t)
             INSERT INTO praxis.runs
             (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,state_changed_at,ended_at,
              outcome,reason,source,updated_at,call_count,cost_usd,reviewer,family,turns,tokens_out,
-             max_turn_tokens_out,max_request_tokens,policy_rule,policy_sha)
+             reasoning_tokens_out,max_turn_tokens_out,max_request_tokens,policy_rule,policy_sha)
             SELECT %s,%s,'issue',%s,%s,%s,%s,%s,now(),now(),now(),CASE WHEN %s THEN now() END,
-                   %s,%s,%s,now(),c.n,c.usd,%s,%s,c.turns,c.tokens_out,c.max_turn,c.max_request,%s,%s FROM c
+                   %s,%s,%s,now(),c.n,c.usd,%s,%s,c.turns,c.tokens_out,c.reasoning,c.max_turn,
+                   c.max_request,%s,%s FROM c
             ON CONFLICT(run_id) DO UPDATE SET doing=EXCLUDED.doing,last_seen=now(),state_changed_at=now(),
              ended_at=EXCLUDED.ended_at,outcome=EXCLUDED.outcome,reason=EXCLUDED.reason,
              updated_at=now(),call_count=EXCLUDED.call_count,cost_usd=EXCLUDED.cost_usd,
@@ -1007,7 +1010,7 @@ class Ledger:
                ELSE praxis.runs.policy_rule END,
              policy_sha=CASE WHEN EXCLUDED.doing='review' THEN EXCLUDED.policy_sha
                ELSE praxis.runs.policy_sha END,
-             turns=EXCLUDED.turns,tokens_out=EXCLUDED.tokens_out,
+             turns=EXCLUDED.turns,tokens_out=EXCLUDED.tokens_out,reasoning_tokens_out=EXCLUDED.reasoning_tokens_out,
              max_turn_tokens_out=EXCLUDED.max_turn_tokens_out,max_request_tokens=EXCLUDED.max_request_tokens""",
             (claim.token, claim.token, f"{claim.repo}#{claim.issue}", f"Issue #{claim.issue}", lane,
              claim.repo, claim.issue, step, terminal, step if terminal else None, reason, source,

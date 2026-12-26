@@ -205,16 +205,14 @@ def test_draft_response_hit_the_output_token_limit_on_the_chat_wire(
                  deadline=float("inf")) == "draft response hit the output token limit"
 
 
-def test_a_chat_model_drafts_through_the_shared_tool_loop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    replies: list[dict[str, Any]] = [
-        {"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [{"id": "w", "function": {
-            "name": "write_file", "arguments": json.dumps({"path": "a.txt", "content": "new"})}}]}},
-        {"finish_reason": "stop", "message": {"content": "done"}},
-    ]
+#: A chat reply: its choice and its usage.
+Reply = tuple[dict[str, Any], dict[str, Any]]
+
+
+def serve(monkeypatch: pytest.MonkeyPatch, replies: list[Reply]) -> list[dict[str, Any]]:
+    """Answer each chat request with the next of `replies` (a choice and its usage); returns the
+    request bodies sent."""
     sent: list[dict[str, Any]] = []
-    events: list[dict[str, Any]] = []
 
     class Response:
         def __init__(self, body: bytes) -> None:
@@ -235,22 +233,38 @@ def test_a_chat_model_drafts_through_the_shared_tool_loop(
             del limit
             return self.body
 
-    def respond(request: urllib.request.Request, timeout: float) -> Response:
-        del timeout
-        assert isinstance(request.data, bytes)
-        sent.append(json.loads(request.data))
-        return Response(json.dumps({"id": "r", "choices": [replies.pop(0)], "usage": {
-            "prompt_tokens": 10, "completion_tokens": 5}}).encode())
-
     class Opener:
         @staticmethod
         def open(request: urllib.request.Request, timeout: float) -> Response:
-            return respond(request, timeout)
+            del timeout
+            assert isinstance(request.data, bytes)
+            sent.append(json.loads(request.data))
+            choice, usage = replies.pop(0)
+            return Response(json.dumps({"id": "r", "choices": [choice], "usage": usage}).encode())
 
     def build_opener(*_args: object) -> Opener:
         return Opener()
 
     monkeypatch.setattr("urllib.request.build_opener", build_opener)
+    return sent
+
+
+def write_call(call_id: str, content: str) -> dict[str, Any]:
+    return {"id": call_id, "function": {
+        "name": "write_file", "arguments": json.dumps({"path": "a.txt", "content": content})}}
+
+
+def test_a_chat_model_drafts_through_the_shared_tool_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    usage: dict[str, Any] = {"prompt_tokens": 10, "completion_tokens": 5}
+    replies: list[Reply] = [
+        ({"finish_reason": "tool_calls",
+          "message": {"content": None, "tool_calls": [write_call("w", "new")]}}, usage),
+        ({"finish_reason": "stop", "message": {"content": "done"}}, usage),
+    ]
+    sent = serve(monkeypatch, replies)
+    events: list[dict[str, Any]] = []
     client = ChatClient(ROUTE, provider="chat-provider", source="praxis-newcomer", family="another-family",
                         max_tokens=100, timeout=5, emit=events.append, left_usd=1.0)
     (tmp_path / "a.txt").write_text("old")
@@ -260,9 +274,44 @@ def test_a_chat_model_drafts_through_the_shared_tool_loop(
     tools = ["read_file", "write_file", "edit_file", "delete_file", "run_checks"]
     assert [t["function"]["name"] for t in sent[0]["tools"]] == tools
     assert sent[1]["messages"][-1] == {"role": "tool", "tool_call_id": "w", "content": "written"}
+    # A model that does not think: its turn goes back with no reasoning field.
+    assert "reasoning_content" not in sent[1]["messages"][1]
     finals = [e for e in events if e["status"] != "started"]
     assert {e["source"] for e in finals} == {"praxis-newcomer"}
     assert finals[0]["cost_usd"] == pytest.approx(2e-5)
+    assert "reasoning_output_tokens" not in finals[0]["usage"]
+
+
+def test_a_thinking_models_reasoning_is_sent_back_on_its_tool_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-26: a thinking model's `reasoning_content` was dropped, so each tool turn went back
+    without it; the provider requires every earlier turn's reasoning in a tool loop, and the model
+    thought from zero each turn (output tokens per turn rose about tenfold). Its thinking tokens are
+    recorded on each call's receipt."""
+    def thinking(reasoning: str, call: dict[str, Any]) -> Reply:
+        return ({"finish_reason": "tool_calls", "message": {
+            "content": None, "reasoning_content": reasoning, "tool_calls": [call]}},
+            {"prompt_tokens": 10, "completion_tokens": 50,
+             "completion_tokens_details": {"reasoning_tokens": 40}})
+    replies: list[Reply] = [thinking("plan one", write_call("w1", "mid")),
+                            thinking("plan two", write_call("w2", "new")),
+                            ({"finish_reason": "stop", "message": {"content": "done"}},
+                             {"prompt_tokens": 10, "completion_tokens": 5})]
+    sent = serve(monkeypatch, replies)
+    events: list[dict[str, Any]] = []
+    client = ChatClient(ROUTE, provider="chat-provider", source="praxis-newcomer", family="another-family",
+                        max_tokens=100, timeout=5, emit=events.append, left_usd=1.0)
+    (tmp_path / "a.txt").write_text("old")
+    assert draft(client, tmp_path, {"run_id": "r1", "specification": {"files": ["a.txt"]}}, "task",
+                 checks=lambda: "", has_changes=lambda: True, deadline=float("inf")) == ""
+    turns = [[m.get("reasoning_content") for m in body["messages"] if m["role"] == "assistant"]
+             for body in sent]
+    assert turns == [[], ["plan one"], ["plan one", "plan two"]]
+    assert sent[2]["messages"][3] == {"role": "assistant", "content": None, "reasoning_content": "plan two",
+                                      "tool_calls": [{**write_call("w2", "new"), "type": "function"}]}
+    finals = [e for e in events if e["status"] != "started"]
+    assert [e["usage"].get("reasoning_output_tokens") for e in finals] == [40, 40, None]
 
 
 def test_probe_refuses_an_agent_command_not_installed(repository: Repository) -> None:
