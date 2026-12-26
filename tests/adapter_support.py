@@ -312,6 +312,7 @@ def repository(tmp_path: Path) -> Repository:
     git(repo, "push", "origin", "main:stage")
     config: dict[str, Any] = {
         "repositories": {"example/project": str(repo)}, "worktrees": str(tmp_path / "worktrees"),
+        "state_root": str(tmp_path),
         "models": {**MODELS, "codex": {**MODELS["codex"], "draft_argv": drafting(
                    "from pathlib import Path; Path('example.txt').write_text('after\\n')")}},
         "routes": {"example/project": {"base": "stage", "target": "stage",

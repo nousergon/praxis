@@ -88,7 +88,8 @@ COLUMNS = {
     "stale_needs_fix": BIG, "pending_unread_max_s": BIG, "last20_finished": BIG, "last20_landed": BIG,
     "last20_first_attempt": BIG, "last20_final_pct": FLOAT, "last20_first_attempt_pct": FLOAT,
     "waiting_for_person": BIG, "waiting_for_person_oldest_h": FLOAT,
-    "state_bytes": BIG, "disk_freed_bytes": BIG, "disk_roots": JSONB, "family": JSONB, "alert_intake": JSONB,
+    "state_bytes": BIG, "disk_used_pct": FLOAT, "disk_freed_bytes": BIG, "disk_roots": JSONB,
+    "family": JSONB, "alert_intake": JSONB,
     "gate_busy": BIG, "landed_per_claim": FLOAT, "gate_busy_share": FLOAT, "gate_wait_p50_s": FLOAT,
     "gate_wait_max_s": FLOAT, "gate_runs_per_claim": FLOAT,
 }
@@ -107,7 +108,7 @@ OPEN_TABLE = """CREATE TABLE IF NOT EXISTS praxis.alerts_open (
 #: The name an unmeasured fact pages its condition under.
 UNMEASURED = "-unmeasured"
 #: Columns that keep the day's largest reading rather than the last pass's.
-DAY_MAX = frozenset({"pending_unread_max_s"})
+DAY_MAX = frozenset({"pending_unread_max_s", "disk_used_pct"})
 #: Columns that add each pass's reading to the day's (the retention pass's bytes freed).
 DAY_SUM = frozenset({"disk_freed_bytes"})
 #: Stamped by `record`, or copied from the engine's daily record (`runner_metrics`).
@@ -1053,9 +1054,11 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
         "pending_unread_max_s": found["pending_unread_seconds"],
         "waiting_for_person": found["waiting_for_person"],
         "waiting_for_person_oldest_h": found["waiting_for_person_oldest_hours"],
-        # The retention pass's (`retention`): the state root's size now, the bytes it freed, and
-        # each measured root's size with its largest top-level entries.
+        # The retention pass's (`retention`): the state root's size now, the day's fullest reading of
+        # its filesystem, the bytes it freed, and each measured root's size with its largest
+        # top-level entries.
         "state_bytes": whole(found.get("retention.state_bytes")),
+        "disk_used_pct": used if number(used := found.get("retention.disk_used_percent")) else None,
         "disk_freed_bytes": whole(found.get("retention.freed_bytes")),
         "disk_roots": disk_roots(found) or None,
         **{f"last20_{name}": n for name, n in cast(Row, found["success"]).items()},

@@ -894,6 +894,7 @@ def test_one_tick_writes_the_day_pages_a_stall_and_rewrites_the_console_page(led
     reports: dict[str, dict[str, object]] = {
         "intake": {"outcome": "ok", "stale needs_fix": 2, "undraftable": {}, "stopped": {}},
         "gate_runs": {"quarantined": 0}, "retention": {"freed_bytes": 10, "state_bytes": 4096,
+                                                     "disk_used_percent": 50.0,
                                                      "gate_cache": {"over_bytes": 0}}}
     summary = metrics.tick(SPEC, conditions, ledger, store.write, Alerts(publish), meters=meters,
                            reports=reports, now=datetime.now(UTC))
@@ -1070,12 +1071,23 @@ def test_the_day_records_the_state_size_and_every_pass_freed_bytes(ledger: Ledge
     failed adds nothing to the sum."""
     def publish(message: str, **_fields: object) -> None:
         pass
-    for freed, size in ((100, 9000), (None, None), (50, 8000)):
-        report = {} if freed is None else {"freed_bytes": freed, "state_bytes": size}
+    for freed, size, used in ((100, 9000, 91.5), (None, None, None), (50, 8000, 90.0)):
+        report = {} if freed is None else {"freed_bytes": freed, "state_bytes": size,
+                                           "disk_used_percent": used}
         metrics.tick(SPEC, declared({}), ledger, Store({}).write, Alerts(publish), meters={},
                      reports={"retention": report}, now=datetime.now(UTC))
-    day = ledger.execute("SELECT praxis_state_bytes, praxis_disk_freed_bytes FROM praxis.sweep_day")[0]
-    assert (day["praxis_state_bytes"], day["praxis_disk_freed_bytes"]) == (8000, 150)
+    day = ledger.execute("""SELECT praxis_state_bytes, praxis_disk_freed_bytes, praxis_disk_used_pct
+        FROM praxis.sweep_day""")[0]
+    assert (day["praxis_state_bytes"], day["praxis_disk_freed_bytes"], day["praxis_disk_used_pct"]) == (
+        8000, 150, 91.5)
+
+
+def test_drafts_refused_for_a_full_disk_page_praxis_disk_full_and_not_the_setup_hold_too() -> None:
+    """A disk-full hold names its own action (free disk); every other setup hold still pages the
+    generic one, and neither pages twice."""
+    conditions = {name: default_conditions()[name] for name in ("praxis-disk-full", "praxis-setup-hold")}
+    assert keys(conditions, {"setup_holds_1h": {"disk_full": 2}}) == ["praxis-disk-full"]
+    assert keys(conditions, {"setup_holds_1h": {"fetch": 1}}) == ["praxis-setup-hold:fetch"]
 
 
 class Unauthorized(BaseHTTPRequestHandler):

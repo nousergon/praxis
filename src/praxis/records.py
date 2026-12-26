@@ -1269,7 +1269,8 @@ METRICS: dict[str, Metric] = {
     "review_request_oldest_minutes": Metric("number"),
     "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
     "runner.unclaimable_agent_jobs": Metric("number"),
-    "retention.state_bytes": Metric("number"), "retention.gate_cache.over_bytes": Metric("number"),
+    "retention.state_bytes": Metric("number"), "retention.disk_used_percent": Metric("number"),
+    "retention.gate_cache.over_bytes": Metric("number"),
     "intake.outcome": Metric("text"), "intake.stale needs_fix": Metric("number"),
     "intake.undraftable": Metric("numbers"), "same_reason_stop_run": Metric("numbers"),
     "unannounced_stops": Metric("numbers"),
@@ -1638,6 +1639,11 @@ class Retention(TypedDict):
     #: pass removes leftover run directories, resets uv's cache, then removes fetched Pythons until
     #: it is under (`retention.gate_cache`); still over after the pass pages.
     gate_cache_max_bytes: NotRequired[Positive]
+    #: At or above this share of the state root's filesystem used, no new draft starts (default
+    #: `retention.STOP_DRAFTS_AT_PERCENT`): the claim goes back to ready and the lane holds
+    #: (`adapters.GitAdapters.disk_refusal`), paged by `praxis-disk-full`. Reviews, landings and
+    #: resumed drafts go on, so in-flight work can still finish and release its worktree.
+    stop_drafts_at_percent: NotRequired[Annotated[float, Field(gt=0, le=100, allow_inf_nan=False)]]
     cli_homes: NotRequired[Annotated[list[HostPath], UNIQUE]]
     #: Directories whose size and largest top-level entries each pass reports beside the state
     #: root's (`retention.measure`); only measured, never pruned.

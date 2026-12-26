@@ -5,9 +5,10 @@ import shlex
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.error import URLError
 
@@ -893,6 +894,48 @@ def test_a_checkout_whose_credential_helper_cannot_run_is_a_setup_hold_before_an
     assert result["reason"] == ("setup failed before a model call: credential_helper: "
                                 f"credential.helper does not resolve to an executable: {pruned}")
     assert not marker.exists()
+
+
+def disk(used: int) -> Callable[[object], SimpleNamespace]:
+    """`shutil.disk_usage` on a filesystem `used` percent full."""
+    return lambda _path: SimpleNamespace(total=100, used=used, free=100 - used)
+
+
+def test_no_new_draft_starts_when_the_host_disk_is_nearly_full(
+        repository: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-08: the host's disk filled and every service on it stopped. At or above
+    `retention.stop_drafts_at_percent` used, a new draft is a setup hold named `disk_full`: no
+    worktree is cut, no drafter runs, the item goes back to ready uncounted and the lane holds."""
+    adapter, repo, _ = repository
+    marker = repo.parent / "drafter-ran"
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')"]
+    adapter.config["stop_drafts_at_percent"] = 95
+    monkeypatch.setattr("praxis.retention.shutil.disk_usage", disk(95))
+    result = adapter.invoke("draft", payload())
+    assert result["unclaim"] is True and result["pushed"] is False and result["setup"] == "disk_full"
+    assert result["reason"] == "setup failed before a model call: disk_full: disk 95% used, at or above 95%"
+    assert re.search(SETUP_FAILURE, result["reason"])
+    assert not marker.exists() and not (Path(adapter.config["worktrees"]) / "test-claim").exists()
+    monkeypatch.setattr("praxis.retention.shutil.disk_usage", disk(94))
+    assert adapter.invoke("draft", payload()).get("setup") is None and marker.exists()
+
+
+def test_an_unreadable_disk_usage_refuses_the_draft_with_its_reason(
+        repository: Repository, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail closed: a disk usage that cannot be read is never headroom. The draft is held with the
+    read's own failure as its reason, as is a runtime document that names no state root."""
+    adapter, _repo, _ = repository
+    def unreadable(_path: object) -> object:
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr("praxis.retention.shutil.disk_usage", unreadable)
+    result = adapter.invoke("draft", payload())
+    assert result["unclaim"] is True and result["setup"] == "disk_full"
+    assert result["reason"] == ("setup failed before a model call: disk_full: disk usage unreadable: "
+                                "PermissionError: [Errno 13] Permission denied")
+    del adapter.config["state_root"]
+    assert adapter.invoke("draft", payload())["reason"].endswith(
+        "disk_full: disk usage unreadable: no state root configured")
 
 
 def test_a_draft_push_failing_on_a_missing_credential_helper_is_a_setup_hold_not_an_item_failure(

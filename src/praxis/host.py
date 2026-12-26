@@ -518,6 +518,10 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "public_repos": [repo for repo, route in config["routes"].items() if route.get("public")],
         "publication_patterns": config.get("publication_patterns", {}),
         "worktrees": str(root / "worktrees"),
+        # A new draft starts only while the state root's filesystem is below this share used.
+        "state_root": str(root),
+        "stop_drafts_at_percent": config.get("retention", {}).get(
+            "stop_drafts_at_percent", retention.STOP_DRAFTS_AT_PERCENT),
         "trace_spool": str(root / "trace-spool"),
         "gate_runs_spool": str(root / GATE_RUNS),
         "router_registry": interfaces["router_registry"],

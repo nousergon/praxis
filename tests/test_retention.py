@@ -89,6 +89,7 @@ def test_an_unleased_worktree_older_than_the_lease_is_removed(tmp_path: Path, le
     assert "praxis/" + "a" * 8 not in git(checkout, "branch")
     assert str(stale) not in git(checkout, "worktree", "list")
     assert report["state_bytes"] == retention.disk_bytes(root)
+    assert 0 < report["disk_used_percent"] <= 100
 
 
 def fake_uv(tmp_path: Path) -> Path:
