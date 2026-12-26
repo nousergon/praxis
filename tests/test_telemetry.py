@@ -8,6 +8,30 @@ from test_runner_ledger import ledger as ledger
 from praxis import telemetry
 from praxis.ledger import Ledger
 
+__all__ = ["ledger"]
+
+
+@pytest.mark.parametrize("granularity", ["physical-request", "cli-session"])
+@pytest.mark.parametrize(("status", "usage", "attempts"), [
+    ("success", {}, 1),
+    ("failed", {"input_tokens": 0}, 1),
+    ("failed", {}, 0),
+    ("started", {}, 1),
+])
+def test_unanswered_failed_calls_are_not_counted_as_answered_attempts(
+    ledger: Ledger, granularity: str, status: str, usage: dict[str, int], attempts: int,
+) -> None:
+    event: dict[str, Any] = {
+        "call_id": "d" * 32, "run_id": "run", "source": "praxis-claude-api",
+        "family": "anthropic", "started_at": "2026-01-01T00:00:00+00:00",
+        "status": status, "usage": usage, "granularity": granularity,
+    }
+    telemetry.record_call(ledger, event)
+    row = ledger.execute("SELECT * FROM nousergon.llm_trace_v1")[0]
+    assert row["record"]["krepis"]["usage"]["attempts"] == (
+        None if granularity == "cli-session" else attempts
+    )
+
 
 def test_spooled_failed_call_and_run_are_queryable_without_content(
     ledger: Ledger, tmp_path: Path,

@@ -130,7 +130,9 @@ def record_call(ledger: Ledger, event: dict[str, Any]) -> None:
            "krepis": {"call_id": event["call_id"], "run_id": event["run_id"],
                       "callsite_id": event["source"], "source": event["source"],
                       "lane": event["source"], "family": event["family"], "status": event["status"],
-                      "usage": {"attempts": None if event.get("granularity") == "cli-session" else 1},
+                      # Answered attempts; an unfinished call remains conservatively counted.
+                      "usage": {"attempts": None if event.get("granularity") == "cli-session"
+                                else int(event["status"] != "failed" or bool(usage))},
                       "granularity": event.get("granularity", "physical-request"),
                       "step": event.get("step"), "turns": event.get("turns"),
                       "max_turn_output_tokens": event.get("max_turn_output_tokens"),
