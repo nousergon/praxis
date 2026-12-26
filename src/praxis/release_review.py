@@ -22,6 +22,7 @@ REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 SCHEMA = Draft202012Validator(json.loads(
     files("praxis").joinpath("review_verdict.schema.json").read_text(encoding="utf-8")
 ))
+SOURCE = re.compile(r"^- Source SHA: ([0-9a-f]{40})$", re.MULTILINE)
 POLICY_PATH = Path(".github/release-policy.json")
 POLICY_SCHEMA_PATH = POLICY_PATH.with_suffix(".schema.json")
 
@@ -151,15 +152,46 @@ def pass_review(
     return next(iter(passes.values()))
 
 
-def release_review(repo: str, sha: str, publishers: Collection[str], families: Collection[str]) -> str:
-    root = f"repos/{repo}"
+def previous_source(root: str) -> str | None:
+    """The source SHA of the latest published release, or None when the repository has no release."""
+    if not gh_api(f"{root}/releases?per_page=1"):
+        return None
+    found = SOURCE.search(str(gh_api(f"{root}/releases/latest").get("body") or ""))
+    if found is None:
+        raise ValueError("latest release names no source SHA")
+    return found[1]
+
+
+def first_parents(root: str, base: str, sha: str) -> list[str]:
+    """Main's first-parent commits after ``base`` up to ``sha``, oldest first."""
+    pages = gh_api(f"{root}/compare/{base}...{sha}?per_page=100", paginate=True)
+    commits = {row["sha"]: row for page in pages for row in page["commits"]}
+    if any(page["status"] != "ahead" for page in pages) or len(commits) != pages[0]["total_commits"]:
+        raise ValueError("previous release source is not an ancestor of this main SHA")
+    line, cursor = list[str](), sha
+    while cursor != base:
+        if cursor not in commits:
+            raise ValueError("main's first-parent line does not reach the previous release source")
+        line.append(cursor)
+        cursor = commits[cursor]["parents"][0]["sha"]
+    return line[::-1]
+
+
+def merged_pull(root: str, repo: str, sha: str) -> dict[str, Any]:
     associated = gh_api(f"{root}/commits/{sha}/pulls?per_page=100", paginate=True)
     pulls = [gh_api(f"{root}/pulls/{row['number']}") for page in associated for row in page
              if row.get("merge_commit_sha") == sha]
     merged = [pull for pull in pulls if merged_at(pull, repo, sha)]
     if len(merged) != 1:
-        raise ValueError("expected one GitHub-associated PR merged at this main SHA")
-    pull = merged[0]
+        raise ValueError(f"expected one GitHub-associated PR merged at main SHA {sha}")
+    return merged[0]
+
+
+def pull_evidence(
+    root: str, pull: dict[str, Any], publishers: Collection[str], families: Collection[str],
+) -> str:
+    """The review URL for one merged PR, or its waiver under the shared review policy."""
+    sha = exact_sha(pull["merge_commit_sha"])
     if not review_required(pull_complexity(pull.get("labels"))):
         return f"waived: [{pull['number']}]"
     head = exact_sha(pull["head"]["sha"])
@@ -172,6 +204,28 @@ def release_review(repo: str, sha: str, publishers: Collection[str], families: C
                        publishers=publishers, families=families)
 
 
+def release_review(repo: str, sha: str, publishers: Collection[str], families: Collection[str]) -> str:
+    """One evidence line per PR merged since the previous release, oldest first.
+
+    Every first-parent commit since the previous release's source SHA must be a merged PR, and every
+    such PR must be waived by policy or carry an exact-SHA cross-family PASS. A repository with no
+    release yet is verified on the PR merged at ``sha`` alone.
+    """
+    root = f"repos/{repo}"
+    base = previous_source(root)
+    commits = first_parents(root, base, sha) if base else [sha]
+    pulls = [merged_pull(root, repo, commit) for commit in commits]
+    lines, refused = list[str](), list[str]()
+    for pull in pulls:
+        try:
+            lines.append(pull_evidence(root, pull, publishers, families))
+        except ValueError as exc:
+            refused.append(f"#{pull['number']}: {exc}")
+    if refused:
+        raise ValueError("changes since the last release lack review: " + "; ".join(refused))
+    return "\n".join(lines)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", help="GitHub OWNER/REPO")
@@ -182,7 +236,7 @@ def main() -> None:
     post.add_argument("verdict", type=Path)
     post.add_argument("--author-family", required=True)
     post.add_argument("--reviewer-family", required=True)
-    commands.add_parser("verify", help="print the trusted review URL or waived PR number")
+    commands.add_parser("verify", help="print each PR since the last release: its review URL or waiver")
     args = parser.parse_args()
     if not REPOSITORY.fullmatch(args.repo):
         parser.error("expected GitHub OWNER/REPO")
