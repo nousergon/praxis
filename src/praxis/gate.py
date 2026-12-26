@@ -24,7 +24,7 @@ import uuid
 import zipfile
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager, redirect_stdout
+from contextlib import chdir, contextmanager, redirect_stdout
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from itertools import chain
@@ -326,6 +326,39 @@ def junit_failed(report: Path) -> bool:
     except (OSError, ElementTree.ParseError, ValueError) as exc:
         raise GateCouldNotRun(f"pytest wrote no readable JUnit report: {type(exc).__name__}",
                               "gate_step_failed", step="tests") from exc
+
+
+def failing_tests(report: Path) -> dict[str, str]:
+    """Each failed or errored test in pytest's JUnit report (`junit_family=xunit1`, which names each
+    test's file): its id, to its dotted address. A module that could not be collected is its file.
+    Empty when the report cannot be read or a failure in it cannot be identified: nothing is known."""
+    found: dict[str, str] = {}
+    try:
+        cases = list(ElementTree.parse(report).getroot().iter("testcase"))
+    except (OSError, ElementTree.ParseError, ValueError):
+        return {}
+    for case in cases:
+        if case.find("failure") is None and case.find("error") is None:
+            continue
+        file, name, owner = case.get("file"), case.get("name"), case.get("classname", "")
+        if not file or not name:
+            return {}
+        classes = owner.removeprefix(file.removesuffix(".py").replace("/", ".")).strip(".")
+        parts = [file, *(classes.split(".") if classes else []), name] if owner else [file]
+        found["::".join(parts)] = owner or name
+    return found
+
+
+@contextmanager
+def checkout(rev: str, parent: Path) -> Generator[Path, None, None]:
+    """`rev`'s tracked files in a new directory under `parent`, removed afterwards, through an index
+    of its own: the draft's checkout, index and worktree list are untouched."""
+    with tempfile.TemporaryDirectory(prefix="base-", dir=parent) as directory:
+        root = Path(directory) / "tree"
+        env = {**child_environment(()), "GIT_INDEX_FILE": str(Path(directory) / "index")}
+        for argv in (["git", "read-tree", rev], ["git", "checkout-index", "-a", f"--prefix={root}/"]):
+            subprocess.run(argv, capture_output=True, check=True, timeout=120, env=env)
+        yield root
 
 
 def passed(steps: list[str], properties: Json | None = None, tests: Sequence[str] = (),
@@ -803,6 +836,8 @@ def fetch_plan(project: Json, sources: Path, get: Callable[[str], bytes],
     return [text for text, key in index.items() if key not in archives], list(archives.values())
 
 
+#: The JUnit report pytest writes in a run's virtualenv.
+PYTEST_REPORT = "tests.xml"
 #: pytest's exit status when the modules it was given hold no test.
 NO_TESTS_COLLECTED = 5
 #: The issue checks the gate runs itself besides the repository's own, by program and subcommand: they
@@ -833,6 +868,14 @@ def declared_checks(checks: Sequence[str]) -> list[list[str]]:
     return found
 
 
+def pytest_argv(venv: Path, interpreter: Path, tests: Sequence[str]) -> list[str]:
+    """Pure. The `tests` step's pytest run: every failure, not only the first (`--maxfail=0` also
+    overrides a repository's `-x`), with its JUnit report in the run's virtualenv."""
+    return [str(interpreter), "-m", "pytest", "-q", "--maxfail=0", "-p", "no:cacheprovider",
+            "--continue-on-collection-errors", "-o", "junit_family=xunit1",
+            f"--junitxml={venv / PYTEST_REPORT}", *tests]
+
+
 @dataclass
 class GateRunner:
     """Execute a repository's gate. Its `tests` step runs the repository's own checks on the draft
@@ -851,6 +894,12 @@ class GateRunner:
     phases: Json = field(default_factory=dict[str, object])
     #: The issue's own checks the `tests` step runs after the repository's (`declared_checks`).
     declared: Sequence[Sequence[str]] = ()
+    #: The trusted base a red pytest run is repeated on (`failing_at_base`); "" repeats nothing.
+    base: str = ""
+    #: The extras of the environment `checks` installed, which the base's run installs too.
+    extras: Sequence[str] = DEFAULT_EXTRAS
+    #: The tests `checks` set aside as failing at the base too: id to dotted address.
+    set_aside: dict[str, str] = field(default_factory=dict[str, str])
 
     def refuse_runtime_download(self, name: str, text: str) -> None:
         if url := runtime_download_url(text):
@@ -878,7 +927,9 @@ class GateRunner:
         the repository's CI runs it (the only run that sees the importers a deletion breaks and drops
         the module's baseline entries),
         and one that changes or deletes the configuration that judges it is red, whatever else it
-        changes."""
+        changes. A test that also fails at the base does not make the step red (`failing_at_base`):
+        the document names it, and its module is not among the tests run green."""
+        self.base = base
         if patterns and (found := publication_findings(diff(base, "HEAD", "--no-ext-diff", "-U0"), patterns)):
             return red("publication", "an added line carries a private deployment fact", found[:5])
         changed = self.changed_paths(base, "HEAD") if "tests" in wanted else []
@@ -908,7 +959,11 @@ class GateRunner:
             version = f" for Python {repository.python}" if repository.python else ""
             ran = [*(["the repository's ruff check on the changed files"] if lint else []),
                    *([f"the repository's basedpyright on the {'project' if whole else 'changed files'}"
-                      + version] if typed or whole else []), *map(shlex.join, self.declared)]
+                      + version] if typed or whole else []), *map(shlex.join, self.declared),
+                   *([self.set_aside_note()] if self.set_aside else [])]
+            tests = [test for test in tests if not any(
+                f"{address}.".startswith(test.removesuffix(".py").replace("/", ".") + ".")
+                for address in self.set_aside.values())]
             return passed([s for s in ("publication", "credentials", "tests") if s in wanted], tests=tests,
                           checks=ran)
         return passed([s for s in ("publication", "credentials", "tests") if s in wanted])
@@ -1024,7 +1079,9 @@ class GateRunner:
         status the tool itself gives: a check the issue misdeclared is the item's, not the host's.
         Each tool is the environment's when its extras install one, else the release's pin. Every
         red check is in the step's one red document, each with its masked output tail, so the writer
-        repairs them in one turn; None when every one passes."""
+        repairs them in one turn; None when every one passes. A pytest run whose every failure the
+        base has too is not red (`fails_only_at_base`)."""
+        self.extras, self.set_aside = extras, {}
         try:
             with self.environment(repository, extras) as (venv, interpreter):
                 return self.run_checks(venv, interpreter, repository, lint, typed, tests, whole=whole)
@@ -1057,6 +1114,40 @@ class GateRunner:
             self.phases[key] = round(cast(float, self.phases.get(key, 0.0)) + seconds, 3)
             print(phase_line(name, seconds), file=sys.stderr, flush=True)
 
+    def set_aside_note(self) -> str:
+        return masked("failing at the base, set aside: " + ", ".join(sorted(self.set_aside)))
+
+    def fails_only_at_base(self, venv: Path, repository: Declared, tests: Sequence[str]) -> bool:
+        """Whether every test the draft's red pytest run names as failed fails at the base too; those
+        that do are `set_aside`. False when either run's failures are unknown."""
+        failed = failing_tests(venv / PYTEST_REPORT)
+        if not failed or not self.base:
+            return False
+        at_base = self.failing_at_base(venv.parent, repository, tests)
+        self.set_aside = {node: address for node, address in failed.items() if node in at_base}
+        return len(self.set_aside) == len(failed)
+
+    def failing_at_base(self, parent: Path, repository: Declared, tests: Sequence[str]) -> dict[str, str]:
+        """The tests that fail when those of `tests` that exist at the base run on the base's files,
+        installed and sandboxed as the draft's were, in a virtualenv of their own (the draft's holds
+        the draft's code). Empty when that run cannot run or be read: the draft's result stands."""
+        try:
+            with checkout(self.base, parent) as root, chdir(root):
+                present = [test for test in tests if Path(test).is_file()]
+                if not present:
+                    return {}
+                with self.environment(repository, self.extras) as (venv, interpreter):
+                    with self.phase("pytest"):
+                        result, _, _ = self.inside(venv, interpreter, pytest_argv(venv, interpreter, present),
+                                                   timeout=CHECK_SECONDS, name="pytest at the base")
+                    if result.returncode != 1:
+                        return {}
+                    return failing_tests(venv / PYTEST_REPORT)
+        except (GateCouldNotRun, DependencyRefused, OSError, UnicodeError, subprocess.SubprocessError) as exc:
+            print(f"praxis gate: the base's tests could not run ({type(exc).__name__}); "
+                  "the draft's result stands", file=sys.stderr)
+            return {}
+
     def run_checks(self, venv: Path, interpreter: Path, repository: Declared, lint: list[str],
                    typed: list[str], tests: list[str], *, whole: bool = False) -> Json | None:
         """`checks` in the installed environment."""
@@ -1072,8 +1163,7 @@ class GateRunner:
               [tool("basedpyright"), "--pythonpath", str(interpreter),
                *(["--baselinefile", str(copy)] if baseline.is_file() else []),
                *([] if whole else typed)])] if typed or whole else []) + (
-            [("pytest", "pytest", [str(interpreter), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
-                                   "--continue-on-collection-errors", *tests])] if tests else [])
+            [("pytest", "pytest", pytest_argv(venv, interpreter, tests))] if tests else [])
         # The issue's text is untrusted, so its checks see the checkout read only, and what a `--config`
         # asks to fix is reported, not hidden by the attempt.
         issue_runs = [(shlex.join(argv), argv[0], [tool(argv[0]), *argv[1:], *(
@@ -1088,6 +1178,9 @@ class GateRunner:
             output = result.stdout + result.stderr
             if result.returncode:
                 self.refuse_runtime_download("tests", output)
+            if (phase == "pytest" and not issues and result.returncode == 1
+                    and self.fails_only_at_base(venv, repository, tests)):
+                continue
             if result.returncode == 1 or (issues and 1 < result.returncode < 5):
                 found.append((check, masked(output)))
             elif phase == "pytest" and result.returncode == NO_TESTS_COLLECTED:
@@ -1099,8 +1192,10 @@ class GateRunner:
         if not found:
             return None
         share = RED_OUTPUT_CHARS // len(found)
-        return red("tests", "\n".join(f"== {check} ==\n{output[-share:]}" for check, output in found),
-                   [check for check, _ in found])
+        sections = [f"== {check} ==\n{output[-share:]}" for check, output in found]
+        if self.set_aside:
+            sections.append(self.set_aside_note())
+        return red("tests", "\n".join(sections), [check for check, _ in found])
 
 
 #: The `tests` step's cache layout under the gate's cache directory (`GateHost.cache`): uv's package
