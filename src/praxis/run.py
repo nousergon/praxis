@@ -893,15 +893,16 @@ class Runner:
                 reviewer: str = "") -> None:
         """A claim's run row, and its heartbeat: every claim and step writes both, whatever the model.
         A terminal step's heartbeat is its run's ending record, written by the one writer of every
-        ending (`publish_ends`)."""
-        self.ledger.record_run(claim, lane=self.lane, step=step, terminal=terminal, reason=reason,
+        ending (`publish_ends`). A step of a run the ledger already ended writes neither
+        (`Ledger.record_run`), so its ending stays its last record."""
+        recorded = self.ledger.record_run(claim, lane=self.lane, step=step, terminal=terminal, reason=reason,
                                reviewer=reviewer, family=self.draft_family,
                                policy_sha=self.policy_sha if step == "review" else None,
                                policy_rule=("tests_alone" if reviewer == "waived" else "required")
                                if step == "review" and self.policy_sha else None)
         if terminal:
             self.publish_ends()
-        else:
+        elif recorded:
             self.beat(claim, step, "working")
 
     def beat(self, claim: Claim, step: str, status: str) -> None:
@@ -1245,6 +1246,8 @@ class Runner:
         # A slot that died while serve lived (killed, out of memory) left its claim held: released
         # now by the next pass of any slot, never at its lease's end.
         self.ledger.release_orphans()
+        if unended := self.ledger.end_unheld_runs():
+            log("run-ends", "unended", ", ".join(unended[:10]), "praxis-" + self.lane)
         self.publish_ends()
         rule = self.waived(datetime.now(UTC))
         self.record_policy(rule)

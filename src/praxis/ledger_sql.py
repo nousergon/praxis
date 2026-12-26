@@ -105,22 +105,32 @@ CLAIM_LOCK = "SELECT pg_advisory_xact_lock(hashtext(%s))"
 CLAIM_LOCK_KEY = "praxis.claim:" + ENGINE
 
 
-#: The attempt's run record follows its issue to `pending_merge`: every path that moves an issue
-#: there (`pending_merge`, `resolve_landings`) writes both in one statement, after an `advanced`
-#: step that returns the claim token.
-RUN_WAITS_FOR_MERGE = """observed AS (
-              UPDATE praxis.runs SET doing='pending_merge',last_seen=now(),updated_at=now(),
-                outcome='pending_merge',ended_at=now(),reason=''
+#: The one statement part that ends a run, whichever path ends it: a CTE over the claim tokens that
+#: the statement's step `{tokens}` returns (as `claim_token`), with two parameters, the run's outcome
+#: and reason. Every path that ends a claim writes it in the claim's own statement (a terminal
+#: `advance`, `pending_merge`, `unclaim`, `retire`, lease expiry, an orphan's release, a settled or
+#: refreshed pull request), so the claim and its run never disagree and the run owes its ending record
+#: (`Ledger.publish_ends`). A run keeps the time it first ended; a later ending changes only its
+#: outcome, which `run_end_republish` publishes again. A run no path ended is ended by
+#: `Ledger.end_unheld_runs` as `RUN_UNENDED` and counted (`runs_unended`).
+RUN_ENDS = """ended AS (
+              UPDATE praxis.runs r SET doing=e.outcome,outcome=e.outcome,reason=e.reason,last_seen=now(),
+                updated_at=now(),ended_at=coalesce(r.ended_at,now())
+              FROM (SELECT %s::text AS outcome,%s::text AS reason) e
+              WHERE r.run_id IN (SELECT claim_token FROM {tokens}) RETURNING r.run_id)"""
+#: A step that does not end its run (a non-terminal `advance`): its run row names the step and reason.
+RUN_STEP = """stepped AS (
+              UPDATE praxis.runs SET doing=%s,reason=%s,last_seen=now(),updated_at=now()
               WHERE run_id IN (SELECT claim_token FROM advanced) RETURNING run_id)"""
-
-
-#: A claim the ledger takes back without a terminal stage (`unclaim`, `retire`) ends its run in the
-#: same statement, after a `retired` step, so the run owes its ending record (`publish_ends`) even
-#: when the runner's own terminal step never follows; that step, when it does, overwrites the outcome.
-RUN_ENDS = """observed AS (
-              UPDATE praxis.runs SET outcome={outcome},reason=%s,updated_at=now(),last_seen=now(),
-                ended_at=coalesce(ended_at,now())
-              WHERE run_id=%s AND EXISTS (SELECT 1 FROM retired) RETURNING run_id)"""
+#: The reason code of a run no ending path ended, which `Ledger.end_unheld_runs` ends once the ledger
+#: holds no claim for it, and the measurement pass counts (`runs_unended`).
+RUN_UNENDED = "run_unended"
+#: SQL: an issue run `r` with no ending whose claim no ledger row holds (no row holds its token with a
+#: holder: released, settled or claimed again) and so no ending path will end: the one test
+#: `Ledger.end_unheld_runs` and the `runs_unended` count both read. A claim whose lease expired still
+#: has its holder until lease expiry (`Ledger.recover`) ends it, counted by `claims_past_lease`.
+RUN_UNHELD = """(r.kind='issue' AND r.source LIKE 'praxis-%%' AND r.ended_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM praxis.issue_ledger h WHERE h.claim_token=r.run_id AND h.holder<>''))"""
 
 
 #: SQL: the `reason_code` a withdrawal's history entry records, from intake's reason `{why}`, which

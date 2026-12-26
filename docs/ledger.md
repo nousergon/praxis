@@ -250,6 +250,16 @@ measures what those caps bounded, from the claim's call receipts in `nousergon.l
 provider reports them separately). `family` is the drafter's family. Each receipt records its
 `step`, and a CLI session its `turns` and `max_turn_output_tokens`.
 
+A run ends once, in the statement that ends its claim, whichever path that is: a terminal step,
+`pending_merge`, an unclaim, a retired claim, lease expiry, an orphan's release, or a settled or
+refreshed pull request (`ledger_sql.RUN_ENDS`: `ended_at`, `outcome`, `reason`). A run already
+ended takes no further step, so a slot that lost its lease never reopens it. Each pass ends any run
+whose claim the ledger no longer holds with no ending written, as `released` with the reason
+`run_unended`, and the measurement pass counts those and any such run still open after an hour
+(`runs_unended`, paged by `praxis-runs-unended`). Every ended run's ending heartbeat record
+(status `ended`, its step the outcome) is written once (`publish_ends`); the console's working
+table reads those heartbeat records, so a run with none reads as working, then not responding.
+
 The optional native `measure_command` (an argv list; `{base}` and `{repo}` are replaced) runs at the check step
 on the exact head and its JSON answer rides in the check evidence as `measures`. It is
 report-only: a failed measure is recorded as `{"error": ...}` and never changes the verdict.
