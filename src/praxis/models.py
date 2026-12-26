@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from praxis.guards import is_list
 from praxis.process import CommandFailed, refusal_name
 from praxis.records import LANE_SCOPE, MARK, MODEL_ROW, LaneScope, aware
 
@@ -38,10 +39,6 @@ NEEDS: dict[Transport, tuple[str, ...]] = {"cli": ("review_argv",), "credit": ("
                                            "chat": ("target", "provider", "max_tokens")}
 
 
-def _is_list(value: object) -> TypeGuard[list[object]]:
-    return isinstance(value, list)
-
-
 def _is_seq(value: object) -> TypeGuard[list[object] | tuple[object, ...]]:
     return isinstance(value, (list, tuple))
 
@@ -55,7 +52,7 @@ def _is_transport(value: object) -> TypeGuard[Transport]:
 
 
 def words(value: object, allowed: tuple[str, ...]) -> bool:
-    return (_is_list(value) and all(isinstance(item, str) for item in value)
+    return (is_list(value) and all(isinstance(item, str) for item in value)
             and len(value) == len(set(value)) and set(value) <= set(allowed))
 
 
@@ -86,7 +83,7 @@ def _scope(spec: Mapping[object, object]) -> LaneScope | None:
 
 
 def argv(value: object) -> bool:
-    return _is_list(value) and bool(value) and all(isinstance(a, str) and a for a in value)
+    return is_list(value) and bool(value) and all(isinstance(a, str) and a for a in value)
 
 
 def _key_names(value: object) -> bool:
@@ -148,7 +145,7 @@ def environment_policy(argv: Sequence[str]) -> dict[str, Any]:
 
 def _names(patterns: object, name: str) -> bool:
     """Whether a Codex pattern list matches `name`: ignoring case, `*` and `?` its only wildcards."""
-    return _is_list(patterns) and any(
+    return is_list(patterns) and any(
         isinstance(p, str) and re.fullmatch(
             "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in p.upper()), name)
         for p in patterns)
@@ -156,7 +153,7 @@ def _names(patterns: object, name: str) -> bool:
 
 def _patterns(listed: object, filters: Mapping[object, object], action: str) -> list[object]:
     """One action's patterns: the legacy list's and the `filters` table's."""
-    return [*(listed if _is_list(listed) else []), *(p for p, how in filters.items() if how == action)]
+    return [*(listed if is_list(listed) else []), *(p for p, how in filters.items() if how == action)]
 
 
 def hides(argv: Sequence[str], variable: str) -> bool:

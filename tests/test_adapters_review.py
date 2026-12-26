@@ -18,10 +18,10 @@ from test_runner import HEAD, MODELS, Adapters
 from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
-from praxis.adapters import (
+from praxis.adapters import GitAdapters
+from praxis.brief import (
     REJECTED,
     Brief,
-    GitAdapters,
     gate_facts,
     issue_checks,
     locate,
@@ -371,7 +371,7 @@ def test_every_emitted_brief_byte_is_accounted_within_the_bound() -> None:
 
 
 def test_only_a_changed_path_is_located_once_under_the_cap() -> None:
-    """Pure (`adapters.locate`): a location's path must be byte-equal to one the draft changed, else
+    """Pure (`brief.locate`): a location's path must be byte-equal to one the draft changed, else
     it is dropped as `not_changed`; a duplicate is kept once; past 50, `over_cap`. Nothing is read
     from text: the given list is already the validated contract."""
     changed = {os.fsencode(path) for path in ("a.py", "x\rb.py", "é.py", "pkg/mod.py")}
@@ -477,7 +477,7 @@ def test_a_codex_reviewer_is_given_the_shipped_verdict_schema(
 ) -> None:
     """An `events` (codex exec) CLI reviewer gets the shipped `review_verdict.schema.json` as its
     structured-output schema; a draft step does not."""
-    from praxis.adapters import REVIEW_SCHEMA
+    from praxis.brief import REVIEW_SCHEMA
     adapter, repo, _ = repository
     seen: list[list[str]] = []
 
@@ -508,12 +508,13 @@ def test_no_brief_builder_reads_a_prose_field() -> None:
     import textwrap
 
     import praxis.adapters
+    import praxis.brief
     import praxis.verdict
     from praxis import run
     prose = {"message", "reason", "detail", "failing", "findings", "evidence", "output"}
-    builders = [praxis.adapters.locate, praxis.adapters.patch_brief, GitAdapters.located,
+    builders = [praxis.brief.locate, praxis.brief.patch_brief, GitAdapters.located,
                 GitAdapters.rejected_changes, GitAdapters.done_evidence, run.refused_draft]
-    ingress = [praxis.adapters.gate_document, praxis.adapters.drafter_answer,
+    ingress = [praxis.brief.gate_document, praxis.brief.drafter_answer,
                GitAdapters.ask, GitAdapters.review, GitAdapters.check]
     scavenging = {"raw_decode", "JSONDecoder", "loads", "find", "index", "findall", "finditer", "search"}
 
@@ -539,12 +540,12 @@ def test_no_brief_builder_reads_a_prose_field() -> None:
         assert not (calls & scavenging), (function.__name__, calls & scavenging)
     for retired in ("citations", "cited_lines", "CITED_LINE", "gate_evidence", "_path_char", "CITED_LINES",
                     "CITED_TEST", "CITED_COMMIT", "CITED_PULL", "one_object"):
-        assert not hasattr(praxis.adapters, retired), retired
+        assert not hasattr(praxis.adapters, retired) and not hasattr(praxis.brief, retired), retired
     for retired in ("object_text", "one_object", "verdict_object", "VERDICTS"):
         assert not hasattr(praxis.verdict, retired), retired
     # The gate's document is the contract or a refusal: its prose is display only.
     def refused(output: str) -> tuple[str, str]:
-        found = praxis.adapters.gate_document(output, 1)
+        found = praxis.brief.gate_document(output, 1)
         assert isinstance(found, tuple), found
         return found
     assert refused("FAILED a.py:3 is wrong\n")[0] == "verdict_invalid"
@@ -553,7 +554,7 @@ def test_no_brief_builder_reads_a_prose_field() -> None:
     assert refused(json.dumps({**red, **row})) == (
         "verdict_invalid", "red.pin_replay_row: Extra inputs are not permitted")
     bagged = json.dumps({**red, "properties": row}) + "\n"
-    assert praxis.adapters.gate_document(bagged, 1) == GateVerdict(
+    assert praxis.brief.gate_document(bagged, 1) == GateVerdict(
         outcome="red", failed_step="lint", detail="a.py:3", properties=row)
     # The whole stdout is the one document: a log line before it, or a second document, refuses it.
     assert refused("log\n" + bagged)[1].startswith("Invalid JSON")

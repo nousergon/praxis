@@ -10,15 +10,12 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from email.message import Message
-from typing import IO, Any, TypeGuard
+from typing import IO, Any
 from urllib.parse import urlsplit
 
+from praxis.guards import is_dict
 from praxis.process import CommandFailed, Refusal, RouteUnavailable, provider_unavailable
 from praxis.telemetry import receipt
-
-
-def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
-    return isinstance(value, dict)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -137,7 +134,7 @@ def _read(request: urllib.request.Request | str, timeout: float) -> dict[str, An
     if len(data) > 1024 * 1024:
         raise ValueError("response too large")
     result = json.loads(data)
-    if not _is_dict(result):
+    if not is_dict(result):
         raise TypeError("invalid response")
     return result
 

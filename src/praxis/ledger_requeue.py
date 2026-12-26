@@ -180,9 +180,16 @@ class RequeueLedger(LedgerBase):
 
         With `tracker_key`, only that tracker's rows count: a former tracker's row is never requeued
         (intake requeues only its own tracker's keys), so it is history, never a stalled requeue."""
-        return sum(not hold and requeue_bucket(then) == "requeue"
-                   for row, then, _, hold in self._classified(None, before, environment, now)
-                   if tracker_key is None or row["repo"] == tracker_key or row["adopted"])
+        return len(self.stale_rows(before=before, environment=environment, now=now, tracker_key=tracker_key))
+
+    def stale_rows(self, *, before: datetime, environment: str, now: datetime,
+                   tracker_key: str | None = None) -> list[dict[str, Any]]:
+        """The rows `stale_needs_fix` counts, each with `repo`, `issue` and `adopted`. Intake reads
+        the tracker issue of each one its pass did not list and withdraws it when the issue is no
+        longer ready (`intake.withdraw_unready`)."""
+        return [row for row, then, _, hold in self._classified(None, before, environment, now)
+                if not hold and requeue_bucket(then) == "requeue"
+                and (tracker_key is None or row["repo"] == tracker_key or row["adopted"])]
 
     def _classified(self, keys: list[tuple[str, int]] | None, before: datetime, environment: str,
                     now: datetime,

@@ -62,7 +62,7 @@
     },
     "GatePassed": {
       "additionalProperties": false,
-      "description": "A green landing gate's document (exit 0): the steps it ran, at least one. Only this document\nwith exit 0 is green (`adapters.gate_document`); `properties` is the SARIF property bag.",
+      "description": "A green landing gate's document (exit 0): the steps it ran, at least one. Only this document\nwith exit 0 is green (`brief.gate_document`); `properties` is the SARIF property bag.",
       "properties": {
         "checks": {
           "default": [],

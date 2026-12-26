@@ -85,7 +85,7 @@ TO_AGENT = "to_agent"
 #: Leads the needs_fix reason of a claimed `TO_AGENT` item (an agent job, `Claim.job`) that ended
 #: without its action done: a person looks next, so an agent job never loops between lanes.
 AGENT_JOB_FAILED = "agent job failed: "
-#: Adopted pulls pin an operator-owned head, so tracker agent jobs (`adapters.AGENT_JOB`)
+#: Adopted pulls pin an operator-owned head, so tracker agent jobs (`brief.AGENT_JOB`)
 #: cannot act on them. Prefix their stop reason for a person to decide.
 ADOPT_STOPPED = "adopt_stopped: "
 PROPOSAL_REFUSED = "proposal refused by review"
@@ -161,7 +161,7 @@ REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
     #: and evidence (`records.ChangeAnswer`), or a landing whose body would fail the rubric check
     #: (`records.pull_body`): no pull request is opened without the block, so another model drafts it.
     RUBRIC_INCOMPLETE: (r"^" + RUBRIC_INCOMPLETE + r": ", RETRY),
-    #: A draft left a file the issue lists unchanged and gave no reason for it (`adapters.untouched`):
+    #: A draft left a file the issue lists unchanged and gave no reason for it (`brief.untouched`):
     #: the issue is sound, the draft unfinished, so another model drafts it, told to finish every
     #: listed file or say why it is untouched (2026-12-24: a draft that deleted none of four listed
     #: files landed and closed its issue).

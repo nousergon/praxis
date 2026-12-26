@@ -2,7 +2,13 @@
 reviewed refiling."""
 from __future__ import annotations
 
+import ast
 import copy
+import re
+import sys
+import tomllib
+from importlib.metadata import packages_distributions
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -253,3 +259,27 @@ def test_filing_refuses_to_retry_an_ambiguous_marker() -> None:
     with pytest.raises(GitHubError, match="marker is ambiguous"):
         file_issues(api, TRACKER, 7, [record])
     assert len(api.children) == 1
+
+
+def test_the_github_module_imports_only_declared_dependencies() -> None:
+    """The GitHub module runs in the core install: an import of a package the core dependencies do
+    not declare would fail only on a host without the extras."""
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text())
+    requirements: list[str] = project["project"]["dependencies"]
+
+    def normalized(name: str) -> str:
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    declared = {normalized(re.split(r"[^a-zA-Z0-9_.-]", entry, maxsplit=1)[0]) for entry in requirements}
+    allowed = sys.stdlib_module_names | {"praxis"} | {
+        module for module, distributions in packages_distributions().items()
+        if declared.intersection(map(normalized, distributions))
+    }
+    imports: set[str] = set()
+    for node in ast.walk(ast.parse((root / "src" / "praxis" / "github.py").read_text())):
+        if isinstance(node, ast.Import):
+            imports.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            imports.add(node.module.split(".")[0])
+    assert imports <= allowed, f"github.py imports undeclared modules: {sorted(imports - allowed)}"

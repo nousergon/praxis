@@ -1149,7 +1149,7 @@ def test_draft_made_no_changes_names_the_clis_subtype_turns_and_permission_denia
 
 
 def test_a_cli_with_no_result_row_adds_nothing_to_the_reason() -> None:
-    from praxis.adapters import cli_note, cli_result
+    from praxis.brief import cli_note, cli_result
     # Malformed output (a line that is no document) is read as nothing, never scavenged.
     assert cli_result("not json\n{\"type\": \"turn.completed\"}", "events") == {} and cli_note({}) == ""
     assert cli_result('{"type": "turn.completed"}', "events") == {}
@@ -1215,7 +1215,7 @@ def test_draft_failed_the_drafter_gave_no_reason_is_asked_once_for_its_no_change
     `draft_failed: the drafter gave no reason`; its next claim stated the blocker. The finish is
     asked once for the line, so the reason is the drafter's own; a second silent finish ends as
     before, and no third turn is spent."""
-    from praxis.adapters import NO_REASON
+    from praxis.brief import NO_REASON
     adapter, _, _ = repository
     adapter.config["routes"]["example/project"]["check"] = RED_GATE  # never run: nothing was written
     seen: list[list[dict[str, Any]]] = []
@@ -1314,7 +1314,7 @@ def test_a_cli_final_answer_that_is_not_json_is_sent_back_once(
 def _assert_no_change_prompts_after_tools(
     repository: Repository, monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]],
 ) -> None:
-    from praxis.adapters import NO_REASON
+    from praxis.brief import NO_REASON
 
     adapter, _, _ = repository
     def unexpected_gate(*_args: object) -> str:
@@ -1356,7 +1356,7 @@ def test_reverted_edit_counts_as_no_change(repository: Repository, monkeypatch: 
 
 
 def test_a_no_change_reason_is_masked_and_bounded() -> None:
-    from praxis.adapters import no_change
+    from praxis.brief import no_change
     said = no_change("NO-CHANGE: blocked: token AKIA" + "A" * 16 + " " + "x" * 2000)
     assert said.startswith("the drafter says blocked: ") and "AKIA" + "A" * 16 not in said
     assert len(said) < 700
@@ -1429,7 +1429,7 @@ def test_draft_checks_red_a_cli_drafter_gets_the_red_gate_back_and_lands_its_fix
 def test_draft_checks_red_after_every_send_back_is_refused_before_push(
     repository: Repository,
 ) -> None:
-    from praxis.adapters import SEND_BACKS
+    from praxis.brief import SEND_BACKS
     adapter, _, remote = repository
     adapter.config["routes"]["example/project"]["check"] = RED_GATE
     adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER

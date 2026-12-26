@@ -12,7 +12,7 @@ import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from functools import cache
 from graphlib import CycleError, TopologicalSorter
 from importlib.resources import files
@@ -27,7 +27,6 @@ from nousergon_lib.pr_rubric import PASSES as RUBRIC_STATUSES
 from nousergon_lib.pr_rubric import check_rubric
 from pydantic import (
     AfterValidator,
-    AwareDatetime,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -310,7 +309,7 @@ def _issue(item: Issue) -> Issue:
 LINE_MAX = 2**31 - 1
 #: A line of a location; 0 stands for the whole file.
 Line = Annotated[int, Field(ge=0, le=LINE_MAX), BeforeValidator(_integral)]
-#: Why a structured location a gate or reviewer gave was not recorded (`adapters.locate`):
+#: Why a structured location a gate or reviewer gave was not recorded (`brief.locate`):
 #: `not_changed` names a path the draft did not change, `over_cap` is past the cap of locations one
 #: refusal records, `invalid_verdict` is a red gate whose document did not prove red (`GateDocument`; its
 #: locations are all lost, and the refusal records why).
@@ -547,7 +546,7 @@ class GateVerdict(BaseModel):
 
 class GatePassed(BaseModel):
     """A green landing gate's document (exit 0): the steps it ran, at least one. Only this document
-    with exit 0 is green (`adapters.gate_document`); `properties` is the SARIF property bag."""
+    with exit 0 is green (`brief.gate_document`); `properties` is the SARIF property bag."""
     model_config = CONTRACT
     outcome: Literal["green"]
     steps: Annotated[list[Text], Field(min_length=1)]
@@ -559,7 +558,7 @@ class GatePassed(BaseModel):
     phases: GatePhases = GatePhases()
 
 
-#: Why a gate's stdout proved no outcome (`adapters.gate_document`): it wrote no document, a document
+#: Why a gate's stdout proved no outcome (`brief.gate_document`): it wrote no document, a document
 #: that failed `GateDocument`, or one whose `outcome` disagrees with its exit status. The needs_fix
 #: entry it causes carries it as `evidence.gate_refusal`, and the daily record counts it from there.
 GateRefusal = Literal["verdict_missing", "verdict_invalid", "verdict_exit_mismatch"]
@@ -643,7 +642,7 @@ class StepFailure(BaseModel):
 
 class DoneClaim(BaseModel):
     """A drafter's claim that the base already meets the issue's acceptance: its whole final answer,
-    parsed only through `DRAFTER_ANSWER` (`adapters.drafter_answer`). `evidence` is for people;
+    parsed only through `DRAFTER_ANSWER` (`brief.drafter_answer`). `evidence` is for people;
     `locations` (a test is the lines of its function), `commits` and `pulls` are what the runner
     checks at the base (`adapters.done_evidence`), and `tests` the tests that prove it, each of which
     the landing gate must run and pass before the item closes (`run.unproven`)."""
@@ -712,7 +711,7 @@ class Acceptance(BaseModel):
 
 class ProposedIssue(BaseModel):
     """One replacement issue an agent job proposes: its title, each file to change with its
-    instruction, the base files it reads, and its acceptance (`adapters.proposal_issue`)."""
+    instruction, the base files it reads, and its acceptance (`brief.proposal_issue`)."""
     model_config = CONTRACT
     title: str
     changes: dict[str, str]
@@ -872,7 +871,7 @@ class ChangeAnswer(BaseModel):
     action: Literal["change"]
     rubric: Rubric
     #: Each listed file the change leaves unchanged, with why; the reviewer judges each reason
-    #: (`adapters.untouched`). A listed file left unchanged and not named here fails the draft.
+    #: (`brief.untouched`). A listed file left unchanged and not named here fails the draft.
     untouched: dict[RelativePath, Text] = Field(default_factory=dict[str, str])
 
 
@@ -1166,8 +1165,8 @@ class AlertKey(TypedDict):
 
 @with_config(CLOSED)
 class AlertIntakeSpec(TypedDict):
-    """The alert intake pass (`alerts.run_alert_intake`): the alert log, the published observability
-    registry it resolves senders against, and how condition issues are labelled on the tracker."""
+    """The removed alert intake's inputs: the alert log, the published observability registry, and
+    how condition issues were labelled on the tracker. No step reads them; a host drops the block."""
     #: The durable alert log prefix (`dt=YYYY-MM-DD/` partitions of `nousergon.alert.v1` records).
     log: S3Url
     #: The published registry prefix: one YAML row per component.
@@ -2050,35 +2049,6 @@ def json_sequence(text: str, record: TypeAdapter[Record]) -> tuple[list[Record],
         except ValidationError:
             rejected += 1
     return out, rejected
-
-
-class AlertDetail(BaseModel):
-    """An alert record's detail: open, but its own time, when present, is a zoned instant."""
-    model_config = ConfigDict(extra="allow", frozen=True)
-    occurred_at: AwareDatetime | None = None
-
-
-class AlertRecord(BaseModel):
-    """One stored alert record (`alerts.read_window`): a detail object and a zoned time, its own
-    `detail.occurred_at` or else the record's `time`. A record without both is refused, never kept
-    as evidence without a time or dropped silently."""
-    model_config = ConfigDict(extra="allow", frozen=True)
-    id: str = ""
-    time: AwareDatetime | None = None
-    detail: AlertDetail
-
-    @model_validator(mode="after")
-    def _timed(self) -> AlertRecord:
-        if self.detail.occurred_at is None and self.time is None:
-            raise ValueError("alert record has no zoned time")
-        return self
-
-    @property
-    def when(self) -> datetime:
-        return cast(datetime, self.detail.occurred_at or self.time).astimezone(UTC)
-
-
-ALERT_RECORD = TypeAdapter(AlertRecord)
 
 
 def refusal(error: ValidationError) -> str:

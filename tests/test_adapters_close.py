@@ -22,11 +22,8 @@ from adapter_support import (
 from adapter_support import repository as repository
 from adapter_support import stub_client as _stub_client
 
-from praxis.adapters import (
-    PROPOSAL_REVIEW,
-    GitAdapters,
-    ran,
-)
+from praxis.adapters import GitAdapters
+from praxis.brief import PROPOSAL_REVIEW, ran
 from praxis.records import GatePassed
 from praxis.run import unproven
 

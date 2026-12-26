@@ -120,6 +120,13 @@ goes to the first model in it whose row may take the item (its complexity, visib
 with a reviewer of another family that may review it, unless it lands on checks alone), and walks
 on to the next when that model declines it, drafted its last counted failure, is stopped by its
 budget, or has no worker slot; the claim's history entry names each model it passed (`passed`).
+A retry is left for a model other than its last drafter while one may take it now: a model in
+tonight's `draft` order (a `draft_until` override's, while it lasts) whose row takes the item and
+which has a free worker slot (fewer live claims it drafts than its `slots`). When none has, and the
+last drafter's own lane finds nothing else to claim, the last drafter retries it: its claim's history
+entry carries `last_drafter_retry`, counted per day as `last_drafter_retries`. The item's draft
+attempts (`ATTEMPTS`) bound it exactly as before. A worker started without `slots` counts every such
+model as free, so the item waits.
 So a later model listing the same complexities takes only what the earlier ones cannot. When review
 is required (a complexity the shared policy reviews, or any `red_line` or `unclassified` item),
 Praxis asks the reviewers in the chain's reverse order: any model whose `review_first` names one of

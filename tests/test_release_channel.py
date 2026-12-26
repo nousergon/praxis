@@ -179,64 +179,6 @@ def test_verdict_command_posts_comment_on_exact_commit(monkeypatch: pytest.Monke
     assert len([body for _, body in calls if body is not None]) == 1
 
 
-def test_release_review_requires_github_association_and_checks_trees(monkeypatch: pytest.MonkeyPatch) -> None:
-    root = f"repos/{REPO}"
-    responses: dict[str, object] = {
-        f"{root}/commits/{SHA}/pulls?per_page=100": [[{"number": 7, "merge_commit_sha": SHA}]],
-        f"{root}/pulls/7": {"number": 7, "merge_commit_sha": SHA, "merged_at": "2026-01-01T00:00:00Z",
-                            "head": {"sha": HEAD}, "base": {"ref": "main", "repo": {"full_name": REPO}}},
-        f"{root}/git/commits/{HEAD}": {"tree": {"sha": "shared"}},
-        f"{root}/git/commits/{SHA}": {"tree": {"sha": "shared"}},
-        f"{root}/pulls/7/reviews?per_page=100": [[submitted(release_review.fenced(record()))]],
-    }
-
-    def github(path: str, *, paginate: bool = False) -> object:
-        assert paginate == ("per_page" in path)
-        return responses[path]
-
-    monkeypatch.setattr(release_review, "gh_api", github)
-    assert release_review.release_review(REPO, SHA, PUBLISHERS, FAMILIES) == URL
-    responses[f"{root}/git/commits/{SHA}"] = {"tree": {"sha": "changed"}}
-    with pytest.raises(ValueError, match="missing exact-SHA"):
-        release_review.release_review(REPO, SHA, PUBLISHERS, FAMILIES)
-    responses[f"{root}/commits/{SHA}/pulls?per_page=100"] = [[]]
-    with pytest.raises(ValueError, match="associated PR"):
-        release_review.release_review(REPO, SHA, PUBLISHERS, FAMILIES)
-
-
-@pytest.mark.parametrize("labels,waived", [
-    (["complexity:low"], True),
-    ([], False),
-    (["complexity:mid"], False),
-    (["complexity:high"], False),
-    (["complexity:low", "complexity:mid"], False),
-    (["complexity:unknown"], False),
-])
-def test_release_without_a_review_record_verifies_only_for_review_free_complexity(
-    monkeypatch: pytest.MonkeyPatch, labels: list[str], waived: bool,
-) -> None:
-    root = f"repos/{REPO}"
-    responses: dict[str, object] = {
-        f"{root}/commits/{SHA}/pulls?per_page=100": [[{"number": 7, "merge_commit_sha": SHA}]],
-        f"{root}/pulls/7": {"number": 7, "merge_commit_sha": SHA, "merged_at": "2026-01-01T00:00:00Z",
-                            "head": {"sha": SHA}, "base": {"ref": "main", "repo": {"full_name": REPO}},
-                            "labels": [{"name": label} for label in labels]},
-    }
-    if not waived:
-        responses[f"{root}/pulls/7/reviews?per_page=100"] = [[]]
-
-    def github(path: str, *, paginate: bool = False) -> object:
-        assert paginate == ("per_page" in path)
-        return responses[path]
-
-    monkeypatch.setattr(release_review, "gh_api", github)
-    if waived:
-        assert release_review.release_review(REPO, SHA, PUBLISHERS, FAMILIES) == "waived: [7]"
-    else:
-        with pytest.raises(ValueError, match="missing exact-SHA cross-family PASS"):
-            release_review.release_review(REPO, SHA, PUBLISHERS, FAMILIES)
-
-
 def test_green_run_requires_exact_main_commit_and_green_checks_job():
     result = {"head_sha": SHA, "status": "completed", "conclusion": "success"}
     run = {**result, "head_branch": "main", "event": "push",

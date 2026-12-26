@@ -264,9 +264,6 @@ class Unpublished:
     def read(self, url: str) -> bytes:
         raise FileNotFoundError(url)
 
-    def keys(self, prefix: str) -> list[str]:
-        return []
-
 
 def own_meter(now: datetime, next_call_usd: float = 0.5) -> dict[str, Any]:
     """The budget step's meter for the own-receipts line, with nothing published anywhere."""
