@@ -327,6 +327,42 @@ def test_draft_conversation_outgrew_the_chat_request_cap_is_compacted_not_ended(
     assert (tmp_path / "example.py").read_text().endswith("done = True\n")
 
 
+def test_long_thinking_conversation_stays_under_the_request_cap_after_compaction(tmp_path: Path) -> None:
+    """2026-12-26: a thinking model's reasoning goes back on each turn, and compaction never elided
+    it, so its drafts ended "draft conversation outgrew the chat request cap" after 40 to 180 turns.
+    Old reasoning is elided first, and the latest turn's goes back whole."""
+    from praxis.chat import MAX_BODY_BYTES, wire_messages
+    from praxis.credit_tools import COMPACT_AT, THOUGHT_ELIDED, TOOLS, draft
+    (tmp_path / "example.py").write_text("a\n")
+
+    def turn(n: int) -> dict[str, Any]:
+        return {"stop_reason": "tool_use", "content": [
+            {"type": "thinking", "thinking": f"turn {n}: " + "weigh the next edit. " * 130},
+            {"type": "tool_use", "id": f"w{n}", "name": "write_file",
+             "input": {"path": "example.py", "content": f"{n}\n"}}]}
+
+    replies: list[dict[str, Any]] = [turn(n) for n in range(180)] + [FINISH]
+    seen: list[int] = []
+    last: list[dict[str, Any]] = []
+
+    class Api:
+        def send(self, messages: list[dict[str, Any]], **kwargs: object) -> dict[str, Any]:
+            wire = wire_messages(messages)
+            last[:] = wire
+            seen.append(len(json.dumps({"messages": wire, "tools": TOOLS})))
+            if len(messages) > 1:  # The latest turn's reasoning goes back intact.
+                assert wire[-2]["reasoning_content"].startswith(f"turn {len(seen) - 2}: weigh")
+            return replies.pop(0)
+
+    assert draft(Api(), tmp_path, PAYLOAD, "task", checks=lambda: "", has_changes=lambda: True,
+                 deadline=float("inf")) == ""
+    assert replies == [] and len(seen) == 181
+    assert max(seen) < MAX_BODY_BYTES and max(seen) > COMPACT_AT // 2  # compacted, never over the cap
+    # Every turn keeps its reasoning field; the old ones carry the placeholder.
+    reasoning = [m.get("reasoning_content") for m in last if m["role"] == "assistant"]
+    assert len(reasoning) == 180 and reasoning[0] == THOUGHT_ELIDED and all(reasoning)
+
+
 def test_compaction_keeps_the_task_and_the_latest_exchange_and_every_call_id() -> None:
     from praxis.credit_tools import COMPACT_AT, COMPACT_TO, ELIDED, compact
     big = "x" * 100_000
