@@ -2198,7 +2198,7 @@ def test_a_second_rewrite_stops_for_a_person_with_its_reasons(ledger: Ledger) ->
     chain = [{"issue": 1, "code": "token_limit", "reason": "draft response hit the output token limit"}]
     assert row["history"][-1]["reason_code"] == "refile_stopped"
     assert row["history"][-1]["evidence"] == {"refile_chain": chain}
-    (stop,) = ledger.stops("example/project")
+    (stop,) = ledger.stops("example/project", claimable=(), agent_lanes=())
     comment = intake.stop_comment(stop, "ready")
     assert "`refile_stopped`" in comment and intake.PARK_ACTION["refile_stopped"] in comment
     assert "- #1 `token_limit`: draft response hit the output token limit" in comment
