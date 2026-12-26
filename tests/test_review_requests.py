@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ import pytest
 from test_runner import MODELS
 from test_runner_ledger import READY
 
-from praxis import host, intake, metrics, review_request
+from praxis import app_review, host, intake, metrics, review_request
 from praxis.ledger import Ledger
 from praxis.records import Mark, ReviewRequestSettings, default_conditions
 from praxis.run import Runner, admission_of
@@ -341,3 +342,40 @@ def test_a_review_only_repository_is_reviewed_but_never_drafted(tmp_path: Path) 
     assert REPO not in settings.checkouts
     refused = intake.intake_row(issue, settings, dict(settings.checkouts), (), (), {})
     assert refused == "Repo review only: project"
+
+
+def test_app_review_not_requested_when_review_app_is_off(ledger: Ledger,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """Off by default: settings present but not `enabled` reach no runner, and a verdict runs no
+    agent pull-request command, while its comment is posted as before."""
+    assert app_review.settings_of({"review_app": {"function": "reviews", "region": "here"}}) is None
+    ran: list[object] = []
+    monkeypatch.setattr(app_review.subprocess, "run", lambda *a, **k: ran.append(a))  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    github = GitHub()
+    admit(ledger, comment(11, f"CODEX REVIEW READY {REPO}#7 r1 {HEAD}"))
+    assert runner(ledger, Adapters(), github, ["codex"]).once() == "review_posted"
+    assert len(github.posted) == 1 and ran == []
+
+
+def test_app_review_refusal_is_logged_and_the_verdict_comment_still_posted(
+        ledger: Ledger, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Switched on, the reviewer App is asked for a review at the exact head with the comment's own
+    text; its refusal (`head_moved`) is one log line and changes neither the comment nor the row."""
+    asked: list[tuple[list[str], str]] = []
+
+    def refuse(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        asked.append((command, Path(command[command.index("--body-file") + 1]).read_text()))
+        return subprocess.CompletedProcess(command, 1, '{"outcome": "refused", "reason": "head_moved"}\n', "")
+    monkeypatch.setattr(app_review.subprocess, "run", refuse)
+    github = GitHub()
+    admit(ledger, comment(11, f"CODEX REVIEW READY {REPO}#7 r1 {HEAD}"))
+    run = runner(ledger, Adapters(), github, ["codex"])
+    run.review_app = app_review.settings_of({"review_app": {"enabled": True, "function": "reviews",
+                                                            "region": "here"}})
+    assert run.once() == "review_posted"
+    ((command, body),) = asked
+    assert command[command.index("review"):command.index("--body-file")] == [
+        "review", "--repo", "project", "--pull", "7", "--head", HEAD, "--verdict", "PASS",
+        "--reviewer", "openai", "--writer", "anthropic"]
+    assert github.posted == [body] and request_row(ledger)["stage"] == "posted"
+    assert '"outcome": "refused head_moved"' in capsys.readouterr().err

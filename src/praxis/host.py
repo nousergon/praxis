@@ -530,7 +530,9 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
                            "native": native,
                            **({"review_requests": dict(requests)}
-                              if (requests := config.get("review_requests")) is not None else {})}
+                              if (requests := config.get("review_requests")) is not None else {}),
+                           **({"review_app": {"region": config["region"], **app}}
+                              if (app := config.get("review_app", {})).get("enabled") else {})}
     return {**config["runner"], **top, "native": {**config["adapters"], **native}}
 
 

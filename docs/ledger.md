@@ -336,6 +336,16 @@ posted, and one comment is put on the pull request whose first line is `PASS at 
 fault or a step with no valid verdict puts it back to wait and holds the lane. No check, landing,
 state, label or push step is reachable from a request.
 
+### The reviewer App's review
+
+The host configuration's `review_app` (`function`, and optionally `region` and `role`; off by
+default) asks the reviewer's GitHub App to write each verdict Praxis decides at a pull request head
+as a GitHub review, with `nousergon-agent-pr-call review` (`app_review`): a request's verdict, right
+after its comment and with the same text; a landing's pass, once its pull request is open; and an
+adopted pull request's refusal. Switching it on is one line, `"enabled": true`. It is in addition
+to the comment: a refusal or failure never changes the comment, the item or the merge decision, and
+is one log line, `app_review <repo>#<pull>`, whose outcome is `written` or `refused <reason>`.
+
 The measurement pass reports `review_request_oldest_minutes`, the age of the oldest waiting
 request, and the packaged condition `praxis-review-request-waiting` pages above 120 minutes.
 

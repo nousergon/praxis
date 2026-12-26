@@ -26,7 +26,7 @@ from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.review_policy import review_required
 from pydantic import ValidationError
 
-from praxis import issue_spec, review_request, sandbox
+from praxis import app_review, issue_spec, review_request, sandbox
 from praxis.budget import unpriced_call_usd
 from praxis.github import (
     API,
@@ -877,6 +877,8 @@ class Runner:
         self.tracker_key = tracker_key
         #: The review list's desk (`review_request.Desk`), or None: this runner answers no request.
         self.requests: review_request.Desk | None = None
+        #: The reviewer App's review settings (`app_review.settings_of`), or None: switched off.
+        self.review_app: Mapping[str, Any] | None = None
         #: What each claim re-checks before a draft (`admitted`): required, so no runner claims
         #: unread (praxis#184 review: a canary runner built without a tracker reader drafted a closed
         #: issue's row).
@@ -1560,6 +1562,10 @@ class Runner:
                 or (not waiver and review.get("family") == self.draft_family)
                 or review.get("verdict") != ("waived" if waiver else "pass")):
             written = refused_draft(review, head, branch)
+            if (adopted := claim.specification.get("adopt")) and review.get("family") == self.review_family:
+                # An adopted pull request already stands at this head: its verdict is written there too.
+                self.app_review(claim, repo=payload["repo"], pull=int(adopted["pull"]), head=head,
+                                review=review, writer=self.draft_family)
             reason_code: ReasonCode = "issue_unclear" if review["verdict"] == "unclear" else "review_findings"
             return "needs_fix", self.refuse_review(
                 claim, written, REVIEW_REFUSED + rejected(head, branch), reason_code)
@@ -1600,6 +1606,8 @@ class Runner:
                    "auto_merge": receipt.get("auto_merge") is True and not lines}
         self.ledger.pending_merge(claim, head=head, pull=pull, receipt=receipt,
                                   evidence={"check": check, "receipt": receipt})
+        self.app_review(claim, repo=payload["repo"], pull=pull, head=head, review=review,
+                        writer=self.draft_family)
         return "pending_merge", ""
 
     def settle(self, kind: SettledKind, claim: Claim, payload: dict[str, Any], draft: dict[str, Any],
@@ -1896,15 +1904,31 @@ class Runner:
                    for key in ("verdict", "family", "reviewer", "reviewer_reason", "findings")}
         if not self.ledger.settle_request(claim.token, "posted", verdict=verdict):
             return "review_superseded"
+        text = review_request.verdict_comment(review, head, round_=int(claim.specification["round"]),
+                                              writer=writer)
         try:
-            comment_once(transport, repo, pull, review_request.verdict_comment(
-                review, head, round_=int(claim.specification["round"]), writer=writer))
+            comment_once(transport, repo, pull, text)
         except Exception:
             self.ledger.unclaim_request(claim.token, "verdict comment not posted", stage="posted")
             raise
+        self.app_review(claim, repo=repo, pull=pull, head=head, review=review, writer=writer, text=text)
         log(claim.token, f"review_request {ref}", f"posted {verdict['verdict']} by {verdict['family']}",
             "praxis-" + self.lane)
         return "review_posted"
+
+    def app_review(self, claim: Claim, *, repo: str, pull: int, head: str, review: Mapping[str, Any],
+                   writer: str, text: str | None = None) -> None:
+        """Ask the reviewer's App to write a decided verdict at `head` as its GitHub review
+        (`app_review.request`), when switched on. Only a verdict another family gave is sent, and
+        nothing it answers changes the comment, the item or the merge decision."""
+        family = str(review.get("family") or "")
+        if self.review_app is None or family in ("", writer):
+            return
+        app_review.request(self.review_app, repo=repo, pull=pull, head=head,
+                           verdict=str(review.get("verdict")), reviewer=family, writer=writer,
+                           body=text if text is not None else review_request.verdict_comment(
+                               review, head, round_=None, writer=writer),
+                           run_id=claim.token, lane=self.lane)
 
     def end_request(self, claim: Claim, stage: str, reason: review_request.RequestReason) -> str:
         """Settle a held request without a verdict, logged once with its reason code."""
@@ -2013,6 +2037,7 @@ def runner(
                   tracker_key=issue_spec.tracker_key(tracker) if isinstance(tracker, str) else None,
                   admission=admission)
     built.requests = requests_desk(config, landing)
+    built.review_app = app_review.settings_of(config)
     return built
 
 

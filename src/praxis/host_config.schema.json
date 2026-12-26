@@ -756,6 +756,36 @@
       "title": "Retention",
       "type": "object"
     },
+    "ReviewAppSettings": {
+      "additionalProperties": false,
+      "description": "The reviewer App's GitHub review (`app_review`): with `enabled: true`, after each verdict\nPraxis decides at a pull request head it also asks the reviewer's GitHub App to write that\nverdict as a GitHub review, through the agent pull-request `function` in `region` (the host's\nown when unset), invoked as `role` (the host's own identity when unset). Off by default.",
+      "properties": {
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "function": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Function",
+          "type": "string"
+        },
+        "region": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Region",
+          "type": "string"
+        },
+        "role": {
+          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+          "title": "Role",
+          "type": "string"
+        }
+      },
+      "required": [
+        "function"
+      ],
+      "title": "ReviewAppSettings",
+      "type": "object"
+    },
     "ReviewRequestSettings": {
       "additionalProperties": false,
       "description": "The review list (`review_request`): the issue at `repo`#`issue` whose comments each ask\nPraxis to review one pull request it did not write, and how a writer's model family is read\nfrom that pull request: `trailers` maps a text found (any case) in a commit's `Co-Authored-By`\nvalue to a family, and `branches` maps a head-branch prefix to one. A pull request whose\nwriter maps to no family, or to more than one, is refused unreviewed.",
@@ -1339,6 +1369,9 @@
     },
     "retention": {
       "$ref": "#/$defs/Retention"
+    },
+    "review_app": {
+      "$ref": "#/$defs/ReviewAppSettings"
     },
     "review_requests": {
       "$ref": "#/$defs/ReviewRequestSettings"

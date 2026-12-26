@@ -123,14 +123,15 @@ def answered(comments: Sequence[Mapping[str, Any]], head: str) -> bool:
     return any(str(c.get("body") or "").partition("\n")[0].strip() in lines for c in comments)
 
 
-def verdict_comment(review: Mapping[str, Any], head: str, *, round_: int, writer: str) -> str:
-    """Pure. The one verdict comment: `PASS at head <sha>` or `FAIL at head <sha>`, the reviewer's
-    family beside the writer's, and the findings (`review_findings.review_text`), else the reviewer's
-    reason."""
+def verdict_comment(review: Mapping[str, Any], head: str, *, round_: int | None, writer: str) -> str:
+    """Pure. The one verdict text: `PASS at head <sha>` or `FAIL at head <sha>`, the reviewer's
+    family beside the writer's, the request's round when it has one, and the findings
+    (`review_findings.review_text`), else the reviewer's reason. The reviewer App's review
+    (`app_review`) carries the same text."""
     word = VERDICT_WORDS.get(str(review.get("verdict")), "FAIL")
     reason = review.get("reviewer_reason") or review.get("reason") or ""
     body = review_text({"findings": review.get("findings") or [], "reviewer_reason": reason})
     return "\n".join([f"{word} at head {head}", "",
-                      f"Reviewer family: {review.get('family')} (writer's family: {writer});"
-                      f" round r{round_}.",
+                      f"Reviewer family: {review.get('family')} (writer's family: {writer})"
+                      + (f"; round r{round_}." if round_ is not None else "."),
                       "", "Findings:" if review.get("findings") else "Reason:", body or "- none given"])
