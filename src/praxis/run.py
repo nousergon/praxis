@@ -1276,8 +1276,7 @@ class Runner:
                                  adopted.specification.get("marks"), rule[0])
             selection.update(result="claimed", author_family=family, reviewers_for_item=reviewers,
                              waived=waived, item=f"{adopted.repo}#{adopted.issue}")
-            self.ledger.record_selection(now, selection, self.unpriced, self.sources)
-            self.ledger.record_unclaimable(now, self.lane, None)
+            self.record_claimed(now, selection, self.lane)
             self.claimed_at = ""
             self.beat(adopted, "claimed", "working")
             return adopted, reviewers, waived
@@ -1312,7 +1311,7 @@ class Runner:
             self.ledger.record_selection(now, selection, self.unpriced, self.sources)
             self.explain_idle(now, pairs, refusals, rule, eligible)
             return "idle" if paired else "budget_stop"
-        self.ledger.record_unclaimable(now, self.lane, None)
+        idle_lane = self.lane
         marks = list(claim.specification.get("marks") or [])
         # The draft is this lane's, or the one the item keeps for its review, which another family may
         # have written: then this lane's own model may be its reviewer.
@@ -1326,7 +1325,7 @@ class Runner:
         self.lane, self.draft_family = drafter, self.models[drafter]["family"]
         selection.update(result="claimed", drafter=drafter, reviewers_for_item=reviewers, waived=waiver,
                          item=f"{claim.repo}#{claim.issue}")
-        self.ledger.record_selection(now, selection, self.unpriced, self.sources)
+        self.record_claimed(now, selection, idle_lane)
         self.claimed_at = ""
         self.beat(claim, "claimed", "working")
         return claim, reviewers, waiver
@@ -1336,6 +1335,12 @@ class Runner:
         `before`). A canary's one pinned item is the operator's choice of lane, so it walks no chain."""
         return () if self.item else drafting_rows(
             self.models, [n for n in self.ahead(drafter) if n not in passed], self.reviewers)
+
+    def record_claimed(self, now: datetime, selection: dict[str, Any], lane: str) -> None:
+        """A pass that claimed: its selection, and the drop of `lane`'s kept idle account
+        (`Ledger.record_unclaimable`), the one home of both for every claim path."""
+        self.ledger.record_selection(now, selection, self.unpriced, self.sources)
+        self.ledger.record_unclaimable(now, lane, None)
 
     def explain_idle(self, now: datetime, pairs: list[tuple[str, list[str]]],
                      refusals: Mapping[str, str | None], rule: tuple[tuple[str, ...], tuple[str, ...]],
