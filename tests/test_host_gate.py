@@ -22,8 +22,7 @@ from test_runner_ledger import DSN, READY
 from test_runner_ledger import ledger as ledger
 from test_spend_hold import MODELS
 
-from praxis import brief, gate, host, sandbox
-from praxis import ledger as ledger_module
+from praxis import brief, gate, host, reasons, sandbox
 from praxis.ledger import Ledger
 from praxis.process import (
     GATE_NOT_STARTED,
@@ -165,7 +164,7 @@ def test_a_draft_that_fails_the_repos_own_tests_is_repaired_before_its_pull_requ
     assert isinstance(verdict, GateVerdict)
     told = brief.red_detail(CommandFailed("praxis", 1, ""), verdict)
     assert told.startswith("tests red | failing: pytest") and "assert -1 == 3" in told
-    assert ledger_module.action("draft checks red: " + told, 1) == (ledger_module.RETRY, "checks_red")
+    assert reasons.action("draft checks red: " + told, 1) == (reasons.RETRY, "checks_red")
     (repo / "calc.py").write_text("import os\n\n\n" + CALC)
     git(repo, "commit", "-qam", "lint")
     assert run_gate(tmp_path, "example/app", {"steps": ["publication", "tests"]}, base) == 1
@@ -194,8 +193,8 @@ def test_a_gate_environment_failure_holds_the_item_uncounted(
     with pytest.raises(GateCouldNotRun) as held:
         adapter.gate("example/app", route, base, "0" * 40, checkout)
     reason = f"check: {failure_summary(held.value)}"
-    assert ledger_module.action(reason, 1) == (ledger_module.UNCOUNTED, "gate_could_not_run")
-    assert not ledger_module.retry_spent([{"stage": "needs_fix", "reason": reason}] * 3)
+    assert reasons.action(reason, 1) == (reasons.UNCOUNTED, "gate_could_not_run")
+    assert not reasons.retry_spent([{"stage": "needs_fix", "reason": reason}] * 3)
     assert [row["verdict"] for row in spooled(tmp_path)] == ["no-verdict"]
 
 
@@ -249,10 +248,10 @@ def test_a_package_index_timeout_is_a_runner_fault_never_a_stop(
         adapter.gate("example/app", route, base, "0" * 40, checkout)
     assert held.value.reason_code == "gate_index_unreachable" and runner_fault(held.value)
     reason = f"check: {failure_summary(held.value)}"
-    assert ledger_module.action(reason, 1) == (ledger_module.UNCOUNTED, "gate_could_not_run")
+    assert reasons.action(reason, 1) == (reasons.UNCOUNTED, "gate_could_not_run")
     history = [{"stage": "needs_fix", "reason": reason, "at": "2026-12-24T00:00:00+00:00"}] * 3
-    assert not ledger_module.retry_spent(history)
-    hold = ledger_module.backoff(history, datetime(2026, 12, 24, tzinfo=UTC), "", {})
+    assert not reasons.retry_spent(history)
+    hold = reasons.backoff(history, datetime(2026, 12, 24, tzinfo=UTC), "", {})
     assert hold is not None and hold["streak"] == 3
     for output in UV_UNREACHABLE:
         found = gate.install_failure(output)
@@ -495,7 +494,7 @@ def test_a_missing_sandbox_is_an_uncounted_runner_fault_and_never_runs_unsandbox
     assert (document["could_not_run"], document["reason_code"]) == ("tests", "gate_step_failed")
     assert "never runs unsandboxed" in document["reason"]
     reason = f"check: GateCouldNotRun: praxis exited 2: tests could not run: {document['reason']}"
-    assert ledger_module.action(reason, 1) == (ledger_module.UNCOUNTED, "gate_could_not_run")
+    assert reasons.action(reason, 1) == (reasons.UNCOUNTED, "gate_could_not_run")
     assert gate.sandbox_refusal("bwrap-not-installed") == "bwrap-not-installed (bubblewrap) is not installed"
     denied = tmp_path / "denied"
     denied.mkdir()

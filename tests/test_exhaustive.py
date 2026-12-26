@@ -7,7 +7,9 @@ import pytest
 from test_runner_ledger import READY
 
 from praxis.adapters import GitAdapters
-from praxis.ledger import Claim, Ledger, previous_stages, requeue_bucket
+from praxis.ledger import Ledger
+from praxis.ledger_base import Claim
+from praxis.reasons import previous_stages, requeue_bucket
 from praxis.run import Runner
 from praxis.verdict import cli_text
 

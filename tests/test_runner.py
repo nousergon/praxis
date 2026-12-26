@@ -12,12 +12,15 @@ from test_runner_ledger import READY, issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
 from praxis import issue_spec, metrics
-from praxis.ledger import Issue, Ledger, RequeueOutcome, code
+from praxis.ledger import Ledger
+from praxis.ledger_base import RequeueOutcome
 from praxis.models import table
+from praxis.reasons import code
 from praxis.records import (
     COMPLEXITIES,
     PUSHED_DRAFT,
     Acceptance,
+    Issue,
     ProposedIssue,
     Replacement,
     VerdictRefusal,
@@ -515,9 +518,9 @@ def test_real_review_child_failure_reaches_ledger_without_raw_output(
     import argparse
     import sys
 
-    from praxis.ledger import ENGINE, RUNNER_FAILED
     from praxis.metrics import QUERIES
     from praxis.process import UNCLASSIFIED_CHILD_FAILURE
+    from praxis.reasons import ENGINE, RUNNER_FAILED
     from praxis.run import CommandAdapters, main
 
     commands = {step: [sys.executable, "-c", "print(" + repr(json.dumps(Adapters().invoke(step, {}))) + ")"]
@@ -663,7 +666,8 @@ def test_review_findings_name_the_rejected_draft_for_the_next_drafter(ledger: Le
     record = {"head": HEAD, "branch": "work/example", "locations": locations, "dropped": {"not_changed": 2}}
     evidence = row["history"][-1]["evidence"]
     assert "locations" not in evidence and "dropped" not in evidence and evidence["rejected"] == record
-    # The daily report counts it located and its dropped locations by reason (`ledger.refused_drafts`).
+    # The daily report counts it located and its dropped locations by reason
+    # (`review_findings.refused_drafts`).
     assert ledger.daily(datetime.now(UTC).date())["refused_drafts"] == {
         "located": 1, "unlocated": 0, "dropped": {"not_changed": 2}, "invalid_verdicts": {},
         "done_refusals": {}, "replacement_refusals": {}}
@@ -691,7 +695,7 @@ def test_a_round_with_no_valid_verdict_never_uses_a_round(ledger: Ledger, code: 
     uncounted (`run.ReviewUnavailable`, a `process.RunnerUnavailable`), never `review_rounds_exhausted`,
     with each reviewer's reason and the counts, which the day's report shows once under
     `invalid_verdicts`, however often the item is claimed again."""
-    from praxis.ledger import RUNNER_FAILED
+    from praxis.reasons import RUNNER_FAILED
     finding = {**FINDING, "reproduce": "tests/test_example.py::test_total"}
 
     class Invalid(Adapters):
@@ -988,7 +992,7 @@ def test_repeated_review_faults_park_the_item_without_a_new_draft(ledger: Ledger
     """The backstop (`run.REVIEW_FAULT_LIMIT`): review steps that keep giving no valid verdict at one
     head park the item for a person (`review_unavailable`, announced on its tracker issue) with the
     reviewers' evidence, after one draft and no other; never counted against the item or its drafter."""
-    from praxis.ledger import COUNTED, FAILURES
+    from praxis.ledger_sql import COUNTED, FAILURES
     from praxis.metrics import needs_fix_key
     from praxis.run import REVIEW_FAULT_LIMIT
     ledger.admit(issue(complexity="mid"))
@@ -1044,7 +1048,7 @@ def test_a_host_fault_that_never_ends_parks_the_head_uncounted_instead_of_retryi
     """A host fault adds nothing to REVIEW_FAULT_LIMIT, so an outage that never ended retried one
     head forever, a reviewer call each time. HOST_FAULT_LIMIT steps in a row at one head park it for
     a person (`review_unavailable`), never counted against the item or its drafter."""
-    from praxis.ledger import COUNTED, FAILURES
+    from praxis.ledger_sql import COUNTED, FAILURES
     from praxis.run import HOST_FAULT_LIMIT
 
     ledger.admit(issue(complexity="mid"))
@@ -1960,7 +1964,7 @@ def test_an_agent_job_hit_by_a_runner_fault_keeps_its_instruction_and_is_never_p
     through `Ledger.unclaim`, the one path for every job kind and plain item: the job keeps its own
     instruction for the next agent lane, and the fault is counted as the runner's, never the item's."""
     from praxis.github import GitHubError
-    from praxis.ledger import AGENT_JOB_FAILED, RUNNER_FAILED
+    from praxis.reasons import AGENT_JOB_FAILED, RUNNER_FAILED
 
     class Unreachable(JobAdapters):
         def invoke(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:

@@ -47,30 +47,8 @@ from praxis.github import (
 )
 from praxis.guards import is_dict, is_list
 from praxis.issue_spec import OVER_TOOL_CAP_MARK, RED_LINE_MARK, UNCLASSIFIED_MARK
-from praxis.ledger import (
-    CHECKS_REFUSED,
-    DONE_UNPROVEN,
-    FOUND_DONE,
-    LANDING_UNCERTAIN,
-    PROPOSAL_REFUSED,
-    PROPOSAL_REFUSED_VALID,
-    REASONS,
-    REFILED,
-    REVIEW_EXHAUSTED,
-    REVIEW_REFUSED,
-    RUNNER_FAILED,
-    RUNNER_SPEC_BLOCKED,
-    SHA,
-    TRACKER_CLOSED_REASON,
-    WITHDRAWN,
-    Claim,
-    Issue,
-    Ledger,
-    LostLease,
-    ReasonCode,
-    code,
-    rejected,
-)
+from praxis.ledger import Ledger
+from praxis.ledger_base import Claim, LostLease
 from praxis.models import Meter, argv, takes, uncapped_until
 from praxis.policy import RED_LINE_MARKS, hands_merge, landing_red_lines
 from praxis.process import (
@@ -90,18 +68,38 @@ from praxis.process import (
     github_outage,
     quoted_reason,
 )
+from praxis.reasons import (
+    CHECKS_REFUSED,
+    DONE_UNPROVEN,
+    FOUND_DONE,
+    LANDING_UNCERTAIN,
+    PROPOSAL_REFUSED,
+    PROPOSAL_REFUSED_VALID,
+    REASONS,
+    REFILED,
+    REVIEW_EXHAUSTED,
+    REVIEW_REFUSED,
+    RUNNER_FAILED,
+    RUNNER_SPEC_BLOCKED,
+    TRACKER_CLOSED_REASON,
+    WITHDRAWN,
+    ReasonCode,
+    code,
+)
 from praxis.records import (
     COMPLEXITIES,
     FILE_RECEIPT,
     HOST_FAULT_GATE_CODES,
     REJECTED_DRAFT,
     RUN_REPORT,
+    SHA,
     VISIBILITIES,
     CanaryReport,
     CycleReport,
     DoneCheck,
     DoneRefusal,
     GateRefusal,
+    Issue,
     ProbeReport,
     Refused,
     Replacement,
@@ -112,6 +110,7 @@ from praxis.records import (
     pushed_draft,
     validated,
 )
+from praxis.review_findings import rejected
 from praxis.verdict import verdict_refusal
 
 DEFAULT_REVIEW_ROUND_LIMIT = 2
@@ -127,7 +126,7 @@ SETTLED: dict[SettledKind, tuple[str, str]] = {
     "found_done": ("close", "found done"),
     "proposal": ("file", "proposal"),
 }
-#: What a failed effectful step leaves uncertain, added to its chain-error reason (`ledger.REASONS`).
+#: What a failed effectful step leaves uncertain, added to its chain-error reason (`reasons.REASONS`).
 UNCERTAIN = {"land": LANDING_UNCERTAIN,
              "close": "; closing uncertain; reconcile the issue before retry",
              "file": "; filing uncertain; reconcile the tracker before retry"}
@@ -466,7 +465,7 @@ class CommandAdapters:
 
 def chain_error(step: str, exc: BaseException) -> tuple[str, dict[str, Any] | None]:
     """Pure. A claim's chain error as its needs_fix reason and typed evidence. A refused or failed
-    credential leads the reason with its code (`ledger.REASONS`) and the helper's reason code, and
+    credential leads the reason with its code (`reasons.REASONS`) and the helper's reason code, and
     rides as `credential_failure`; the token never reaches either."""
     reason = (f"{step}: {exc}" if isinstance(exc, (CommandFailed, ReviewUnavailable))
               else f"{step}: {type(exc).__name__}")
@@ -631,7 +630,7 @@ def reviews(row: Mapping[str, Any], visibility: str, marks: Sequence[str]) -> bo
 
 def reviewing_rows(models: Mapping[str, Mapping[str, Any]],
                    reviewers: Sequence[str]) -> tuple[dict[str, Any], ...]:
-    """Pure. The named reviewers as rows a claim judges by `ledger.lane_takes`: `reviews`, each named
+    """Pure. The named reviewers as rows a claim judges by `ledger_sql.lane_takes`: `reviews`, each named
     by its family, which a kept draft's reviewer must not share."""
     return tuple({"name": models[r]["family"], "draft": list(COMPLEXITIES),
                   "visibility": list(models[r]["visibility"]),
@@ -643,8 +642,8 @@ def drafting_rows(models: Mapping[str, Mapping[str, Any]], names: Sequence[str],
                   reviewers: Sequence[str] | None,
                   rule: tuple[tuple[str, ...], tuple[str, ...]] = (REVIEW_FREE, ()),
                   ) -> tuple[dict[str, Any], ...]:
-    """Pure. The rows (`ledger.DRAFTING_ROW`) the named drafters claim ready items with, each judged
-    by `ledger.lane_takes`, the one eligibility rule. Without `reviewers`, each drafter's own row:
+    """Pure. The rows (`ledger_sql.DRAFTING_ROW`) the named drafters claim ready items with, each judged
+    by `ledger_sql.lane_takes`, the one eligibility rule. Without `reviewers`, each drafter's own row:
     what it may draft, review aside. With them, the pairs a claim may carry: the drafter with each
     reviewer of another family, as one row that both take (the visibilities both read, the marks
     either declines), and the complexities it lands on checks alone under `rule` (`waivable`), which

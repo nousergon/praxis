@@ -16,8 +16,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from praxis import github
-from praxis.ledger import review_text
 from praxis.records import ReviewRequestSettings
+from praxis.review_findings import review_text
 
 if TYPE_CHECKING:
     from praxis.ledger import Ledger
@@ -125,7 +125,8 @@ def answered(comments: Sequence[Mapping[str, Any]], head: str) -> bool:
 
 def verdict_comment(review: Mapping[str, Any], head: str, *, round_: int, writer: str) -> str:
     """Pure. The one verdict comment: `PASS at head <sha>` or `FAIL at head <sha>`, the reviewer's
-    family beside the writer's, and the findings (`ledger.review_text`), else the reviewer's reason."""
+    family beside the writer's, and the findings (`review_findings.review_text`), else the reviewer's
+    reason."""
     word = VERDICT_WORDS.get(str(review.get("verdict")), "FAIL")
     reason = review.get("reviewer_reason") or review.get("reason") or ""
     body = review_text({"findings": review.get("findings") or [], "reviewer_reason": reason})

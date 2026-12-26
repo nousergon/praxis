@@ -64,7 +64,7 @@ def marks(value: object) -> bool:
 
 def takes(row: Mapping[str, Any], complexity: str | None, visibility: str, marks: Sequence[str]) -> bool:
     """Pure. Whether a lane `row` may take an item of this complexity (None: any, as a reviewer),
-    visibility and marks: `ledger.lane_takes`, the claim's SQL rule, for a caller holding one item's
+    visibility and marks: `ledger_sql.lane_takes`, the claim's SQL rule, for a caller holding one item's
     facts rather than a ledger row (`run.chains`, `run.review_chain`). `tests/test_drafting_chain.py`
     holds the two to the same answers over every complexity, visibility and mark set."""
     return ((complexity is None or complexity in row["draft"]) and visibility in row["visibility"]

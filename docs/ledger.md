@@ -23,7 +23,7 @@ section has text but no line a reviewer could answer (`issue_acceptance_without_
 declared files are all new while it cites base code it does not list under `Required base files`
 (`issue_base_inputs_missing`); the rules
 are `issue_spec.foreign_repository`, `issue_spec.acceptance_outside_pull_request`,
-`issue_spec.acceptance_without_lines` and `intake.validate_contract`. A stop only a rewrite resolves (`ledger.ISSUE_STOPS`: those refusals, an
+`issue_spec.acceptance_without_lines` and `intake.validate_contract`. A stop only a rewrite resolves (`reasons.ISSUE_STOPS`: those refusals, an
 agent job that failed, review rounds spent) is announced once on its tracker issue
 (`intake.notify_stops`, recorded in `stop_notice`), as is a park that waits on a person. Neither pages:
 only three stops or parks in a row with one code page, once, as a class (`praxis-same-reason-stops`
@@ -54,7 +54,7 @@ operator's gate environment.
 
 ## Agent jobs
 
-A needs_fix row whose reason leads with `to_agent: <action> (<code>):` (`ledger.REASONS`: split,
+A needs_fix row whose reason leads with `to_agent: <action> (<code>):` (`reasons.REASONS`: split,
 rewrite, close, or fix after `ATTEMPTS` counted drafts) stopped for an agent. Only a lane listed in
 the runner configuration's `agent_lanes` claims it, before any ready item, at any complexity (its
 model's `draft` complexities bound only the ready items it drafts, since an agent job pushes no
@@ -259,7 +259,7 @@ reports its counts.
 Fields: claimed, landed, needs_fix, unresolved, chain_errors, expired_leases, ready,
 unclaimable_agent_jobs (item counts; the last counts agent jobs no configured agent lane may claim:
 `Runner.agent_lanes` builds every agent-job filter from the routing `pick` claims with, a reviewer
-of another family that sees the visibility (no waiver claims an agent job), and `ledger.lane_takes`, the
+of another family that sees the visibility (no waiver claims an agent job), and `ledger_sql.lane_takes`, the
 filter `claim` applies, decides each job against them);
 gate_refusals (needs_fix entries whose landing gate's stdout proved no outcome, by the typed
 `evidence.gate_refusal` each carries (`records.GateRefusal`: `verdict_missing`, `verdict_invalid`,

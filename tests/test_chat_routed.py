@@ -28,9 +28,10 @@ from praxis.adapter_process import RESOLVER_CREDENTIAL_ENV, RESOLVER_URL_ENV
 from praxis.adapters import GitAdapters
 from praxis.chat import CREDIT_EXHAUSTED, ROUTED, ChatClient, router_key
 from praxis.credit import CreditClosed, PaymentRefused
-from praxis.ledger import RUNNER_FAILED, Ledger
+from praxis.ledger import Ledger
 from praxis.models import table
 from praxis.process import CommandFailed, RouteUnavailable, runner_fault
+from praxis.reasons import RUNNER_FAILED
 from praxis.records import Refused
 from praxis.run import CREDIT_REST, REVIEW_FAULT_LIMIT, Runner
 from praxis.telemetry import drain, record_call

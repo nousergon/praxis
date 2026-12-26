@@ -13,14 +13,13 @@ from typing import Any, cast
 from praxis.github import Transport as GitHubTransport
 from praxis.github import update_parent
 from praxis.guards import is_dict
-from praxis.ledger import SHA
 from praxis.process import (
     CommandFailed,
     Refusal,
     helper_program,
     locked,
 )
-from praxis.records import CommitIdentity
+from praxis.records import SHA, CommitIdentity
 
 #: The first Git whose `merge-tree --write-tree` computes a merge without a work tree.
 MERGE_TREE_GIT = (2, 38)

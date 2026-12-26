@@ -31,7 +31,6 @@ from praxis.github import (
 from praxis.github import Transport as GitHubTransport
 from praxis.guards import is_dict
 from praxis.issue_spec import landing_route
-from praxis.ledger import SHA
 from praxis.models import table
 from praxis.process import (
     GATE_NOT_STARTED,
@@ -52,6 +51,7 @@ from praxis.process import (
     release_tools,
 )
 from praxis.records import (
+    SHA,
     GateReasonCode,
     GateRefusal,
 )

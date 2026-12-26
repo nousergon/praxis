@@ -279,7 +279,7 @@ STEP_END = "PRAXIS_STEP_END"
 STEP_GRACE = "PRAXIS_STEP_GRACE"
 #: The longest any adapter step runs, its grace included: the runner kills it by then, so no call
 #: made inside one outlives it. A receipt that never recorded its end is settled after this
-#: (`ledger.OWN_CALLS`).
+#: (`ledger_spend.OWN_CALLS`).
 STEP_SECONDS_MAX = 3600
 #: The environment variable through which the draft step asks its landing gate for the generated
 #: files its run regenerates (`gate.GateRunner.regenerated`): the directory to write them under. An

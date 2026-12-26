@@ -58,9 +58,9 @@ from praxis import (
     github,
     intake,
     issue_spec,
-    ledger,
     metrics,
     policy,
+    reasons,
     records,
     retention,
     review_request,
@@ -1726,7 +1726,7 @@ REPORT_CHARS = 24_000
 
 def stop_reason(row: Mapping[str, Any]) -> str:
     """Prefer the recorded code; legacy withdrawals have no failure code."""
-    return row.get("code") or ("withdrawn" if row["stage"] == "withdrawn" else ledger.code(row["reason"]))
+    return row.get("code") or ("withdrawn" if row["stage"] == "withdrawn" else reasons.code(row["reason"]))
 
 
 def report_groups(found: Mapping[str, list[dict[str, Any]]], key: str, limit: int) -> dict[str, Any]:

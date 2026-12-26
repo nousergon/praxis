@@ -30,11 +30,15 @@ from test_runner_ledger import ledger as ledger
 
 from praxis.adapters import GitAdapters
 from praxis.brief import REJECTED, REVIEW_DIFF_BYTES
-from praxis.ledger import SHA, Issue, Ledger, code, rejected
+from praxis.ledger import Ledger
 from praxis.models import table
+from praxis.reasons import code
 from praxis.records import (
+    SHA,
+    Issue,
     RejectedDraft,
 )
+from praxis.review_findings import rejected
 from praxis.run import Runner
 
 
@@ -353,7 +357,7 @@ def test_an_older_refused_draft_that_does_not_fit_beside_newer_ones_is_named_not
     size = len(git(repo, "diff", "--no-ext-diff", f"origin/stage...{newer}").encode())
     # Room for the lead, both headings, the newer patch and a note naming the older one: not its patch.
     headings = len(f"=== {newer} on praxis/newer\n=== {older} on praxis/older\n")
-    monkeypatch.setattr("praxis.adapters.REVIEW_DIFF_BYTES", len(REJECTED) + headings + size + 80)
+    monkeypatch.setattr("praxis.brief.REVIEW_DIFF_BYTES", len(REJECTED) + headings + size + 80)
     base = git(repo, "rev-parse", "origin/stage")
     drafts: list[RejectedDraft] = [
         {"head": older, "branch": "praxis/older", "locations": [], "dropped": {}},

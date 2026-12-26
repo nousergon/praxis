@@ -44,19 +44,11 @@ from praxis.adapters import (
 )
 from praxis.chat import SpendLineReached
 from praxis.credit_tools import DEADLINE
-from praxis.ledger import (
-    SETUP_FAILURE,
-    SHA,
-    SPEND_LINE_STOP,
-    SPEND_SHARE_WAIT,
-    THROTTLED_DEADLINE,
-    Ledger,
-    code,
-    finding_test,
-    finding_tests,
-)
+from praxis.ledger import Ledger
 from praxis.process import CommandFailed, Refusal
-from praxis.records import GatePassed
+from praxis.reasons import SETUP_FAILURE, SPEND_LINE_STOP, SPEND_SHARE_WAIT, THROTTLED_DEADLINE, code
+from praxis.records import SHA, GatePassed
+from praxis.review_findings import finding_test, finding_tests
 from praxis.run import Runner
 
 ledger = _ledger

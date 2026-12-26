@@ -15,16 +15,13 @@ import psycopg2.extras
 import pytest
 
 from praxis import issue_spec
-from praxis.ledger import (
-    CLAIM_LOCK,
-    CLAIM_LOCK_KEY,
+from praxis.ledger import Ledger
+from praxis.ledger_base import Claim, LostLease
+from praxis.ledger_sql import CLAIM_LOCK, CLAIM_LOCK_KEY
+from praxis.reasons import (
     ENGINE,
     MERGE_CONFLICTED,
     THROTTLED_DEADLINE,
-    Claim,
-    Issue,
-    Ledger,
-    LostLease,
     ReasonCode,
     action,
     code,
@@ -36,6 +33,7 @@ from praxis.records import (
     COMPLEXITIES,
     Acceptance,
     Complexity,
+    Issue,
     ProposedIssue,
     Replacement,
     ReplacementRefused,
@@ -901,7 +899,7 @@ def test_uncertain_landing_and_expired_lease_are_never_requeued(ledger: Ledger) 
 def test_a_pull_request_waiting_on_merge_is_never_requeued_or_readmitted(ledger: Ledger) -> None:
     """A red line's pull request held open for a person's merge carries the issue: requeueing it
     would open a second pull request for the same issue."""
-    from praxis.ledger import WAITING_ON_MERGE
+    from praxis.reasons import WAITING_ON_MERGE
     ledger.admit(issue())
     why = ("land refused before push: red line (held path .github/x.yml): "
            f"{WAITING_ON_MERGE} by Brian; https://github.com/example/project/pull/3")
@@ -1660,7 +1658,7 @@ def test_a_closed_or_unknown_pull_request_is_never_requeued(ledger: Ledger) -> N
 def test_a_merge_queue_ejection_retries_the_same_as_a_red_check(ledger: Ledger) -> None:
     """An ejected PR failed its checks in the queue or conflicted with what merged ahead: the item
     goes back for another draft, exactly as a red check does."""
-    from praxis.ledger import REASONS, action, requeue_bucket
+    from praxis.reasons import REASONS, action, requeue_bucket
 
     waiting(ledger)
     ledger.settle_merges(lambda _receipt: {"state": "ejected"})
@@ -1945,7 +1943,7 @@ def fail_gate(ledger: Ledger, number: int = 1, lane: str = "deepinfra") -> None:
 def test_gate_could_not_run_backs_off_doubling_and_is_recorded_on_the_row(ledger: Ledger) -> None:
     """2026-12-11: items whose box gate exited 2 in its image build were re-claimed every 3.5 minutes
     with no bound. gate_could_not_run spends no attempt, but waits 15 minutes doubling to 4 hours."""
-    from praxis.ledger import backoff
+    from praxis.reasons import backoff
     ledger.admit(issue())
     keys = [("example/project", 1)]
     fail_gate(ledger)

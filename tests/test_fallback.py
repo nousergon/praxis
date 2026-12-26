@@ -13,7 +13,8 @@ from test_runner_ledger import ledger as ledger
 from praxis import metrics
 from praxis.budget import spend_allowed
 from praxis.chat import route_config
-from praxis.ledger import OWN_CALLS, Ledger, own_calls_params
+from praxis.ledger import Ledger
+from praxis.ledger_spend import OWN_CALLS, own_calls_params
 from praxis.models import table
 from praxis.run import Runner, draft_order, select
 
@@ -696,7 +697,7 @@ def test_a_sandbox_fault_while_reproducing_is_a_runner_fault(ledger: Ledger) -> 
     """A reproduction the landing gate's sandbox could not run proves nothing about the finding or
     the draft: it is the runner's (`process.RunnerUnavailable`), so the item goes back to ready
     uncounted and the lane holds; no other reviewer is asked on a sandbox that cannot check findings."""
-    from praxis.ledger import RUNNER_FAILED
+    from praxis.reasons import RUNNER_FAILED
     ledger.admit(issue(complexity="mid"))
     pool = Refuting(fault=True)
     assert run(ledger, pool) == "setup_hold"

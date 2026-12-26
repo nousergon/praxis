@@ -5,7 +5,8 @@ from collections.abc import Callable
 from datetime import date, datetime
 from typing import Any, cast
 
-from praxis.ledger import Ledger, code
+from praxis.ledger import Ledger
+from praxis.reasons import code
 
 ROWS = "SELECT repo,issue,to_jsonb(since) AS since,pull,history FROM praxis.issue_ledger ORDER BY repo,issue"
 #: The codes and answers that a step's evidence may hold.

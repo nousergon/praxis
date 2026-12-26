@@ -95,15 +95,6 @@ from praxis.github import (
 )
 from praxis.guards import is_dict, is_list
 from praxis.issue_spec import named_tests, readiness, reviewed_lines
-from praxis.ledger import (
-    RUNNER_FAILED,
-    SHA,
-    THROTTLED_DEADLINE,
-    code,
-    editable,
-    finding_tests,
-    throttle_uncounted,
-)
 from praxis.models import Meter, Transport
 from praxis.process import (
     CLOSING_SECONDS,
@@ -134,9 +125,11 @@ from praxis.process import (
     runner_fault,
 )
 from praxis.publication import decide, sent
+from praxis.reasons import RUNNER_FAILED, THROTTLED_DEADLINE, code, throttle_uncounted
 from praxis.records import (
     REJECTED_DRAFTS,
     RUBRIC_INCOMPLETE,
+    SHA,
     TEST_NAME,
     ChangeAnswer,
     DoneCheck,
@@ -160,6 +153,7 @@ from praxis.records import (
     rubric_block,
     validated,
 )
+from praxis.review_findings import editable, finding_tests
 from praxis.run import unproven
 from praxis.verdict import VERDICT_TOOL, OutputForm, envelope, verdict_refusal
 from praxis.work_policy import load as load_work_policy
@@ -175,8 +169,8 @@ def _is_adapter_step(value: str) -> TypeGuard[AdapterStep]:
     return value in ADAPTER_STEPS
 #: A draft that reaches its step deadline while this process's cgroup was CPU-throttled for at least
 #: this share of the step's wall time ran on a starved host: the deadline is the runner's, not the
-#: item's, so the first on an item is a `ledger.THROTTLED_DEADLINE` that spends no attempt
-#: (`ledger.throttle_uncounted`). With either `process.cpu_throttled_usec` read unknown, the deadline
+#: item's, so the first on an item is a `reasons.THROTTLED_DEADLINE` that spends no attempt
+#: (`reasons.throttle_uncounted`). With either `process.cpu_throttled_usec` read unknown, the deadline
 #: stays a counted `DEADLINE`.
 THROTTLED_SHARE = 0.25
 #: Characters of a red gate's masked output a drafter is shown.
@@ -252,11 +246,11 @@ class GitAdapters(AdapterProcess):
                                  for reason, _ in reasons])
 
     def finding_brief(self, name: str, payload: dict[str, Any]) -> str:
-        """The tests the earlier review rounds' findings require of this draft (`ledger.finding_tests`,
-        FINDING_TESTS), which the landing gate refuses a draft without (`draft_checks`). A finding
-        that names no test fails open, alone, and its count is logged. A public-only model gets the
-        names only when they pass the publication check; the gate's red line names them either way
-        (`shown`)."""
+        """The tests the earlier review rounds' findings require of this draft
+        (`review_findings.finding_tests`, FINDING_TESTS), which the landing gate refuses a draft
+        without (`draft_checks`). A finding that names no test fails open, alone, and its count is
+        logged. A public-only model gets the names only when they pass the publication check; the
+        gate's red line names them either way (`shown`)."""
         names, unnamed = finding_tests(payload.get("review_failures"), payload.get("issue"))
         if unnamed:
             log(str(payload.get("run_id", "")), "review_finding_unnamed",
@@ -714,7 +708,7 @@ class GitAdapters(AdapterProcess):
             # Every Git call that needs the token would fail the same way, and a CLI drafter would
             # report it as the item's fault (2026-12-22: two drafts ended spec_blocked on it).
             return setup("credential_helper", unrunnable)
-        # Whether review findings require tests, which widens the edit surface (`ledger.editable`).
+        # Whether review findings require tests, which widens the edit surface (`review_findings.editable`).
         tests = bool(finding_tests(payload.get("review_failures"), payload.get("issue"))[0])
         try:
             base = self.fetched(repo, route["base"])
@@ -822,7 +816,7 @@ class GitAdapters(AdapterProcess):
                 return {"drafted": False, "pushed": False, "unclaim": True, "setup": "draft",
                         "family": family, "reason": THROTTLED_DEADLINE}
             # The whole reason, with where the step's time went: the ledger's anchored deadline row
-            # (`ledger.REASONS`) classifies it whatever red text follows.
+            # (`reasons.REASONS`) classifies it whatever red text follows.
             return {"drafted": False, "pushed": False, "family": family,
                     "reason": f"{DEADLINE} ({self.times.fields()}){why[len(DEADLINE):]}"}
         why = why or self.surface(tree, base, files, unpushable, answer, tests)
@@ -1011,7 +1005,7 @@ class GitAdapters(AdapterProcess):
     def surface(self, tree: Path, base: str, files: list[str], unpushable: tuple[str, ...],
                 answer: str, tests: bool = False) -> str:
         """Why the worktree's change may not be gated or pushed, or "": no change, a path the runner
-        cannot push, a path outside the edit surface (`ledger.editable`: the declared files, and any
+        cannot push, a path outside the edit surface (`review_findings.editable`: the declared files, and any
         test file when review findings require tests; no declared files: the gate is the bound), or
         a declared file left unchanged with no stated reason (`untouched`)."""
         changed = self.changed_paths(tree, base)
@@ -1106,7 +1100,7 @@ class GitAdapters(AdapterProcess):
             return {**called, "invalid_verdict": answer.model_dump()}
         self.pinned(payload)
         # History keeps each finding whole, as the reviewer located it, for the stop notice and the
-        # console (`ledger.review_text`); the refused draft's record keeps the locations filtered to
+        # console (`review_findings.review_text`); the refused draft's record keeps the locations filtered to
         # the changed paths for the next drafter (`located`, then `run.refused_draft`).
         result = {**called, "verdict": answer.verdict, "reason": answer.reason,
                   "findings": [finding.model_dump(mode="json", exclude_none=True)

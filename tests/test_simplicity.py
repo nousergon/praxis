@@ -19,9 +19,6 @@ UNTESTED = {
     "unregistered worktree metadata", "worktree changed after drafting",
     "worktree metadata changed",
 }
-#: Source files still over the tool loop's file cap, which no issue listing them can be drafted
-#: against until each is split. This set may only shrink.
-OVER_CAP = {"ledger.py"}
 
 
 def trees() -> list[tuple[str, ast.AST]]:
@@ -36,10 +33,10 @@ def test_every_module_has_one_row_in_the_architecture_map() -> None:
 def test_no_source_file_exceeds_the_draft_file_cap() -> None:
     """The tool loop refuses a declared file over its cap (`credit_tools.FILE_CAP_BYTES`), so an issue
     that lists a larger file can never be drafted. 2026-12-25: adapters.py at 164,885 B failed four
-    items this way. OVER_CAP names the files still over it, exactly."""
+    items this way, and ledger.py at 181,563 B failed one on 2026-12-26."""
     from praxis.credit_tools import FILE_CAP_BYTES
     files = [p for p in (ROOT / "src" / "praxis").rglob("*") if p.is_file() and "__pycache__" not in p.parts]
-    assert {p.name for p in files if p.stat().st_size > FILE_CAP_BYTES} == OVER_CAP
+    assert [p.name for p in files if p.stat().st_size > FILE_CAP_BYTES] == []
 
 
 def label(node: ast.AST) -> str:

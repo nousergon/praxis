@@ -63,7 +63,7 @@ def bullets(header: str, lines: object) -> str:
 EDIT_SURFACE = ("Change only what this list allows. A change to any other file, including a new test "
                 "file the list does not allow, fails the draft:\n")
 #: The edit surface's widening for an item whose review findings require regression tests
-#: (`ledger.editable`): the tests have to land in a test module the issue may not list.
+#: (`review_findings.editable`): the tests have to land in a test module the issue may not list.
 TEST_SURFACE = ("- any test module (a test_*.py or *_test.py file; never a conftest.py, fixture or data "
                 "file), for the regression tests the review findings below name\n")
 #: Every listed file is the draft's to finish: one it leaves unchanged needs the drafter's stated
@@ -144,7 +144,7 @@ SEND_BACK = ("\nYour previous session's changes are in this worktree, and the ru
              "gate output:\n")
 #: An item back in the shared ready queue after a counted failure: its next drafter, a model other
 #: than the last one, starts in a fresh worktree from the base, briefed first with each earlier
-#: failure's reason code and evidence (`ledger.REASONS`), cut to FAILURE_CHARS; for a public-only
+#: failure's reason code and evidence (`reasons.REASONS`), cut to FAILURE_CHARS; for a public-only
 #: model the evidence passes the publication check first.
 EARLIER = ("An earlier draft of this issue failed; its changes are not in this worktree. Fix the cause; "
            "do not repeat it. Each failure, as its code and evidence:\n")
