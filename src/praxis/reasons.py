@@ -1,6 +1,7 @@
 """The ledger's failure reason codes and their actions, and its stage vocabulary; no SQL."""
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
 from datetime import datetime, timedelta
@@ -208,6 +209,7 @@ COUNTED_ON_REPEAT: tuple[ReasonCode, ...] = (SPEND_LINE_STOPPED, MERGE_CONFLICTE
 #: A changed pin/route (`requeue_outcomes(environment=)`) releases the row's recorded `hold`.
 BACKOFF_CODE: ReasonCode = "gate_could_not_run"
 BACKOFF, BACKOFF_CAP = timedelta(minutes=15), timedelta(hours=4)
+BACKOFF_DOUBLINGS = math.ceil(math.log2(BACKOFF_CAP / BACKOFF))
 #: A target repository is known not to run its gate while this many of its items are held for
 #: BACKOFF_CODE: its other ready items are not claimed, so no draft is spent on a gate that cannot run.
 ROUTE_HELD = 2
@@ -286,7 +288,8 @@ def backoff(history: list[dict[str, Any]], now: datetime, environment: str,
             hold: dict[str, Any]) -> dict[str, Any] | None:
     """Pure. The hold on an item whose last failure is BACKOFF_CODE, or None to release it: its
     consecutive such failures n wait BACKOFF * 2**(n-1), capped at BACKOFF_CAP, from the last one,
-    unless the environment it was held under has changed since."""
+    unless the environment it was held under has changed since. Bounding the exponent prevents
+    overflow for arbitrarily long streaks while preserving the cap."""
     failures = [h for h in history if h.get("stage") == "needs_fix"]
     streak = 0
     for entry in reversed(failures):
@@ -298,7 +301,8 @@ def backoff(history: list[dict[str, Any]], now: datetime, environment: str,
     held = hold.get("environment", environment) if hold.get("code") == BACKOFF_CODE else environment
     if environment and held != environment:
         return None
-    until = datetime.fromisoformat(str(failures[-1]["at"])) + min(BACKOFF * 2 ** (streak - 1), BACKOFF_CAP)
+    until = datetime.fromisoformat(str(failures[-1]["at"])) + min(
+        BACKOFF * 2 ** min(streak - 1, BACKOFF_DOUBLINGS), BACKOFF_CAP)
     if now >= until:
         return None
     return {"code": BACKOFF_CODE, "streak": streak, "until": until.isoformat(), "environment": held}
