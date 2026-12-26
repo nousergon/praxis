@@ -1514,6 +1514,18 @@ class ReviewRequestSettings(TypedDict):
 
 
 @with_config(CLOSED)
+class ReviewAppSettings(TypedDict):
+    """The reviewer App's GitHub review (`app_review`): with `enabled: true`, after each verdict
+    Praxis decides at a pull request head it also asks the reviewer's GitHub App to write that
+    verdict as a GitHub review, through the agent pull-request `function` in `region` (the host's
+    own when unset), invoked as `role` (the host's own identity when unset). Off by default."""
+    enabled: NotRequired[bool]
+    function: Text
+    region: NotRequired[Text]
+    role: NotRequired[Text]
+
+
+@with_config(CLOSED)
 class Cadence(TypedDict):
     """How soon serve looks again while work is in flight (`host.pass_seconds`, whose constants are
     the defaults). While an item is claimed, drafted, reviewed or waiting at `pending_merge`, or one
@@ -1684,6 +1696,8 @@ class HostConfigSpec(TypedDict):
     adapters: AdapterSettings
     #: The review list Praxis answers with verdict comments (`review_request`); unset, none is read.
     review_requests: NotRequired[ReviewRequestSettings]
+    #: The reviewer App's GitHub review of each verdict (`app_review`); unset or not enabled, none.
+    review_app: NotRequired[ReviewAppSettings]
     retention: NotRequired[Retention]
     #: Inputs of the budget step, alert intake and measurement pass.
     signals: NotRequired[Annotated[Signals, AfterValidator(_signals)]]
@@ -1800,8 +1814,8 @@ APPLY: Final[Mapping[str, Apply]] = MappingProxyType({
         "timeout_seconds": "reload", "step_seconds": "reload", "found_done_gate": "reload",
         "gate_concurrency": "reload", "gate_permit_wait_seconds": "reload", "draft_call_backstop": "reload",
         "router_context": "restart", "router": "restart", "credit": "restart"}),
-    "review_requests": "reload", "retention": "reload", "signals": "reload", "deploy": "restart",
-    "systemd": "restart"})
+    "review_requests": "reload", "review_app": "reload", "retention": "reload", "signals": "reload",
+    "deploy": "restart", "systemd": "restart"})
 
 
 def config_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> tuple[list[str], list[str]]:
