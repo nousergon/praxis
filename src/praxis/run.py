@@ -19,7 +19,7 @@ from functools import partial
 from itertools import combinations
 from pathlib import Path
 from select import select as select_fds
-from typing import Any, Literal, NamedTuple, Protocol, TypeGuard, TypeVar, assert_never, cast, get_args
+from typing import Any, Literal, NamedTuple, Protocol, TypeGuard, assert_never, cast
 
 import psycopg2
 from nousergon_lib.agent_heartbeat import log
@@ -97,7 +97,6 @@ from praxis.records import (
     CycleReport,
     DoneCheck,
     DoneRefusal,
-    GateRefusal,
     Issue,
     ProbeReport,
     Refused,
@@ -2094,52 +2093,6 @@ def publisher(native: dict[str, Any]) -> Callable[[dict[str, Any]], tuple[str, s
 
 
 RunReportType = ProbeReport | CanaryReport | CycleReport
-Report = TypeVar("Report", ProbeReport, CanaryReport)
-REPORT_REFUSALS: tuple[GateRefusal, ...] = get_args(GateRefusal)
-
-
-class ReportRefused(ValueError):
-    """A probe or canary child report could not prove an outcome."""
-
-    def __init__(self, reason: GateRefusal, detail: str) -> None:
-        super().__init__(f"{reason}: {detail}")
-        self.reason = reason
-
-
-def refusal_counts(reports: Sequence[Mapping[str, object]]) -> dict[str, int]:
-    """Count report refusals under the same codes the gate uses, including zero counts."""
-    counts: dict[str, int] = dict.fromkeys(REPORT_REFUSALS, 0)
-    for report in reports:
-        reason = report.get("refusal")
-        if reason in counts:
-            counts[str(reason)] += 1
-    return counts
-
-
-def read_report(path: Path, model: type[Report], code: int) -> Report:
-    """Read one typed report and check it against the child's exit status."""
-    try:
-        text = path.read_bytes()
-    except OSError:
-        raise ReportRefused("verdict_missing", f"exit {code} with no report") from None
-    try:
-        report = RUN_REPORT.validate_json(text)
-    except ValidationError as exc:
-        raise ReportRefused("verdict_invalid", f"{exc.error_count()} validation error(s)") from None
-    if not isinstance(report, model):
-        raise ReportRefused("verdict_invalid", f"a {report.kind} report, not a {model.__name__}")
-    if int(not report.ok) != code:
-        raise ReportRefused("verdict_exit_mismatch", f"exit {code} with ok={report.ok}")
-    return report
-
-
-def run_report(command: Sequence[str], model: type[Report], timeout: float) -> Report:
-    """Run a probe or canary command and read its report from a fresh result file."""
-    with tempfile.TemporaryDirectory(prefix="praxis-run-report-") as scratch:
-        document = Path(scratch) / "report.json"
-        ran = subprocess.run([*command, "--result-file", str(document)], capture_output=True, text=True,
-                             timeout=timeout, check=False)
-        return read_report(document, model, ran.returncode)
 
 
 def probe_report(report: dict[str, Any]) -> ProbeReport:

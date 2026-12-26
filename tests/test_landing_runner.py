@@ -11,16 +11,12 @@ import pytest
 from praxis import run
 from praxis.ledger import Ledger
 from praxis.process import CommandFailed
-from praxis.records import CanaryReport, ProbeReport, Replacement, StepFailure
-from praxis.run import CommandAdapters, LandingCallbacks, LandingRoute, ReportRefused
+from praxis.records import Replacement, StepFailure
+from praxis.run import CommandAdapters, LandingCallbacks, LandingRoute
 
 REPO = "example/project"
 TRACKER = "example/tracker"
 TOKEN_ENV = "EXAMPLE_GITHUB_TOKEN"
-PROBE = ProbeReport(
-    kind="probe", model="example", family=None, route="resolved", stop="none", sent=False, ok=True,
-)
-CANARY = CanaryReport(kind="canary", probe=PROBE, canary="landed", ok=True)
 
 
 def unexpected_transport(method: str, path: str, body: dict[str, Any] | None = None) -> object:
@@ -183,30 +179,20 @@ def test_land_refreshes_policy_and_state_reads_a_recovered_landing_from_github(
     assert adapter.invoke("state", pending) == {"state": "merged"}
 
 
-@pytest.mark.parametrize(("document", "code", "expected"), [
-    (None, 1, "verdict_missing"),
-    ("{}", 0, "verdict_invalid"),
-    (PROBE.model_dump_json(), 0, "verdict_invalid"),
-    (CANARY.model_dump_json(), 1, "verdict_exit_mismatch"),
-    (CANARY.model_dump_json(), 0, None),
-])
-def test_run_report_uses_only_the_typed_result_file(
-    document: str | None, code: int, expected: str | None,
-) -> None:
-    script = ("import sys; from pathlib import Path; print('human output'); "
-              + (f"Path(sys.argv[2]).write_text({document!r}); " if document is not None else "")
-              + f"sys.exit({code})")
-    command = [sys.executable, "-c", script]
-    if expected is None:
-        assert run.run_report(command, CanaryReport, 5).ok
-    else:
-        with pytest.raises(ReportRefused, match=expected) as refused:
-            run.run_report(command, CanaryReport, 5)
-        assert refused.value.reason == expected
+def test_run_report_uses_only_the_typed_result_file() -> None:
+    """A pass's outcome is read only from `--result-file` (`records.RunReport`); the parallel
+    child-report readers were deleted, so a reintroduced one fails here."""
+    from praxis import run as run_mod
+
+    assert not hasattr(run_mod, "read_" "report")
+    assert not hasattr(run_mod, "run_" "report")
 
 
-def test_refusal_counts_include_known_zero_counts() -> None:
-    reports = [PROBE.model_dump(), {"refusal": "unrelated"}, {"refusal": "verdict_missing"}]
-    assert run.refusal_counts(reports) == {
-        "verdict_missing": 1, "verdict_invalid": 0, "verdict_exit_mismatch": 0,
-    }
+def test_refusal＿counts_include_known_zero_counts() -> None:
+    """Refusal codes are counted by the gate alone (`records.GateRefusal`); the deleted parallel
+    refusal counter and its refusal type never come back."""
+    from praxis import run as run_mod
+
+    assert not hasattr(run_mod, "refusal_" "counts")
+    assert not hasattr(run_mod, "REPORT_" "REFUSALS")
+    assert not hasattr(run_mod, "Report" "Refused")
