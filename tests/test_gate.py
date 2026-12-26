@@ -7,6 +7,75 @@ import pytest
 from praxis import gate
 
 
+def draft_and_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, breaks: bool, base_exit: int | None = None,
+) -> gate.GateRunner:
+    """A repository whose base has one test that fails without the draft; `breaks` makes the draft
+    fail a second. Git and pytest are real; the install and bubblewrap are not: each command runs in
+    its working directory. `base_exit` ends the base's pytest with that status and no report."""
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    (repo / "subject.py").write_text("VALUE = 1\n")
+    (repo / "tests" / "test_subject.py").write_text(
+        "import subject\n\n\n"
+        "def test_needs_network():\n    raise ConnectionError\n\n\n"
+        "def test_value():\n    assert subject.VALUE == 1\n")
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t", "-c", "commit.gpgsign=false"]
+    for args in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "base"]):
+        subprocess.run([*git, *args], check=True, capture_output=True, timeout=60)
+    base = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+                          timeout=60).stdout.strip()
+    if breaks:
+        (repo / "subject.py").write_text("VALUE = 2\n")
+
+    def inside(self: gate.GateRunner, venv: Path, interpreter: Path, argv: list[str], **options: object,
+               ) -> tuple[subprocess.CompletedProcess[str], None, None]:
+        if base_exit is not None and Path.cwd() != repo:
+            return subprocess.CompletedProcess(argv, base_exit, "", ""), None, None
+        ran = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+        return ran, None, None
+
+    monkeypatch.setattr(gate.GateRunner, "install", lambda self, *args: Path(sys.executable))
+    monkeypatch.setattr(gate.GateRunner, "inside", inside)
+    monkeypatch.chdir(repo)
+    return gate.GateRunner(tmp_path / "cache", {}, base=base)
+
+
+def judged(runner: gate.GateRunner) -> dict[str, object] | None:
+    return runner.checks(gate.Declared(ruff=False, python=""), [], [], ["tests/test_subject.py"], ())
+
+
+def test_a_failure_the_base_also_has_does_not_send_the_draft_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = draft_and_base(tmp_path, monkeypatch, breaks=False)
+    assert judged(runner) is None
+    assert list(runner.set_aside) == ["tests/test_subject.py::test_needs_network"]
+    assert "tests/test_subject.py::test_needs_network" in runner.set_aside_note()
+
+
+def test_a_failure_only_the_draft_has_is_still_red_beside_one_the_base_has(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = draft_and_base(tmp_path, monkeypatch, breaks=True)
+    document = judged(runner)
+    assert document is not None and document["failing"] == ["pytest"]
+    assert "test_value" in str(document["detail"])
+    assert str(document["detail"]).endswith(
+        "failing at the base, set aside: tests/test_subject.py::test_needs_network")
+
+
+@pytest.mark.parametrize("base_exit", [1, 137])
+def test_a_base_run_that_gives_no_report_leaves_the_step_red(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base_exit: int,
+) -> None:
+    runner = draft_and_base(tmp_path, monkeypatch, breaks=False, base_exit=base_exit)
+    document = judged(runner)
+    assert document is not None and document["outcome"] == "red"
+    assert runner.set_aside == {}
+
+
 def test_touched_file_gate_runs_changed_and_sibling_tests() -> None:
     present = {"scripts/test_first.py", "tests/test_second.py"}
     changed = ["scripts/first.py", "scripts/second.py", "scripts/test_new.py", "README.md"]
