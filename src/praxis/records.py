@@ -1753,16 +1753,38 @@ def _host(config: HostConfigSpec) -> HostConfigSpec:
 
 
 HostConfig = Annotated[HostConfigSpec, AfterValidator(_host)]
+#: How a running worker takes a change to each field of a model row (`runner.models.<name>`), and
+#: the row's whole key set: `models.check` refuses a row naming any other field, so each one a row
+#: may carry is classified here. Every field is read again per claim pass (`host.cycle` loads the
+#: file, writes the pass's own runtime document, `run.runner` and each adapter child rebuild the
+#: table from it), so a reload reaches them all at the next claim boundary. `restart`, by choice
+#: rather than because a process holds them: the fields that choose what runs and with which
+#: credential (the transport, an agent command's argv and how its prompt and output pass, the
+#: router target and provider, the router key environment), so such a change starts a new worker
+#: generation instead of altering a running one. `reload`: the fields read only when a claim is
+#: matched or a call is made (family, scope, stop and its dated window, thinking level, token
+#: bound). A row added or removed changes its `transport`, so it is a restart.
+MODEL_ROW: Final[Mapping[str, str]] = MappingProxyType({
+    "transport": "restart", "draft_argv": "restart", "review_argv": "restart", "prompt": "restart",
+    "output": "restart", "target": "restart", "provider": "restart", "router_key_env": "restart",
+    "family": "reload", "draft": "reload", "visibility": "reload", "decline": "reload",
+    "review_first": "reload", "meter": "reload", "meter_key": "reload", "daily_usd": "reload",
+    "uncapped_until": "reload", "thinking": "reload", "max_tokens": "reload"})
+#: Classifies every key of a mapping section whose keys are names (a section's model rows).
+ANY_KEY = "*"
+#: How a classification reads: a word, or a section classified key by key.
+Apply = str | Mapping[str, "Apply"]
 #: How a running worker takes a change to each host configuration key, the one classification
 #: (`config_changes`), as nginx and PostgreSQL split reloadable settings from restart-only ones.
 #: `reload`: read again between claims, so a reload (SIGHUP, `systemctl reload`) applies it at the
 #: next claim boundary: slots and the drafting and review orders, limits and backstops, pacing,
-#: intake policy and the signals' thresholds and alert conditions. `restart`: fixed for a process's
-#: life (where state, credentials, routes, units and paths live, the release, and every model row
-#: or adapter that names an argv or interpreter), so a change to one restarts the worker. A nested
-#: mapping classifies a section's own keys. `test_every_host_config_key_is_classified` holds every
-#: key of `HostConfigSpec` here, so a new key must choose.
-APPLY: Final[Mapping[str, str | Mapping[str, str]]] = MappingProxyType({
+#: intake policy, the signals' thresholds and alert conditions, and a model row's call and claim
+#: fields (`MODEL_ROW`). `restart`: fixed for a process's life (where state, credentials, routes,
+#: units and paths live, the release), or what chooses a model's command, route or credential, so a
+#: change to one restarts the worker. A nested mapping classifies a section's own keys, and its
+#: `ANY_KEY` entry every key it does not name. `test_every_host_config_key_is_classified` holds
+#: every key of `HostConfigSpec` and every `MODEL_ROW` field here, so a new key must choose.
+APPLY: Final[Mapping[str, Apply]] = MappingProxyType({
     "state_root": "restart", "region": "restart", "tracker": "restart", "github_api": "restart",
     "ask_label": "reload", "dsn_parameter": "restart",
     "github_app": "restart", "commit_identity": "restart", "heartbeat_destination": "restart",
@@ -1770,9 +1792,9 @@ APPLY: Final[Mapping[str, str | Mapping[str, str]]] = MappingProxyType({
     "routes": "restart", "excluded": "reload", "publication_patterns": "reload",
     "runner": MappingProxyType({
         "command_timeout_seconds": "reload", "lease_seconds": "reload", "sweep_day": "reload",
-        "models": "restart", "draft": "reload", "review": "reload", "slots": "reload",
-        "slot_memory_mib": "reload", "drain_grace_seconds": "reload", "draft_until": "reload",
-        "agent_lanes": "reload", "canary": "reload", "review_waiver": "reload",
+        "models": MappingProxyType({ANY_KEY: MODEL_ROW}), "draft": "reload", "review": "reload",
+        "slots": "reload", "slot_memory_mib": "reload", "drain_grace_seconds": "reload",
+        "draft_until": "reload", "agent_lanes": "reload", "canary": "reload", "review_waiver": "reload",
         "review_round_limit": "reload", "issue_spec": "reload", "work_policy": "reload"}),
     "adapters": MappingProxyType({
         "timeout_seconds": "reload", "step_seconds": "reload", "found_done_gate": "reload",
@@ -1785,19 +1807,19 @@ APPLY: Final[Mapping[str, str | Mapping[str, str]]] = MappingProxyType({
 def config_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> tuple[list[str], list[str]]:
     """Pure. The keys whose value differs between two validated host configurations, as dotted
     names split by `APPLY`: (reloadable, restart-only). A key `APPLY` does not name is restart-only:
-    unknown is never reloadable."""
+    unknown is never reloadable. A key under a section classified key by key is named with its
+    section (`runner.models.<name>.thinking`); one added or removed differs in each of its keys."""
     reloadable: list[str] = []
     restart: list[str] = []
 
-    def compare(left: Mapping[str, Any], right: Mapping[str, Any], table: Mapping[str, Any],
+    def compare(left: Mapping[str, Any], right: Mapping[str, Any], table: Mapping[str, Apply],
                 prefix: str) -> None:
         for key in sorted(left.keys() | right.keys()):
             if left.get(key) == right.get(key):
                 continue
-            how = table.get(key, "restart")
+            how = table.get(key, table.get(ANY_KEY, "restart"))
             if isinstance(how, Mapping):
-                compare(left.get(key) or {}, right.get(key) or {}, cast(Mapping[str, Any], how),
-                        f"{prefix}{key}.")
+                compare(left.get(key) or {}, right.get(key) or {}, how, f"{prefix}{key}.")
             else:
                 (reloadable if how == "reload" else restart).append(prefix + key)
     compare(old, new, APPLY, "")
