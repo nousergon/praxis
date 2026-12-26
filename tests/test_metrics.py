@@ -20,7 +20,7 @@ from nousergon_lib import github_app
 from test_runner_ledger import CHECKS_FAILURE, _must_claim, issue  # pyright: ignore[reportPrivateUsage]
 from test_runner_ledger import ledger as ledger
 
-from praxis import history, host, metrics, process
+from praxis import history, host, metrics, policy, process
 from praxis.adapters import GitAdapters
 from praxis.budget import Meter
 from praxis.ledger import Ledger
@@ -640,6 +640,37 @@ def test_items_held_for_a_person_do_not_count_as_a_stall(ledger: Ledger, receipt
     assert 239 <= cast(int, found["stall_minutes"]) <= 241
     assert detail["stall_minutes"].startswith("1 ready, 0 in flight, 1 held for a person;")
     assert "praxis-stalled" in keys(default_conditions(), found)
+
+
+@pytest.mark.parametrize("receipt", [
+    {"auto_merge": True, "red_lines": []},
+    {"auto_merge": True, "red_lines": [1]},
+    {"auto_merge": True},
+    {"auto_merge": True, "red_lines": "not-a-list"},
+    {"auto_merge": False, "red_lines": []},
+    {"auto_merge": False, "red_lines": [1]},
+    {"auto_merge": False},
+    {"auto_merge": False, "red_lines": "not-a-list"},
+    {"red_lines": []},
+    {"red_lines": [1]},
+    {},
+    {"red_lines": "not-a-list"},
+])
+def test_the_sql_person_hold_agrees_with_hands_merge_for_every_receipt_shape(
+        ledger: Ledger, receipt: dict[str, object]) -> None:
+    """The person hold is written twice, in Python as `policy.hands_merge` and in SQL as
+    `metrics.HELD_FOR_PERSON`. Every receipt shape agrees, so the stall alarm and the person-wait
+    count cannot silently disagree with what the state step does."""
+    ledger.execute(metrics.SCHEMA)
+    ledger.admit(issue(1))
+    claim = _must_claim(ledger)
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    stored = {"repo": "example/project", **receipt}
+    ledger.pending_merge(claim, head=head, pull=1, receipt=stored)
+    found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["waiting_for_person"] == (0 if policy.hands_merge(stored) else 1)
 
 
 def test_success_rate_counts_the_last_twenty_finished_items(ledger: Ledger) -> None:
