@@ -138,102 +138,6 @@
       "title": "AlertCondition",
       "type": "object"
     },
-    "AlertIntakeSpec": {
-      "additionalProperties": false,
-      "description": "The removed alert intake's inputs: the alert log, the published observability registry, and\nhow condition issues were labelled on the tracker. No step reads them; a host drops the block.",
-      "properties": {
-        "apply": {
-          "title": "Apply",
-          "type": "boolean"
-        },
-        "author": {
-          "minLength": 1,
-          "title": "Author",
-          "type": "string"
-        },
-        "exceptions": {
-          "items": {
-            "$ref": "#/$defs/AlertKey"
-          },
-          "title": "Exceptions",
-          "type": "array"
-        },
-        "label": {
-          "minLength": 1,
-          "title": "Label",
-          "type": "string"
-        },
-        "log": {
-          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
-          "title": "Log",
-          "type": "string"
-        },
-        "person_label": {
-          "minLength": 1,
-          "title": "Person Label",
-          "type": "string"
-        },
-        "priority_label": {
-          "minLength": 1,
-          "title": "Priority Label",
-          "type": "string"
-        },
-        "ready_labels": {
-          "items": {
-            "minLength": 1,
-            "type": "string"
-          },
-          "minItems": 1,
-          "title": "Ready Labels",
-          "type": "array",
-          "uniqueItems": true
-        },
-        "registry": {
-          "pattern": "^s3://[a-z0-9.-]+/[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])",
-          "title": "Registry",
-          "type": "string"
-        },
-        "tracker": {
-          "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",
-          "title": "Tracker",
-          "type": "string"
-        }
-      },
-      "required": [
-        "log",
-        "registry",
-        "label",
-        "author",
-        "ready_labels",
-        "person_label",
-        "priority_label",
-        "apply"
-      ],
-      "title": "AlertIntakeSpec",
-      "type": "object"
-    },
-    "AlertKey": {
-      "additionalProperties": false,
-      "description": "One (component, condition) the alert intake does not act on: the operator's exception.",
-      "properties": {
-        "component": {
-          "minLength": 1,
-          "title": "Component",
-          "type": "string"
-        },
-        "condition": {
-          "minLength": 1,
-          "title": "Condition",
-          "type": "string"
-        }
-      },
-      "required": [
-        "component",
-        "condition"
-      ],
-      "title": "AlertKey",
-      "type": "object"
-    },
     "AppIdentity": {
       "additionalProperties": false,
       "description": "Which GitHub App the host acts as and where its credentials are kept (an SSM parameter name\nprefix, never a value); `nousergon_lib.github_app.CredentialConfig` validates them.",
@@ -1086,11 +990,8 @@
     },
     "Signals": {
       "additionalProperties": false,
-      "description": "The inputs of the host's budget step, alert intake and measurement pass; each step whose\ninput is absent is not configured (no meter known, no intake, no measurement).",
+      "description": "The inputs of the host's budget step and measurement pass; each step whose input is\nabsent is not configured (no meter known, no measurement).",
       "properties": {
-        "alerts": {
-          "$ref": "#/$defs/AlertIntakeSpec"
-        },
         "budget": {
           "$ref": "#/$defs/BudgetInputs"
         },

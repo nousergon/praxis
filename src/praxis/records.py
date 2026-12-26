@@ -1157,43 +1157,6 @@ class BudgetInputs(TypedDict):
 
 
 @with_config(CLOSED)
-class AlertKey(TypedDict):
-    """One (component, condition) the alert intake does not act on: the operator's exception."""
-    component: Name
-    condition: Name
-
-
-@with_config(CLOSED)
-class AlertIntakeSpec(TypedDict):
-    """The removed alert intake's inputs: the alert log, the published observability registry, and
-    how condition issues were labelled on the tracker. No step reads them; a host drops the block."""
-    #: The durable alert log prefix (`dt=YYYY-MM-DD/` partitions of `nousergon.alert.v1` records).
-    log: S3Url
-    #: The published registry prefix: one YAML row per component.
-    registry: S3Url
-    #: The label the intake lists its issues by; the author it owns them as.
-    label: Name
-    author: Name
-    #: Labels of a condition whose owning repository Praxis serves, and of one a person routes.
-    ready_labels: Annotated[list[Name], UNIQUE, Field(min_length=1)]
-    person_label: Name
-    priority_label: Name
-    exceptions: Annotated[list[AlertKey], Field(default_factory=list[AlertKey])]
-    #: False reports what the pass would file, reopen and close, and writes nothing.
-    apply: bool
-    #: The repository the condition issues live on, when not the host's `tracker`. Their keys are
-    #: read from the issues there, so moving the work tracker without this files every firing
-    #: condition again on the new one; naming the old one keeps them.
-    tracker: NotRequired[FullRepo]
-
-
-def _prefixes(spec: AlertIntakeSpec) -> AlertIntakeSpec:
-    if not (spec["log"].endswith("/") and spec["registry"].endswith("/")):
-        raise ValueError("the alert log and the registry are prefixes ending in /")
-    return spec
-
-
-@with_config(CLOSED)
 class MetricsSpec(TypedDict):
     """The tick's measurement pass (`metrics.tick`): its declared conditions, page record and alert
     source."""
@@ -1242,10 +1205,8 @@ MetricShape = Literal["number", "numbers", "text", "flag"]
 @dataclass(frozen=True)
 class Metric:
     """One fact the measurement pass emits (`metrics.facts`) that a condition may name: its value's
-    shape (a number, a map of subject to number, a text or a flag) and, when another step's report
-    carries it, the `Signals` part that configures that step."""
+    shape (a number, a map of subject to number, a text or a flag)."""
     shape: MetricShape
-    step: Literal["alerts"] | None = None
 
 
 #: The measurement pass's metric registry, the one list of names a condition may compare: each is
@@ -1274,10 +1235,6 @@ METRICS: dict[str, Metric] = {
     "intake.outcome": Metric("text"), "intake.stale needs_fix": Metric("number"),
     "intake.undraftable": Metric("numbers"), "same_reason_stop_run": Metric("numbers"),
     "unannounced_stops": Metric("numbers"),
-    "alert_intake.status": Metric("text", "alerts"), "alert_intake.window.current": Metric("flag", "alerts"),
-    "alert_intake.refused": Metric("numbers", "alerts"),
-    "alert_intake.open_per_key_max": Metric("number", "alerts"),
-    "alert_intake.legacy_open": Metric("number", "alerts"),
 }
 #: The comparisons a condition makes, exactly one each.
 COMPARISONS = ("above", "at_least", "below", "equals")
@@ -1325,7 +1282,7 @@ def declared_conditions(signals: Signals) -> dict[str, AlertCondition]:
     spec = signals.get("metrics")
     if spec is None:
         return {}
-    measured = {name for name, metric in METRICS.items() if metric.step is None or metric.step in signals}
+    measured = set(METRICS)
     own = spec.get("alert_conditions", {})
     conditions = {**{n: c for n, c in default_conditions().items() if c["metric"] in measured}, **own}
     for name, condition in sorted(conditions.items()):
@@ -1349,10 +1306,9 @@ def _signals(signals: Signals) -> Signals:
 
 @with_config(CLOSED)
 class Signals(TypedDict):
-    """The inputs of the host's budget step, alert intake and measurement pass; each step whose
-    input is absent is not configured (no meter known, no intake, no measurement)."""
+    """The inputs of the host's budget step and measurement pass; each step whose input is absent
+    is not configured (no meter known, no measurement)."""
     budget: NotRequired[BudgetInputs]
-    alerts: NotRequired[Annotated[AlertIntakeSpec, AfterValidator(_prefixes)]]
     metrics: NotRequired[MetricsSpec]
 
 
@@ -1704,7 +1660,7 @@ class HostConfigSpec(TypedDict):
     #: The reviewer App's GitHub review of each verdict (`app_review`); unset or not enabled, none.
     review_app: NotRequired[ReviewAppSettings]
     retention: NotRequired[Retention]
-    #: Inputs of the budget step, alert intake and measurement pass.
+    #: Inputs of the budget step and measurement pass.
     signals: NotRequired[Annotated[Signals, AfterValidator(_signals)]]
     #: The shared deployer's section (`nousergon_lib.host_deploy.Deploy`), validated by it, never here.
     deploy: NotRequired[dict[str, Any]]
@@ -1851,11 +1807,6 @@ PUSH_PERMISSIONS = {
 TRACKER_PERMISSIONS = {"issues": "write"}
 
 
-def alert_tracker(config: HostConfigSpec) -> str:
-    """Where the alert intake files its condition issues: its own `tracker`, else the host's."""
-    return config.get("signals", {}).get("alerts", {}).get("tracker") or config["tracker"]
-
-
 def review_list(config: HostConfigSpec) -> list[str]:
     """The review list's repository (`review_requests.repo`), or none when no list is configured."""
     requests = config.get("review_requests")
@@ -1869,9 +1820,7 @@ def app_grants(config: HostConfigSpec) -> CredentialConfig:
     modes = {PUSH_MODE: {"permissions": PUSH_PERMISSIONS,
                          "repositories": [repo.split("/")[1] for repo in config["routes"]]},
              TRACKER_MODE: {"permissions": TRACKER_PERMISSIONS,
-                            "repositories": list(dict.fromkeys(
-                                repo.split("/")[1] for repo in (config["tracker"], alert_tracker(config),
-                                                                *review_list(config))))}}
+                            "repositories": [config["tracker"].split("/")[1]]}}
     return CredentialConfig.model_validate({"region": config["region"], **app, "modes": modes})
 
 

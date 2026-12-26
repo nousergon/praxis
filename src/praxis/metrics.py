@@ -89,14 +89,13 @@ COLUMNS = {
     "last20_first_attempt": BIG, "last20_final_pct": FLOAT, "last20_first_attempt_pct": FLOAT,
     "waiting_for_person": BIG, "waiting_for_person_oldest_h": FLOAT,
     "state_bytes": BIG, "disk_used_pct": FLOAT, "disk_freed_bytes": BIG, "disk_roots": JSONB,
-    "family": JSONB, "alert_intake": JSONB,
+    "family": JSONB,
     "gate_busy": BIG, "landed_per_claim": FLOAT, "gate_busy_share": FLOAT, "gate_wait_p50_s": FLOAT,
     "gate_wait_max_s": FLOAT, "gate_runs_per_claim": FLOAT,
 }
-#: The structured columns the page's day rows leave out: the family map, the alert intake step's
-#: report and each measured root's size and largest entries (the page's `disk` rows show the newest
-#: pass's).
-UNPAGED = frozenset({"disk_roots", "family", "alert_intake"})
+#: The structured columns the page's day rows leave out: the family map and each measured root's
+#: size and largest entries (the page's `disk` rows show the newest pass's).
+UNPAGED = frozenset({"disk_roots", "family"})
 #: The alert keys paged and not yet cleared: current state, not a day's measure, so one table not keyed
 #: by day. `source` is the page's own (`<spec source>:<condition>`); `opened_at` is when it was first
 #: paged. Written only by `hold` (before a page) and `clear` (after the transport accepted the clear).
@@ -1063,8 +1062,7 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
         "disk_roots": disk_roots(found) or None,
         **{f"last20_{name}": n for name, n in cast(Row, found["success"]).items()},
         "ledger_items": found["ledger_items"],
-        "family": {"families": found["families"], "budget_used_pct": found["budget_used_pct"]},
-        "alert_intake": found.get("alert_intake")}
+        "family": {"families": found["families"], "budget_used_pct": found["budget_used_pct"]}}
     columns = [f"praxis_{name}" for name in COLUMNS]
     ledger.execute(
         f"""INSERT INTO praxis.sweep_day (day,day_start,status,written_at,praxis_metrics_at,

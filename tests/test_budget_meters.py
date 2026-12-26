@@ -157,12 +157,7 @@ def test_credit_start_is_the_named_period_only_with_the_lines_ceiling_and_end() 
 
 BUDGET: BudgetInputs = {"pacing": PACING, "plan_usage": f"s3://{BUCKET}/plan.json", "credit": CREDIT_LINE,
                         "lines": {"billed": LINE, "rolled": ROLLUP}}
-SIGNALS_SPEC: Signals = {
-    "budget": BUDGET,
-    "alerts": {"log": f"s3://{BUCKET}/alerts/", "registry": f"s3://{BUCKET}/registry/",
-               "label": "area:alerts", "author": "example[bot]", "ready_labels": ["ready"],
-               "person_label": "triage", "priority_label": "P0", "exceptions": [], "apply": False},
-}
+SIGNALS_SPEC: Signals = {"budget": BUDGET}
 
 
 class Store:
