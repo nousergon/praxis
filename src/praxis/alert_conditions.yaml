@@ -209,8 +209,8 @@ praxis-stalled:
   metric: stall_minutes
   at_least: 180
   dedup_minutes: 360
-  action: Work is ready or in flight and nothing landed for 3 h; read the leading needs_fix reason and
-    the oldest pull request at pending_merge, and restore landing.
+  action: Work is ready or in flight, not held for a person, and nothing landed for 3 h; read the
+    leading needs_fix reason and the oldest pull request at pending_merge, and restore landing.
 stale-needs-fix:
   metric: intake.stale needs_fix
   above: 0

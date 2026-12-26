@@ -613,6 +613,30 @@ def test_stalled_means_work_waits_and_nothing_landed(ledger: Ledger) -> None:
     assert "praxis-stalled" in keys(default_conditions(), found)
 
 
+def test_items_held_for_a_person_do_not_count_as_a_stall(ledger: Ledger) -> None:
+    """Praxis cannot move a red-line pull request it holds for a person, so one waiting alone at
+    pending_merge is no stall: the stall's queue leaves it out, now and in the rebuilt timeline, and
+    its detail names the held count. A ready item restores the stall clock."""
+    ledger.execute(metrics.SCHEMA)
+    ledger.admit(issue(1))
+    claim = _must_claim(ledger)
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=1, receipt={"repo": "example/project", "red_lines": [2]})
+    at(ledger, 1, timedelta(hours=5))
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {}, tracker_key="example/project")
+    assert found["stall_minutes"] == 0 and found["waiting_for_person"] == 1
+    assert detail["stall_minutes"].startswith("0 ready, 0 in flight, 1 held for a person;")
+    assert "praxis-stalled" not in keys(default_conditions(), found)
+    ledger.admit(issue(2))
+    at(ledger, 2, timedelta(hours=4))
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {}, tracker_key="example/project")
+    assert 239 <= cast(int, found["stall_minutes"]) <= 241
+    assert detail["stall_minutes"].startswith("1 ready, 0 in flight, 1 held for a person;")
+    assert "praxis-stalled" in keys(default_conditions(), found)
+
+
 def test_success_rate_counts_the_last_twenty_finished_items(ledger: Ledger) -> None:
     """The daily record carries the success rates over the newest finished items: of 21 landed and
     one stopped, only the newest 20 count; one redrafted after needs_fix is landed but not first
