@@ -1419,7 +1419,8 @@ def beat(config: HostConfigSpec, cloudwatch: object | None = None,
     working: a dead or stuck loop, failing intake, gate run records stranded in the spool, or a slot
     with no completed pass while awake, however often its worker or serve restarts. `health` names
     which. Every beat, healthy or not, then writes the state file (`STATE_FILE`) the console reads,
-    bounded by `STATE_WRITE_SECONDS`; a failed write is logged, after the heartbeat was sent."""
+    bounded by `STATE_WRITE_SECONDS`; a failed write is logged, after the heartbeat was sent.
+    `praxis beat` exits 0 when this returns, healthy or not, and non-zero only when it raised."""
     now = time.time() if now is None else now
     state = health(config, now)
     if state["healthy"]:
@@ -1987,7 +1988,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"step": args.step, "error": failure_summary(exc)}), file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True))
-    return int(result.get("healthy") is False or result.get("qualified") is False)
+    # `beat` exits 0 once it ran: an unhealthy host already pages by the heartbeat it withheld, so a
+    # failed unit would count every unhealthy minute twice and read the beat itself as broken.
+    return int(args.step != "beat" and (result.get("healthy") is False or result.get("qualified") is False))
 
 
 if __name__ == "__main__":
