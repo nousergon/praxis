@@ -2058,9 +2058,17 @@ def json_sequence(text: str, record: TypeAdapter[Record]) -> tuple[list[Record],
 
 
 def refusal(error: ValidationError) -> str:
-    """Each failed field's path and rule, without the input value (it may be private text)."""
-    return "; ".join(": ".join(filter(None, (_location(e["loc"]), e["msg"].removeprefix("Value error, "))))
-                     for e in error.errors(include_url=False, include_input=False))
+    """Each failed field's path and rule, without the input value or an unknown key's name (either
+    may be private text)."""
+    refused: list[str] = []
+    for e in error.errors(include_url=False, include_input=False):
+        if e["type"] == "extra_forbidden":
+            parent = _location(e["loc"][:-1])
+            refused.append(f"unknown key in {parent}" if parent else "unknown key at top level")
+        else:
+            refused.append(": ".join(filter(None, (_location(e["loc"]),
+                                                   e["msg"].removeprefix("Value error, ")))))
+    return "; ".join(refused)
 
 
 def validated(adapter: TypeAdapter[T], value: object) -> T:

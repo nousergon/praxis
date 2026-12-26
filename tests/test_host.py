@@ -29,7 +29,7 @@ from praxis import adapters, gate, github, host, metrics, run
 from praxis.checkout import checkout, helper_refusal, verify_checkout
 from praxis.ledger import Ledger
 from praxis.models import table
-from praxis.process import CREDENTIAL_PROGRAM, PAUSES, Refusal, memory_room, work
+from praxis.process import CREDENTIAL_PROGRAM, PAUSES, Refusal, failure_summary, memory_room, work
 from praxis.records import (
     PUSH_PERMISSIONS,
     ROUTE_SETTINGS,
@@ -248,12 +248,32 @@ def test_config_check_refuses_a_missing_commit_identity(
 
 
 @pytest.mark.parametrize("key", ["measure_tools", "router_command"])
-def test_config_check_names_the_removed_release_tool_key(
+def test_config_check_refuses_the_removed_release_tool_key(
         tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str) -> None:
     path = write(tmp_path, {**CONFIG, "interfaces": {**INTERFACES, key: "obsolete"}})
     assert host.main(["--config", str(path), "config", "check"]) == 1
     result = json.loads(capsys.readouterr().err)
-    assert result["valid"] is False and f"interfaces.{key}: Extra inputs are not permitted" in result["error"]
+    assert result["valid"] is False and "unknown key in interfaces" in result["error"]
+    assert key not in result["error"]
+
+
+@pytest.mark.parametrize(("section", "reason"), [
+    (None, "unknown key at top level"),
+    ("runner", "unknown key in runner"),
+])
+def test_an_unknown_config_key_is_refused_without_naming_the_key(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], section: str | None, reason: str) -> None:
+    """A private value typed in a key position reached CLI stderr and the deploy failure log."""
+    marker = f"marker{secrets.token_hex(8)}"
+    config: dict[str, object] = ({**CONFIG, marker: 1} if section is None
+                                 else {**CONFIG, section: {**RUNNER, marker: 1}})
+    path = write(tmp_path, config)
+    assert host.main(["--config", str(path), "config", "check"]) == 1
+    stderr = capsys.readouterr().err
+    assert reason in stderr and marker not in stderr
+    with pytest.raises(ValueError) as refused:
+        host.load(path)
+    assert reason in str(refused.value) and marker not in failure_summary(refused.value)
 
 
 @pytest.mark.parametrize("email", ["fixture@example.test", "fixture@users.noreply.github.com.example.test"])
@@ -274,7 +294,7 @@ def test_a_route_step_kind_is_configurable_exactly_when_it_is_registered_with_it
 
 @pytest.mark.parametrize("step", ["gate", "box", "landing"])
 def test_a_route_configuring_an_unregistered_step_is_refused(tmp_path: Path, step: str) -> None:
-    with pytest.raises(ValueError, match=f"routes.example/app.{step}"):
+    with pytest.raises(ValueError, match="unknown key in routes.example/app"):
         host.load(write(tmp_path, {**CONFIG, "routes": {"example/app": {step: True}, "example/ops": {}}}))
 
 
@@ -522,13 +542,13 @@ def test_a_repeated_key_at_any_depth_is_refused_without_naming_it(tmp_path: Path
 @pytest.mark.parametrize(("change", "reason"), [
     ({"routes": {"example/app": {}, "other/app": {}}}, "share a checkout"),
     ({"github_app": {"owner": "example", "ssm_prefix": "no-slash"}}, "ssm_prefix"),
-    ({"github_app": {"owner": "example", "ssm_prefix": "/p/", "modes": {}}}, "github_app.modes"),
+    ({"github_app": {"owner": "example", "ssm_prefix": "/p/", "modes": {}}}, "unknown key in github_app"),
     ({"excluded": {"example/app": "no"}}, "excluded repository has a route"),
     ({"tracker": "other/tracker"}, "belong to the GitHub App owner"),
     ({"dsn_parameter": "postgresql://user:secret@host/db"}, "dsn_parameter"),
     ({"state_root": "relative/root"}, "paths must be absolute"),
-    ({"extra": 1}, "extra"),
-    ({"adapters": {"timeout_seconds": 840, "repositories": {}}}, "adapters.repositories"),
+    ({"extra": 1}, "unknown key at top level"),
+    ({"adapters": {"timeout_seconds": 840, "repositories": {}}}, "unknown key in adapters"),
 ])
 def test_a_host_file_that_could_misroute_or_hold_a_secret_is_refused(
         tmp_path: Path, change: dict[str, object], reason: str) -> None:
