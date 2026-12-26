@@ -170,3 +170,135 @@ def test_a_model_call_that_drips_keep_alive_bytes_is_cut_at_its_deadline() -> No
     stop.set()
     server.close()
     assert time.monotonic() - started < 2
+
+
+class FakeTime:
+    """An injected clock that only the injected sleep advances."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.slept: list[float] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+def test_a_router_restart_mid_draft_is_retried_not_a_setup_hold() -> None:
+    """2026-12-25: a router restart refused connections for about 35 s, and a draft whose model call
+    met one ended as a setup hold. A refused connection sent nothing, so the read retries it with
+    backoff until the route listens again."""
+    import http.server
+    import socket
+    import threading
+
+    from praxis.credit import read
+
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()  # Nothing listens: connections are refused, as during the restart.
+
+    class Answer(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok": true}')
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    servers: list[http.server.HTTPServer] = []
+    fake = FakeTime()
+
+    def sleep(seconds: float) -> None:
+        fake.sleep(seconds)
+        if len(fake.slept) == 3:  # The router is back after the third wait.
+            server = http.server.HTTPServer(("127.0.0.1", port), Answer)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            servers.append(server)
+
+    episodes: list[tuple[int, float, str]] = []
+    try:
+        result = read(f"http://127.0.0.1:{port}/", timeout=600, sleep=sleep, clock=fake.clock,
+                      retried=lambda n, s, o: episodes.append((n, s, o)))
+    finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+    assert result == {"ok": True}
+    assert [(n, o) for n, _, o in episodes] == [(3, "answered")]
+    assert all(0 <= s <= 8.0 for s in fake.slept)
+
+
+@pytest.mark.parametrize("timeout", [600.0, 10.0])
+def test_a_refusal_outlasting_the_retry_window_is_still_route_unavailable(
+    monkeypatch: pytest.MonkeyPatch, timeout: float,
+) -> None:
+    """Retries stop within `ROUTE_RETRY_WINDOW` and never past the caller's timeout; the refusal
+    then raises exactly as an unretried one did."""
+    import urllib.error
+    import urllib.request
+
+    from praxis.credit import ROUTE_RETRY_WINDOW, read
+    from praxis.process import RouteUnavailable
+
+    attempts: list[object] = []
+
+    class Opener:
+        def open(self, request: urllib.request.Request | str, timeout: float) -> None:
+            attempts.append(request)
+            raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    def build_opener(*handlers: object) -> Opener:
+        return Opener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", build_opener)
+    fake = FakeTime()
+    episodes: list[tuple[int, float, str]] = []
+    with pytest.raises(RouteUnavailable) as raised:
+        read("http://127.0.0.1:1/", timeout=timeout, sleep=fake.sleep, clock=fake.clock,
+             retried=lambda n, s, o: episodes.append((n, s, o)))
+    assert type(raised.value) is RouteUnavailable
+    assert str(raised.value) == "model route unreachable: ConnectionRefusedError"
+    assert len(attempts) > 2 and fake.now < min(ROUTE_RETRY_WINDOW, timeout)
+    assert [(n, o) for n, _, o in episodes] == [(len(attempts) - 1, "refused")]
+
+
+@pytest.mark.parametrize("failure", ["reset", "timeout", "http"])
+def test_a_reset_a_timeout_or_an_http_answer_is_never_retried(
+    monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    """Only a refusal certifies nothing was sent: any other failure may have reached the route."""
+    import io
+    import urllib.error
+    import urllib.request
+    from email.message import Message
+
+    from praxis.credit import read
+    from praxis.process import RouteUnavailable
+
+    errors: dict[str, BaseException] = {
+        "reset": urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer")),
+        "timeout": urllib.error.URLError(TimeoutError("timed out")),
+        "http": urllib.error.HTTPError("http://127.0.0.1:1/", 503, "down", Message(), io.BytesIO(b"")),
+    }
+    attempts: list[object] = []
+
+    class Opener:
+        def open(self, request: urllib.request.Request | str, timeout: float) -> None:
+            attempts.append(request)
+            raise errors[failure]
+
+    def build_opener(*handlers: object) -> Opener:
+        return Opener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", build_opener)
+    fake = FakeTime()
+    with pytest.raises((urllib.error.URLError, OSError, RouteUnavailable)):
+        read("http://127.0.0.1:1/", timeout=600, sleep=fake.sleep, clock=fake.clock)
+    assert len(attempts) == 1 and fake.slept == []

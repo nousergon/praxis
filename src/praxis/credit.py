@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -41,12 +43,61 @@ def loopback(route: dict[str, Any], expected: dict[str, str]) -> str:
     return str(raw_url).rstrip("/")
 
 
-def read(request: urllib.request.Request | str, timeout: float) -> dict[str, Any]:
-    """One bounded JSON object, with no ambient forward proxy, redirects, retry middleware or
-    endpoint fallback. `timeout` bounds the whole call, not each socket read: a socket timeout
+#: How long a refused connection to the model route is retried before the call is the runner's
+#: (`RouteUnavailable`): a router restart refuses connections for about 35 s, and a refusal
+#: certifies that nothing reached it. Bounded below by the caller's own timeout.
+ROUTE_RETRY_WINDOW = 120.0
+#: Capped exponential backoff with full jitter (AWS Architecture Blog, "Exponential Backoff and
+#: Jitter"): the n-th wait is uniform in [0, min(CAP, BASE * 2**n)] seconds.
+ROUTE_RETRY_BASE, ROUTE_RETRY_CAP = 0.5, 8.0
+
+
+class _Refused(RouteUnavailable):
+    """The route refused the connection: no byte of the request was sent, so retrying is safe."""
+
+
+def read(request: urllib.request.Request | str, timeout: float, *,
+         retried: Callable[[int, float, str], None] | None = None,
+         sleep: Callable[[float], None] = time.sleep,
+         clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
+    """One bounded JSON object, with no ambient forward proxy, redirects or endpoint fallback.
+    `timeout` bounds the whole call, retries included, not each socket read: a socket timeout
     restarts on every byte, so a server that drips keep-alive bytes held a call past the draft
-    deadline. The call runs on a daemon thread; one still running at `timeout` is abandoned, with
-    its connection, and raises TimeoutError (its cost is charged at its bound by the caller)."""
+    deadline. Each attempt runs on a daemon thread; one still running when `timeout` is spent is
+    abandoned, with its connection, and raises TimeoutError (its cost is charged at its bound by
+    the caller).
+
+    The one retry: a connection the route refused (`ConnectionRefusedError` at connect, so nothing
+    was sent), with capped, fully jittered exponential backoff, while the next attempt would start
+    within `ROUTE_RETRY_WINDOW` and the caller's `timeout`. A reset, a timeout or any HTTP answer is
+    never retried: the request may have reached the route. Past the window the refusal raises as
+    `RouteUnavailable`. `retried(retries, seconds, outcome)` is called once for an episode that
+    retried, with its outcome `answered`, `refused` or the class of the error that ended it."""
+    started = clock()
+    window = started + min(ROUTE_RETRY_WINDOW, timeout)
+    retries, outcome = 0, "answered"
+    try:
+        while True:
+            try:
+                return _attempt(request, max(0.0, started + timeout - clock()))
+            except _Refused as exc:
+                wait = random.uniform(0, min(ROUTE_RETRY_CAP, ROUTE_RETRY_BASE * 2 ** retries))
+                if clock() + wait >= window:
+                    outcome = "refused"
+                    raise RouteUnavailable(str(exc)) from None
+            sleep(wait)
+            retries += 1
+    except BaseException as exc:
+        if outcome != "refused":
+            outcome = type(exc).__name__
+        raise
+    finally:
+        if retries and retried is not None:
+            retried(retries, clock() - started, outcome)
+
+
+def _attempt(request: urllib.request.Request | str, timeout: float) -> dict[str, Any]:
+    """One `_read`, abandoned at `timeout` (see `read`)."""
     done: list[dict[str, Any] | BaseException] = []
 
     def call() -> None:
@@ -76,6 +127,8 @@ def _read(request: urllib.request.Request | str, timeout: float) -> dict[str, An
         # between the route's resolution and this call. A timeout stays the caller's deadline. Named
         # by the socket error's class alone, never the address.
         cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(cause, ConnectionRefusedError):  # Refused at connect: nothing was sent.
+            raise _Refused(f"model route unreachable: {type(cause).__name__}") from None
         if isinstance(cause, OSError) and not isinstance(cause, TimeoutError):
             raise RouteUnavailable(f"model route unreachable: {type(cause).__name__}") from None
         raise

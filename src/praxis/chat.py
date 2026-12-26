@@ -16,6 +16,8 @@ from decimal import ROUND_CEILING, Decimal
 from http import HTTPStatus
 from typing import Any, TypeGuard
 
+from nousergon_lib.agent_heartbeat import log
+
 from praxis.credit import PaymentRefused, loopback, read
 from praxis.process import RouteUnavailable, provider_unavailable
 from praxis.telemetry import receipt
@@ -334,9 +336,17 @@ class ChatClient:
                     "trace_id": run_id, "span_id": event["call_id"]})
             try:
                 timeout = min(self.timeout, max(1.0, self.deadline - time.monotonic()))
+
+                def retried(retries: int, seconds: float, outcome: str) -> None:
+                    # A route that refused connections (a router restart) and was retried: one
+                    # line per episode, and the count on this call's receipt.
+                    event["route_retries"] = retries
+                    log(run_id, f"{step} route_retry", f"{outcome} after {retries} retries {seconds:.1f}s",
+                        self.source)
                 try:
                     result = read(urllib.request.Request(
-                        self.route["url"], method="POST", data=data, headers=headers), timeout)
+                        self.route["url"], method="POST", data=data, headers=headers), timeout,
+                        retried=retried)
                 except urllib.error.HTTPError as exc:
                     if credit_spent(exc):
                         raise PaymentRefused(f"HTTP {exc.code}: the provider refused the call for payment, "

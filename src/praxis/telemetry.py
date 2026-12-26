@@ -132,7 +132,9 @@ def record_call(ledger: Ledger, event: dict[str, Any]) -> None:
                       "granularity": event.get("granularity", "physical-request"),
                       "step": event.get("step"), "turns": event.get("turns"),
                       "max_turn_output_tokens": event.get("max_turn_output_tokens"),
-                      "route": {"fallback_used": False},
+                      "route": {"fallback_used": False,
+                                # Connections the route refused and were retried (`credit.read`).
+                                "refused_retries": event.get("route_retries", 0)},
                       "cost": {"usd_estimate": event.get("cost_usd"),
                                "basis": "custodial policy times reported usage",
                                # The request's admitted bound, written before the call: what an
