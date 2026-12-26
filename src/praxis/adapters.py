@@ -43,6 +43,7 @@ from praxis.brief import (
     NO_CHANGE,
     PROPOSAL,
     PROPOSAL_REVIEW,
+    REASK,
     REJECTED,
     REVIEW_DIFF_BYTES,
     RUBRIC,
@@ -55,6 +56,7 @@ from praxis.brief import (
     UNTOUCHED_REVIEW,
     acceptance_brief,
     bullets,
+    change_refusal,
     cli_note,
     cli_result,
     drafter_answer,
@@ -70,6 +72,7 @@ from praxis.brief import (
     no_change_line,
     proposal,
     ran,
+    reask_answer,
     red_detail,
     rejected_brief,
     untouched,
@@ -790,7 +793,8 @@ class GitAdapters(AdapterProcess):
                 why = draft(client, tree, payload, prompt, checks=checks,
                             has_changes=lambda: bool(self.changed_paths(tree, base)),
                             deadline=lambda: self.deadline, answer=said,
-                            missing_reason=missing_draft_reason, times=self.times,
+                            missing_reason=missing_draft_reason,
+                            answer_refusal=None if job else reask_answer, times=self.times,
                             call_backstop=int(self.config.get("draft_call_backstop", CALL_BACKSTOP)))
                 answer = said[-1] if said else ""
         except (subprocess.TimeoutExpired, TimeoutError, URLError) as exc:
@@ -861,8 +865,7 @@ class GitAdapters(AdapterProcess):
             elif isinstance(change, ChangeAnswer):
                 rubric = change.model_dump()["rubric"]
             else:
-                why = f"{RUBRIC_INCOMPLETE}: " + (change if isinstance(change, str) else
-                                                   f"a {change.action} answer for a draft that changed files")
+                why = f"{RUBRIC_INCOMPLETE}: " + change_refusal(answer)
         if not why and self.commit_draft(tree, base, payload, route) == base:
             why = "draft produced no commit"
         refused: dict[str, GateReasonCode] = {}
@@ -1027,15 +1030,21 @@ class GitAdapters(AdapterProcess):
                   tests: bool = False) -> str:
         """Return a CLI drafter's last output after up to `SEND_BACKS` retries on a red gate.
         A listed file left unchanged with no stated reason is sent back with the gate's red, like
-        it, since the drafter can finish it; any other surface refusal ends the session.
-        A timed-out session exits the draft before its changes can reach the gate."""
-        output, unfinished = "", ""
+        it, since the drafter can finish it; any other surface refusal ends the session. A change
+        whose final answer is refused (`change_refusal`) is sent back with its refusal (`REASK`),
+        once, within the same sessions. A timed-out session exits the draft before its changes can
+        reach the gate."""
+        output, unfinished, refused, reasked = "", "", "", False
         for attempt in range(SEND_BACKS + 1):
             red = "\n".join(part for part in (unfinished, checks()) if part) if attempt else ""
             started = time.monotonic()
-            if attempt and (not red or started >= self.deadline):
+            if attempt and (not (red or refused) or started >= self.deadline):
                 break
-            told = prompt + (SEND_BACK + red[-RED_CHARS:] if red else "")
+            told = (prompt + (SEND_BACK + red[-RED_CHARS:] if red else "")
+                    + (REASK + refused if refused else ""))
+            if refused:
+                reasked = True
+                self.times.answer_reasks += 1
             output, _ = self.native_call(name, tree, told, payload, "draft", timeout=self.remaining())
             finished = time.monotonic()
             if finished >= self.deadline:
@@ -1043,6 +1052,7 @@ class GitAdapters(AdapterProcess):
             answer = final_answer(output, self.models[name]["output"])
             why = self.surface(tree, base, files, unpushable, answer, tests)
             unfinished = why if why.startswith("untouched_files") else ""
+            refused = "" if why or reasked or payload.get("job") else change_refusal(answer)
             if self.remaining() < finished - started or (why and not unfinished):
                 break
         return output

@@ -142,6 +142,13 @@ CLI_GATE = ("You have no shell and need none: after you finish, the runner runs 
 SEND_BACK = ("\nYour previous session's changes are in this worktree, and the runner's landing gate is "
              "red on them. Fix the draft so the gate passes; every rule above still applies. The red "
              "gate output:\n")
+#: A draft that changed files and whose final answer is not its change answer (`change_refusal`) is
+#: told the refusal and asked once more: in the same tool-loop conversation, or a CLI's send back
+#: (`GitAdapters.send_back`), within its SEND_BACKS sessions and the step's deadline. The answer is
+#: still parsed only whole, so a second refused answer ends `rubric_incomplete` with its refusal.
+REASK = ("\nThe runner refused your final answer, so your changes cannot land on it. Your whole final "
+         "answer must be the one JSON object described above, with nothing before or after it: no "
+         "sentence, no Markdown code fence. The refusal:\n")
 #: An item back in the shared ready queue after a counted failure: its next drafter, a model other
 #: than the last one, starts in a fresh worktree from the base, briefed first with each earlier
 #: failure's reason code and evidence (`reasons.REASONS`), cut to FAILURE_CHARS; for a public-only
@@ -515,6 +522,19 @@ def drafter_answer(answer: str) -> ChangeAnswer | DoneClaim | Proposal | str:
         return DRAFTER_ANSWER.validate_json(answer)
     except ValidationError as error:
         return "the answer is not one change, done claim or proposal: " + refusal(error)
+
+
+def change_refusal(answer: str) -> str:
+    """Pure. Why a draft that changed files has no change answer (`records.ChangeAnswer`) in its final
+    answer, or "": the `rubric_incomplete` evidence."""
+    change = drafter_answer(answer)
+    return ("" if isinstance(change, ChangeAnswer) else change if isinstance(change, str) else
+            f"a {change.action} answer for a draft that changed files")
+
+
+def reask_answer(answer: str) -> str:
+    """The follow-up a refused change answer gets once (`REASK`), or "" when it is one."""
+    return REASK.lstrip("\n") + refused if (refused := change_refusal(answer)) else ""
 
 
 def missing_draft_reason(answer: str) -> str:

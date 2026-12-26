@@ -1,10 +1,11 @@
 """Typed records: the published schemas are generated from them, and each refusal names its field."""
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import replace
 from functools import cache
 from importlib.resources import files
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -414,7 +415,7 @@ def test_every_host_config_key_is_classified() -> None:
     either reloadable or restart-only, so a new key fails here until it chooses."""
     from typing import get_type_hints
 
-    from praxis.records import APPLY, HostConfigSpec
+    from praxis.records import ANY_KEY, APPLY, MODEL_ROW, HostConfigSpec
 
     hints = get_type_hints(HostConfigSpec)
     assert set(APPLY) == set(hints)
@@ -423,7 +424,66 @@ def test_every_host_config_key_is_classified() -> None:
             assert how in {"reload", "restart"}, key
         else:
             assert set(how) == set(get_type_hints(hints[key])), key
-            assert set(how.values()) <= {"reload", "restart"}, key
+            for name, inner in how.items():
+                assert (key, name) == ("runner", "models") or inner in {"reload", "restart"}, name
+    assert cast(Mapping[str, object], APPLY["runner"])["models"] == {ANY_KEY: MODEL_ROW}
+    assert set(MODEL_ROW.values()) <= {"reload", "restart"}
+
+
+def test_a_model_row_field_no_class_names_is_refused() -> None:
+    """`models.check` takes no field `MODEL_ROW` does not classify, so every field a row may carry is
+    reloadable or restart-only: a new row field fails here until it chooses."""
+    from praxis.models import check
+    from praxis.records import MODEL_ROW
+
+    row = {"family": "f", "transport": "cli", "meter": "pace", "visibility": ["public"],
+           "review_argv": ["m"]}
+    assert set(check("m", row)) <= MODEL_ROW.keys()
+    with pytest.raises(ValueError, match="invalid or incomplete row"):
+        check("m", {**row, "unclassified": 1})
+
+
+ROWS = {"chat": {"family": "f", "transport": "chat", "meter": "spend", "visibility": ["public"],
+                 "target": "t", "provider": "p", "max_tokens": 4096},
+        "cli": {"family": "g", "transport": "cli", "meter": "pace", "visibility": ["public"],
+                "draft_argv": ["a"], "review_argv": ["a"]}}
+
+
+def test_a_thinking_change_on_one_model_row_reloads_in_place() -> None:
+    """2026-12-26: adding `thinking: low` to one chat row restarted the service, stopping drafting
+    for minutes, because every `runner.models` change was restart-only. A row's thinking level is
+    read when its call is made, so the change is reloadable and named down to the field."""
+    from praxis.records import config_changes
+
+    old = {"runner": {"models": ROWS}}
+    new = {"runner": {"models": {**ROWS, "chat": {**ROWS["chat"], "thinking": "low"}}}}
+    assert config_changes(old, new) == (["runner.models.chat.thinking"], [])
+
+
+@pytest.mark.parametrize(("row", "field", "value"), [
+    ("cli", "draft_argv", ["b"]), ("cli", "transport", "credit"), ("chat", "target", "u"),
+    ("chat", "provider", "q"), ("cli", "router_key_env", {"K": "k"}), ("cli", "prompt", "arg"),
+    ("cli", "unclassified", 1)])
+def test_a_command_route_or_credential_change_on_a_model_row_restarts(
+        row: str, field: str, value: object) -> None:
+    """What chooses a row's command, route or credential, or a field no class names, stays
+    restart-only beside a reloadable change in the same row."""
+    from praxis.records import config_changes
+
+    old = {"runner": {"models": ROWS}}
+    new = {"runner": {"models": {**ROWS, row: {**ROWS[row], field: value, "decline": ["x"]}}}}
+    assert config_changes(old, new) == ([f"runner.models.{row}.decline"], [f"runner.models.{row}.{field}"])
+
+
+def test_a_model_row_added_or_removed_restarts() -> None:
+    """A new or removed row brings or takes its transport, so it is restart-only."""
+    from praxis.records import config_changes
+
+    fewer = {"runner": {"models": {"chat": ROWS["chat"]}}}
+    _, restart = config_changes(fewer, {"runner": {"models": ROWS}})
+    assert "runner.models.cli.transport" in restart
+    _, restart = config_changes({"runner": {"models": ROWS}}, fewer)
+    assert "runner.models.cli.transport" in restart
 
 
 def test_a_change_to_a_key_no_class_names_is_restart_only() -> None:

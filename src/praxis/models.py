@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from praxis.guards import is_list
 from praxis.process import CommandFailed, refusal_name
-from praxis.records import LANE_SCOPE, MARK, LaneScope, aware
+from praxis.records import LANE_SCOPE, MARK, MODEL_ROW, LaneScope, aware
 
 if TYPE_CHECKING:
     from praxis.run import Runner
@@ -207,8 +207,9 @@ def check(name: str, spec: object, scope: LaneScope | None = None) -> dict[str, 
         "thinking" in spec and (transport != "chat" or not isinstance(thinking, str)
                                 or not THINKING_LEVEL.fullmatch(thinking)),
         "router_key_env" in spec and (transport != "cli" or not _key_names(spec["router_key_env"])),
-        # Replaced by `thinking`; a row still naming it would otherwise run with its cap dropped.
-        "reasoning_effort" in spec,
+        # A field `records.MODEL_ROW` does not classify: a reload could not say how a worker takes
+        # it, and a replaced one (`reasoning_effort`, now `thinking`) would run with its cap dropped.
+        not set(spec) <= MODEL_ROW.keys(),
         meter == "spend" and "daily_usd" in spec and (not isinstance(daily, (int, float))
                                                       or type(daily) not in (int, float) or daily <= 0),
         meter == "prepaid" and transport != "chat",  # Only a chat call reads a refusal for payment.

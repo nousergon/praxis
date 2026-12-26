@@ -1232,6 +1232,85 @@ def test_draft_failed_the_drafter_gave_no_reason_is_asked_once_for_its_no_change
                       "draft made no changes: the drafter gave no reason")
 
 
+#: A change answer led by a sentence and wrapped in a fence: the measured refused shape (2026-12-26).
+PROSE_ANSWER = "The change is done. Here is my answer:\n```json\n" + CHANGED + "\n```"
+NOT_JSON = ("rubric_incomplete: the answer is not one change, done claim or proposal: Invalid JSON: "
+            "expected value at line 1 column 1")
+
+
+def _credit_draft(adapter: GitAdapters, monkeypatch: pytest.MonkeyPatch, answers: list[str],
+                  seen: list[list[dict[str, Any]]]) -> dict[str, Any]:
+    monkeypatch.setattr(adapter, "gate", _no_gate)
+    credit_model(adapter, monkeypatch, [WRITE] + [
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": text}]} for text in answers], seen)
+    p = payload()
+    p.update(lane="claude-api", run_id="test-run")
+    p["specification"]["complexity"] = "mid"
+    return adapter.invoke("draft", p)
+
+
+def _draft_step(capsys: pytest.CaptureFixture[str]) -> str:
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    [step] = [line for line in lines if line["step"] == "draft_step"]
+    return step["outcome"]
+
+
+def test_a_final_answer_that_is_not_json_is_asked_again_once(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """2026-12-26: two drafts on two families (one after 21 turns of work) changed files, passed the
+    gate and ended `rubric_incomplete` because the answer opened with a sentence or a fence. The
+    refusal goes back to the same conversation once, and the corrected answer lands the draft."""
+    from praxis.adapters import REASK
+    adapter, _, remote = repository
+    seen: list[list[dict[str, Any]]] = []
+    result = _credit_draft(adapter, monkeypatch, [PROSE_ANSWER, CHANGED], seen)
+    assert "reason" not in result and result["rubric"] == json.loads(CHANGED)["rubric"]
+    assert git(remote, "rev-parse", result["branch"]) == result["head"]
+    assert len(seen) == 3
+    told = seen[2][-1]
+    assert told["role"] == "user" and told["content"] == (
+        REASK.lstrip("\n") + NOT_JSON.removeprefix("rubric_incomplete: "))
+    assert " answer_reasks=1 " in _draft_step(capsys)
+
+
+def test_a_second_final_answer_that_is_not_json_still_fails_rubric_incomplete(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The re-ask loosens nothing: the second answer is parsed whole like the first, a refused one
+    ends `rubric_incomplete` with the same refusal, nothing is pushed, and no third answer is asked."""
+    adapter, _, remote = repository
+    seen: list[list[dict[str, Any]]] = []
+    result = _credit_draft(adapter, monkeypatch, [PROSE_ANSWER, PROSE_ANSWER], seen)
+    assert (result["pushed"], result["reason"]) == (False, NOT_JSON)
+    assert len(seen) == 3 and git(remote, "branch", "--list", "praxis/*") == ""
+    assert " answer_reasks=1 " in _draft_step(capsys)
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_a_cli_final_answer_that_is_not_json_is_sent_back_once(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, fixed: bool,
+) -> None:
+    """The CLI lane's form of the same re-ask: a new session in the same worktree is told the
+    refusal (`REASK`), once; a second refused answer still ends `rubric_incomplete`."""
+    adapter, _, remote = repository
+    good = event_rows(CHANGED) if fixed else event_rows(PROSE_ANSWER)
+    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+        "import json, sys; from pathlib import Path; prompt = sys.stdin.read(); "
+        "calls = Path('../calls'); calls.write_text(calls.read_text() + 'x' if calls.exists() else 'x'); "
+        "Path('example.txt').write_text('after\\n'); "
+        f"rows = {good!r} if 'refused your final answer' in prompt else {event_rows(PROSE_ANSWER)!r}; "
+        "[print(json.dumps(r)) for r in rows]"]
+    monkeypatch.setattr(adapter, "gate", _no_gate)
+    result = adapter.invoke("draft", payload())
+    assert (Path(adapter.config["worktrees"]) / "calls").read_text() == "xx"
+    assert adapter.times.answer_reasks == 1
+    if fixed:
+        assert "reason" not in result and git(remote, "rev-parse", result["branch"]) == result["head"]
+    else:
+        assert (result["pushed"], result["reason"]) == (False, NOT_JSON)
+
+
 def _assert_no_change_prompts_after_tools(
     repository: Repository, monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]],
 ) -> None:

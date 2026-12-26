@@ -67,6 +67,9 @@ class StepTimes:
     compaction: float = 0.0
     close: float = 0.0
     wall: float = 0.0
+    #: Final answers refused by their contract and asked again (`draft`'s ``answer_refusal``, the
+    #: CLI send back): at most one a step.
+    answer_reasks: int = 0
     #: The backstop that stopped the draft (`CALL_BACKSTOP`, `REPEAT_BACKSTOP`), if one did.
     backstop: str = "none"
 
@@ -95,7 +98,7 @@ class StepTimes:
                  *(f"{name}_s={seconds:.0f}" for name, seconds in sorted(self.tools.items())),
                  f"compact_s={self.compaction:.0f}", f"close_s={self.close:.0f}",
                  f"unaccounted_s={self.unaccounted():.0f}", f"wall_s={self.wall:.0f}",
-                 f"backstop={self.backstop}"]
+                 f"answer_reasks={self.answer_reasks}", f"backstop={self.backstop}"]
         return " ".join(parts)
 
 
@@ -280,6 +283,7 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
           deadline: float | Callable[[], float],
           answer: list[str] | None = None,
           missing_reason: Callable[[str], str] | None = None,
+          answer_refusal: Callable[[str], str] | None = None,
           times: StepTimes | None = None, call_backstop: int = CALL_BACKSTOP) -> str:
     """Run the tool loop on ``task``, the same prompt every drafter gets (edit surface, landing
     gate, specification). Returns "" when the model finished with the landing gate green, or why
@@ -300,7 +304,12 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
     and loop check's by name, and compaction's; the gate's run and wait are the caller's, who owns ``checks``.
     ``has_changes`` checks the worktree against the base. ``answer`` collects each finish's text.
     When the worktree matches the base, ``missing_reason`` returns "" for a finish that gives a
-    reason, or the follow-up prompt to send once."""
+    reason, or the follow-up prompt to send once. When it differs and the landing gate is green,
+    ``answer_refusal`` returns "" for a finish whose text is the answer its contract requires, or
+    the follow-up prompt naming the refusal, sent once (`StepTimes.answer_reasks`): the standard
+    validate-then-re-ask, so finished work is not lost to its answer's format (2026-12-26: two drafts
+    on two families, one after 21 turns, ended `rubric_incomplete` on an answer led by prose or a
+    fence). A second refused answer ends the loop like any finish; its caller refuses it."""
     if big := over_cap(tree, payload["specification"].get("files") or []):
         return f"declared file over the tool loop's {FILE_CAP_BYTES} B file cap: {big}"
     # Review findings that require tests widen the write surface to test files (`review_findings.editable`).
@@ -308,7 +317,7 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
     messages: list[dict[str, Any]] = [{"role": "user", "content":
         "Work only through read_file, edit_file, write_file, delete_file and run_checks. "
         "Read repository instructions, run checks after edits, and finish with a short result.\n" + task}]
-    red, asked = "", False
+    red, asked, reasked = "", False, False
     last, repeats = "", 0
     ends = deadline if callable(deadline) else lambda: deadline
     spent = times if times is not None else StepTimes()
@@ -361,7 +370,13 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
                 continue
             red = checks()
             if not red:
-                return ""
+                refused = "" if reasked or answer_refusal is None else answer_refusal(said)
+                if not refused:
+                    return ""
+                reasked = True
+                spent.answer_reasks += 1
+                messages += [{"role": "assistant", "content": content}, {"role": "user", "content": refused}]
+                continue
             messages += [{"role": "assistant", "content": content}, {"role": "user", "content": RED + red}]
             continue
         if result["stop_reason"] != "tool_use" or not calls:

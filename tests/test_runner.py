@@ -13,7 +13,7 @@ from test_runner_ledger import ledger as ledger
 
 from praxis import issue_spec, metrics
 from praxis.ledger import Ledger
-from praxis.ledger_base import RequeueOutcome
+from praxis.ledger_base import LostLease, RequeueOutcome
 from praxis.models import table
 from praxis.reasons import code
 from praxis.records import (
@@ -1578,7 +1578,7 @@ def _last_record(tmp_path: Path, run_id: str) -> dict[str, Any]:
     return max(records, key=lambda r: r["at"])
 
 
-@pytest.mark.parametrize("ended_by", ["recover", "release_orphans", "unclaim"])
+@pytest.mark.parametrize("ended_by", ["recover", "release_orphans", "unclaim", "retire"])
 def test_a_run_the_ledger_ends_without_finishing_leaves_an_ending_record(
     ledger: Ledger, tmp_path: Path, ended_by: str,
 ) -> None:
@@ -1602,18 +1602,88 @@ def test_a_run_the_ledger_ends_without_finishing_leaves_an_ending_record(
         ledger.execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
     elif ended_by == "unclaim":
         ledger.unclaim(claim, reason="credit closed before a call was sent")
-    if ended_by == "unclaim":
+    elif ended_by == "retire":  # its issue withdrawn at the claim (closed, unlabelled)
+        ledger.retire(claim, "issue_not_ready", "the issue is closed")
+    if ended_by in ("unclaim", "retire"):
         assert run.publish_ends() == 1  # the runner's own terminal step never followed
     else:
         run.once()  # the next pass of any slot
     rec = _last_record(tmp_path, claim.token)
-    outcome = {"recover": "needs_fix", "release_orphans": "released", "unclaim": "released"}[ended_by]
+    outcome = {"recover": "needs_fix", "release_orphans": "released", "unclaim": "released",
+               "retire": "withdrawn"}[ended_by]
     assert (rec["status"], rec["step"], rec["issue_ref"]) == ("ended", outcome, "example/project#1")
     assert rec["started_at"] <= rec["at"]
     assert run.publish_ends() == 0  # published once
     ledger.execute(metrics.SCHEMA)
     found, _ = metrics.facts(ledger, datetime.now(UTC), {}, {})
     assert found["run_ends_unpublished"] == 0
+    assert found["runs_unended"] == 0  # every path ended its own run
+
+
+def test_a_run_whose_lease_expired_is_recorded_as_ended(ledger: Ledger, tmp_path: Path) -> None:
+    """A slot still working after its lease expired wrote one more step: the run row went back to
+    open and its heartbeat back to 'working', after lease expiry had ended it and published the end,
+    so the console showed the run as working (then not responding) once the slot was gone. A run
+    the ledger ended takes no further step, so its ending stays its last record."""
+    ledger.admit(issue())
+    claim = ledger.claim(8460, item="example/project#1")
+    assert claim is not None
+    run = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, heartbeat=f"file://{tmp_path}/",
+                 admission=READY)
+    run.beat(claim, "draft", "working")
+    ledger.execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
+    assert ledger.recover() == 1
+    assert run.publish_ends() == 1
+    with pytest.raises(LostLease):
+        run.call(claim, "review", {})  # the late step of the slot that lost its lease
+    rec = _last_record(tmp_path, claim.token)
+    assert (rec["status"], rec["step"]) == ("ended", "needs_fix")
+    [row] = ledger.execute("SELECT ended_at IS NOT NULL ended, outcome FROM praxis.runs")
+    assert row == {"ended": True, "outcome": "needs_fix"}
+
+
+def test_a_run_whose_worker_died_is_recorded_as_ended(ledger: Ledger, tmp_path: Path) -> None:
+    """A claim the ledger took back by a path that ended no run, its worker gone, left the run open
+    and its last record 'working' for good: no lease expiry or orphan release finds a claim the
+    ledger no longer holds. The next pass ends it as released (`run_unended`), publishes its ending
+    record and counts it, and `praxis-runs-unended` pages naming it."""
+    from praxis.records import default_conditions
+    ledger.execute(metrics.SCHEMA)
+    ledger.admit(issue())
+    claim = ledger.claim(8460, item="example/project#1")
+    assert claim is not None
+    run = Runner(ledger, Adapters(), lease_seconds=60, models=MODELS, heartbeat=f"file://{tmp_path}/",
+                 admission=READY)
+    run.beat(claim, "draft", "working")
+    ledger.execute("""UPDATE praxis.issue_ledger SET stage='ready',holder='',claim_token='',
+        lease_until=NULL""")  # a path that took the claim back and wrote no ending
+    assert ledger.end_unheld_runs() == ["example/project#1"]
+    assert ledger.end_unheld_runs() == []
+    run.publish_ends()
+    rec = _last_record(tmp_path, claim.token)
+    assert (rec["status"], rec["step"]) == ("ended", "released")
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["runs_unended"] == 1
+    assert detail["runs_unended"] == "example/project#1 (ended by the pass)."
+    conditions = {"praxis-runs-unended": default_conditions()["praxis-runs-unended"]}
+    [alert] = metrics.evaluate(conditions, found, detail, "https://console.example/page/metrics")
+    assert detail["runs_unended"] in alert["message"]
+
+
+def test_unended_runs_are_counted(ledger: Ledger) -> None:
+    """A run whose claim the ledger no longer holds, open over an hour with no pass to end it, is
+    counted: else a stopped pass hides every run it would have ended. A run under a live claim,
+    however old, is working and is not counted."""
+    ledger.execute(metrics.SCHEMA)
+    for number in (1, 2):
+        ledger.admit(issue(number))
+        assert ledger.claim(8460, item=f"example/project#{number}") is not None
+    ledger.execute("UPDATE praxis.runs SET last_seen=now()-interval '2 hours'")
+    ledger.execute("""UPDATE praxis.issue_ledger SET stage='ready',holder='',claim_token='',lease_until=NULL
+        WHERE issue=1""")
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {})
+    assert found["runs_unended"] == 1
+    assert detail["runs_unended"] == "example/project#1 (open)."
 
 
 def test_a_merge_settled_after_its_run_ended_publishes_the_landed_outcome(
