@@ -12,7 +12,7 @@ import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from functools import cache
 from graphlib import CycleError, TopologicalSorter
 from importlib.resources import files
@@ -27,7 +27,6 @@ from nousergon_lib.pr_rubric import PASSES as RUBRIC_STATUSES
 from nousergon_lib.pr_rubric import check_rubric
 from pydantic import (
     AfterValidator,
-    AwareDatetime,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -1166,8 +1165,8 @@ class AlertKey(TypedDict):
 
 @with_config(CLOSED)
 class AlertIntakeSpec(TypedDict):
-    """The alert intake pass (`alerts.run_alert_intake`): the alert log, the published observability
-    registry it resolves senders against, and how condition issues are labelled on the tracker."""
+    """The removed alert intake's inputs: the alert log, the published observability registry, and
+    how condition issues were labelled on the tracker. No step reads them; a host drops the block."""
     #: The durable alert log prefix (`dt=YYYY-MM-DD/` partitions of `nousergon.alert.v1` records).
     log: S3Url
     #: The published registry prefix: one YAML row per component.
@@ -2036,35 +2035,6 @@ def json_sequence(text: str, record: TypeAdapter[Record]) -> tuple[list[Record],
         except ValidationError:
             rejected += 1
     return out, rejected
-
-
-class AlertDetail(BaseModel):
-    """An alert record's detail: open, but its own time, when present, is a zoned instant."""
-    model_config = ConfigDict(extra="allow", frozen=True)
-    occurred_at: AwareDatetime | None = None
-
-
-class AlertRecord(BaseModel):
-    """One stored alert record (`alerts.read_window`): a detail object and a zoned time, its own
-    `detail.occurred_at` or else the record's `time`. A record without both is refused, never kept
-    as evidence without a time or dropped silently."""
-    model_config = ConfigDict(extra="allow", frozen=True)
-    id: str = ""
-    time: AwareDatetime | None = None
-    detail: AlertDetail
-
-    @model_validator(mode="after")
-    def _timed(self) -> AlertRecord:
-        if self.detail.occurred_at is None and self.time is None:
-            raise ValueError("alert record has no zoned time")
-        return self
-
-    @property
-    def when(self) -> datetime:
-        return cast(datetime, self.detail.occurred_at or self.time).astimezone(UTC)
-
-
-ALERT_RECORD = TypeAdapter(AlertRecord)
 
 
 def refusal(error: ValidationError) -> str:

@@ -53,7 +53,6 @@ from nousergon_lib.yaml_strict import safe_load_unique
 import praxis
 from praxis import (
     adapters,
-    alerts,
     deploy,
     github,
     intake,
@@ -151,8 +150,6 @@ GITHUB_CALLS_PER_HOUR = 1000
 #: labelled issue is taken within about two minutes, and the ledger database is never woken to learn
 #: that nothing did.
 QUIET_CHECK_SECONDS = 120
-#: The tick steps that make no ledger call, run on the idle tick while the ledger rests.
-RESTING_STEPS = frozenset({"alert_intake"})
 #: GitHub calls one pass makes beyond those per route: the ready listing (one page per 100 issues).
 PASS_CALLS = 1
 #: GitHub calls one read of a pending pull request makes at most (`adapters.GitAdapters.state`): the
@@ -345,23 +342,6 @@ def budget_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, 
     return meters(config)
 
 
-def alert_intake_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
-    """File, update and close one tracker issue per alerting condition from the configured log."""
-    spec = config.get("signals", {}).get("alerts")
-    if spec is None:
-        return {"status": "not configured"}
-    moment = cast(Tick, args.tick)
-    routable = frozenset(repo.split("/")[1] for repo in records.drafted(config["routes"]))
-
-    def emit(run: str, name: str, outcome: str, /, **_fields: object) -> None:
-        log(run, name, outcome, "praxis-serve")
-
-    where = records.alert_tracker(config)
-    tracker = github.IssueTracker(tracker_transport(config, where), where, spec["label"])
-    return alerts.intake(spec, store=S3(config["region"]), tracker=tracker, routable=routable,
-                         emit=emit, now=moment.now)
-
-
 def policy_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
     return authorize(config, json.load(sys.stdin))
 
@@ -459,7 +439,6 @@ STEPS: dict[str, Step] = {
                           ("--declared", "one check the issue declares, run when it is static; repeatable"))),
     "budget": Step("budget_command", "host", budget_step,
                    help="every budget meter the runner reads (the budget adapter's hook)"),
-    "alert_intake": Step("alert_intake", "tick", alert_intake_step),
     "policy": Step("policy_command", "host", policy_step, help="authorize one exact head (stdin)"),
     "queue": Step("landing_command", "route", queue_step,
                   help="land a queue route's pull request, or read its state (stdin)"),
@@ -658,7 +637,7 @@ def token(config: HostConfigSpec, mode: str, repo: str) -> str:
 
 
 def tracker_transport(config: HostConfigSpec, repo: str | None = None) -> github.Transport:
-    """A tracker-mode transport for the host's tracker, or for `repo` (the alert intake's own)."""
+    """A tracker-mode transport for the host's tracker, or for `repo` (the review list's own)."""
     return github.http_transport(token(config, TRACKER_MODE, repo or config["tracker"]),
                                  api=config.get("github_api", github.API))
 
@@ -1669,7 +1648,7 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                         report = tick(config, document, processes, lanes, steps=full, watch=watch,
                                       every=full and not woke,
                                       resting=None if not resting else
-                                      RESTING_STEPS | {"metrics"} if day != measured_day else RESTING_STEPS)
+                                      {"metrics"} if day != measured_day else frozenset())
                     if full:
                         measured_day = day
                     outcome = (f"quiet since {watch.since:.0f}: ready listing and waiting pull requests"
