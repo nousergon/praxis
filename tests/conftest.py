@@ -10,7 +10,7 @@ import pytest
 from _pytest.skipping import evaluate_skip_marks, evaluate_xfail_marks
 
 from praxis import metrics
-from praxis.ledger import ReasonCode
+from praxis.reasons import ReasonCode
 
 REASON_TESTS = pytest.StashKey[dict[str, set[str]]]()
 

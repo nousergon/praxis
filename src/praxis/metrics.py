@@ -28,34 +28,30 @@ from nousergon_lib import fleet_check_result
 from praxis import history
 from praxis.budget import Meter, dollar_meter_current, own_calls_since, unpriced_call_usd
 from praxis.github import UNAPPROVED_MERGE
-from praxis.ledger import (
+from praxis.ledger import Ledger
+from praxis.ledger_spend import OWN_CALLS, own_calls_params
+from praxis.ledger_sql import ANNOUNCED_ROW, IN_FLIGHT, OF_TRACKER, REQUEST_WAITING
+from praxis.process import exception_name
+from praxis.reasons import (
     AGENT_JOB_FAILED,
     ANNOUNCED,
-    ANNOUNCED_ROW,
     BASE_CHECKS_RED,
     ENGINE,
     FILES_BUSY,
     HOLD_UNCONFIRMED,
-    IN_FLIGHT,
     ISSUE_STOPS,
     MERGE_STATE_PARKS,
-    OF_TRACKER,
-    OWN_CALLS,
     PERSON_PARKS,
     PROPOSAL_REFUSED,
     REASONS,
-    REQUEST_WAITING,
     SPEND_LINE_STOPPED,
     SPEND_SHARE_WAIT,
     STOP_NOTICE_WINDOW,
     WITHDRAWN,
-    Ledger,
     code,
-    own_calls_params,
-    review_text,
 )
-from praxis.process import exception_name
 from praxis.records import COMPARISONS, METRICS, AlertCondition, MetricsSpec
+from praxis.review_findings import review_text
 from praxis.sweep_day import run_headline
 
 Row = dict[str, Any]
@@ -159,7 +155,7 @@ QUERIES = {
         count(*) n FROM praxis.runs WHERE kind='issue' AND source LIKE 'praxis-%%'
         AND ended_at>=%s AND ended_at<%s
         AND (outcome='budget_stop' OR (outcome='needs_fix' AND reason ~ %s)) GROUP BY 1""",
-    #: Pull requests settled `ledger.BASE_CHECKS_RED` in the window, by target repository (the code
+    #: Pull requests settled `reasons.BASE_CHECKS_RED` in the window, by target repository (the code
     #: repository whose base is red, not the tracker key `runs.repo` holds), with the newest reason,
     #: which names the red checks: each failed outside the change, so the item went back uncounted (its
     #: repeat counted). Read from the runs, since the item leaves needs_fix at once and `needs_fix_24h`
@@ -222,7 +218,7 @@ QUERIES = {
         AND ended_at<now()-interval '1 hour' AND end_published_at IS NULL ORDER BY ended_at""",
     #: The configured tracker's queue now: items ready to claim (intake admits only an item some
     #: lane may draft; a busy-file hold or a route backoff is transient, so not subtracted) and items
-    #: in flight (`ledger.IN_FLIGHT`).
+    #: in flight (`ledger_sql.IN_FLIGHT`).
     "queue": """SELECT count(*) FILTER (WHERE stage='ready' AND holder='' AND lease_until IS NULL) ready,
         count(*) FILTER (WHERE """ + IN_FLIGHT.format(o="o") + """) in_flight
         FROM praxis.issue_ledger o WHERE engine=%s AND """ + OF_TRACKER,
@@ -257,7 +253,7 @@ QUERIES = {
             AND history->-1->>'reason_code'=ANY(%s))
         ORDER BY at DESC NULLS LAST, item LIMIT %s""",
     #: The newest finished items (landed, found done, refiled, or stopped with no retry left
-    #: (`ledger.ISSUE_STOPS`)): how many landed, and how many landed at the first attempt (one claim,
+    #: (`reasons.ISSUE_STOPS`)): how many landed, and how many landed at the first attempt (one claim,
     #: one draft, never at needs_fix).
     "success": """SELECT count(*) finished, count(*) FILTER (WHERE stage IN ('landed','found_done')) landed,
         count(*) FILTER (WHERE stage IN ('landed','found_done') AND claims=1 AND drafts<=1 AND fixes=0)
@@ -654,7 +650,7 @@ def budget_used(meters: Mapping[str, Meter], own: Callable[[str, datetime, datet
                 now: datetime) -> tuple[dict[str, float], dict[str, str]]:
     """Percent of each known meter used: a pace meter's reading, or a dollar line's reading plus this
     engine's own calls its reading does not yet count (`budget.own_calls_since`), each at its cost
-    or the bound its receipt recorded (`own`, `ledger.OWN_CALLS`), as admission counts them. A call
+    or the bound its receipt recorded (`own`, `ledger_spend.OWN_CALLS`), as admission counts them. A call
     with neither counts at the meter's unpriced-call figure (`budget.unpriced_call_usd`, passed to
     `own`), as admission counts it, so a receipt whose step was killed before it recorded an end or
     bound never blinds its meter for the month (2026-12-24: `praxis-all-lanes-spent` read unmeasured
@@ -1073,7 +1069,7 @@ def page_record(ledger: Ledger, spec: MetricsSpec, now: datetime, found: Mapping
              "basis": "budget meter"} for name, pct in sorted(used.items())]
     out += [{"key": f"family:{name}", "table": "family", "family": name, **r}
             for name, r in sorted(cast(dict[str, Row], found["families"]).items())]
-    # A refused review's findings ride its run row (`ledger.review_text`), so the reason a review
+    # A refused review's findings ride its run row (`review_findings.review_text`), so the reason a review
     # stopped an item is on the console, not only its refused head.
     out += [{"key": f"run:{r['run_id']}", "table": "run",
              **{k: cell(v) for k, v in r.items() if k != "review_failure"},

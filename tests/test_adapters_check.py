@@ -676,7 +676,7 @@ def test_a_draft_deadline_reason_names_model_gate_wait_and_gate_run_seconds(
     gate's count, permit wait and run, other tools, compaction, closing), the parts summing to the
     wall time within 1 s, the reason keeps its red/green suffix, and the ledger still counts it a
     draft failure. The gate's run is split by the phases its document reports (`records.GatePhases`)."""
-    from praxis.ledger import code
+    from praxis.reasons import code
     adapter, _, _ = repository
     clock = StepClock(monkeypatch)
     document = {**json.loads(red_document("FAILED tests/test_x.py::test_y")),
