@@ -1970,8 +1970,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = unclaimable(load(path), path)
         elif args.step == "qualify":
             result = qualify(load(path), path)
-            if not result["qualified"]:  # by name on stderr, the one stream a deploy's failure carries
-                print("qualify refused: " + "; ".join(result["missing"]), file=sys.stderr)
+            if not result["qualified"]:  # the structured line a deploy's failure keeps (system-ops#533)
+                print(json.dumps({"step": "qualify", "outcome": "refused", "missing": result["missing"]},
+                                 sort_keys=True), file=sys.stderr)
         elif args.step == "migrate":
             # The one step of a deploy that changes something outside the host, so the deploy section
             # lists it last and counts it in `qualify_changes`: a rehearsal leaves it out.

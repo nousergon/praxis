@@ -10,7 +10,7 @@ from psycopg2.extras import Json
 from praxis.github import UNAPPROVED_MERGE
 from praxis.guards import is_dict
 from praxis.ledger_base import Claim, LedgerBase, LostLease
-from praxis.ledger_sql import RUN_WAITS_FOR_MERGE
+from praxis.ledger_sql import RUN_ENDS
 from praxis.reasons import (
     BASE_CHECKS_RED,
     CHECKS_REFUSED,
@@ -54,10 +54,10 @@ class MergeLedger(LedgerBase):
                 'stage','pending_merge','at',now(),'reason','','evidence',%s::jsonb,'run',claim_token))
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage='reviewed' AND head_sha=%s
-            RETURNING claim_token), """ + RUN_WAITS_FOR_MERGE + """
+            RETURNING claim_token), """ + RUN_ENDS.format(tokens="advanced") + """
             SELECT claim_token FROM advanced
             """, (Json(receipt), pull, Json(evidence or {}), claim.repo, claim.issue, ENGINE,
-                  claim.token, ENGINE, head))
+                  claim.token, ENGINE, head, "pending_merge", ""))
         if not rows:
             raise LostLease("claim lost, expired, or not a reviewed draft")
 
@@ -119,10 +119,10 @@ class MergeLedger(LedgerBase):
                         'stage','pending_merge','at',now(),'reason',%s,'pull',%s::int,'run',claim_token))
                     WHERE repo=%s AND issue=%s AND engine=%s AND stage='needs_fix' AND holder=''
                       AND claim_token=%s AND reason=%s AND NOT receipt ? 'pull'
-                    RETURNING claim_token), """ + RUN_WAITS_FOR_MERGE + """
+                    RETURNING claim_token), """ + RUN_ENDS.format(tokens="advanced") + """
                     SELECT claim_token FROM advanced""", (
                         pull, pull, url if isinstance(url, str) else "", why, pull, row["repo"],
-                        row["issue"], ENGINE, row["claim_token"], row["reason"])))
+                        row["issue"], ENGINE, row["claim_token"], row["reason"], "pending_merge", "")))
             else:
                 self._looked_up(row)
                 counts["unresolved"] += 1
@@ -365,13 +365,10 @@ class MergeLedger(LedgerBase):
                 AND specification->'adopt'->>'head'=%s
                 AND (stage='needs_fix' AND %s::text IS NULL OR stage='pending_merge' AND claim_token=%s)
                 AND history->-1->>'reason_code' IS DISTINCT FROM %s
-              RETURNING claim_token),
-            recorded AS (
-              UPDATE praxis.runs SET outcome='adopt_refreshed',reason='adopt_refreshed',updated_at=now(),
-                ended_at=coalesce(ended_at,now()) WHERE run_id IN (SELECT claim_token FROM refreshed))
+              RETURNING claim_token), """ + RUN_ENDS.format(tokens="refreshed") + """
             SELECT claim_token FROM refreshed
             """, (head, head, repo, pull, ENGINE, previous, pending_token, pending_token,
-                  REVIEW_EXHAUSTED))
+                  REVIEW_EXHAUSTED, "adopt_refreshed", "adopt_refreshed"))
         return len(rows)
 
     def _settle_merge(self, row: dict[str, Any], stage: str, why: str, state: str, *,
@@ -382,19 +379,14 @@ class MergeLedger(LedgerBase):
         if reason_code in COUNTED_ON_REPEAT:
             history = self._history(row["repo"], row["issue"], row["claim_token"])
             reason_code = repeat_code(reason_code, history)
-        rows = self._execute("""
-            UPDATE praxis.issue_ledger SET stage=%s,reason=%s,updated_at=now(),since=now(),
+        return len(self._execute("""
+            WITH settled AS (UPDATE praxis.issue_ledger SET stage=%s,reason=%s,updated_at=now(),since=now(),
               done_at=CASE WHEN %s='landed' THEN now() ELSE done_at END,holder='',lease_until=NULL,
               history=history || jsonb_build_array(jsonb_build_object(
                 'stage',%s,'at',now(),'reason',%s,'state',%s,'pull',pull,'run',claim_token)
                 || jsonb_strip_nulls(jsonb_build_object('reason_code',%s::text)))
             WHERE repo=%s AND issue=%s AND engine=%s AND stage='pending_merge' AND claim_token=%s
-            RETURNING claim_token""", (stage, why, stage, stage, why, state, reason_code,
-                                       row["repo"], row["issue"], ENGINE, row["claim_token"]))
-        if not rows:
-            return 0
-        token = rows[0]["claim_token"]
-        if isinstance(token, str) and token:
-            self._execute("""UPDATE praxis.runs SET outcome=%s,reason=%s,updated_at=now(),
-                ended_at=coalesce(ended_at,now()) WHERE run_id=%s""", (stage, why, token))
-        return 1
+            RETURNING claim_token), """ + RUN_ENDS.format(tokens="settled") + """
+            SELECT claim_token FROM settled""", (stage, why, stage, stage, why, state, reason_code,
+                                                 row["repo"], row["issue"], ENGINE, row["claim_token"],
+                                                 stage, why)))
