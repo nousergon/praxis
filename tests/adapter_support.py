@@ -13,11 +13,9 @@ import pytest
 from nousergon_lib.pr_rubric import IDS
 from test_runner import MODELS
 
-from praxis import adapters, chat, credit_tools
-from praxis.adapters import (
-    GateWatch,
-    GitAdapters,
-)
+from praxis import adapter_process, adapters, chat, credit_tools
+from praxis.adapter_process import GateWatch
+from praxis.adapters import GitAdapters
 from praxis.credit import CreditClient
 from praxis.github import GitHubError
 from praxis.process import CLOSING_SECONDS, CLOSING_SHARE, TEARDOWN_SECONDS, TEARDOWN_SHARE, reserve
@@ -36,19 +34,19 @@ CLOCK_LINE = "praxis-test: clock +"
 
 
 class StepClock:
-    """The clocks a step reads (`time` in `praxis.adapters`, `praxis.credit_tools` and `praxis.chat`,
-    and the drafter's request timer), on simulated seconds that pass only when the test says so
-    (`skip`) or a fake landing gate does (`passes`). A step's deadline, a gate's own limit and its
-    permit wait then fall at a known point of the step, whatever the machine's load: 2026-12-25, a
-    test that raced a 2.4-second step against real Git and gate processes failed under parallel
-    load (praxis#232). A gate's line is taken in order with its other stderr lines (`GateWatch.seen`),
-    so a phase it says started before the seconds pass is charged them. With `running`, real time
-    passes as well, for a child that only a real timeout ends (a Git hook)."""
+    """The clocks a step reads (`time` in `praxis.adapters`, `praxis.adapter_process`,
+    `praxis.credit_tools` and `praxis.chat`, and the drafter's request timer), on simulated seconds that
+    pass only when the test says so (`skip`) or a fake landing gate does (`passes`). A step's deadline, a
+    gate's own limit and its permit wait then fall at a known point of the step, whatever the machine's
+    load: 2026-12-25, a test that raced a 2.4-second step against real Git and gate processes failed under
+    parallel load (praxis#232). A gate's line is taken in order with its other stderr lines
+    (`GateWatch.seen`), so a phase it says started before the seconds pass is charged them. With
+    `running`, real time passes as well, for a child that only a real timeout ends (a Git hook)."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, *, running: bool = False) -> None:
         self.running, self.skipped = running, 0.0
         self.base_monotonic, self.base_time = time.monotonic(), time.time()
-        for module in (adapters, credit_tools, chat):
+        for module in (adapters, adapter_process, credit_tools, chat):
             monkeypatch.setattr(module, "time", self)
         monkeypatch.setattr(credit_tools, "perf_counter", self.monotonic)
         seen = GateWatch.seen

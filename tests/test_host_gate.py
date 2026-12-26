@@ -22,7 +22,7 @@ from test_runner_ledger import DSN, READY
 from test_runner_ledger import ledger as ledger
 from test_spend_hold import MODELS
 
-from praxis import adapters, gate, host, sandbox
+from praxis import brief, gate, host, sandbox
 from praxis import ledger as ledger_module
 from praxis.ledger import Ledger
 from praxis.process import (
@@ -161,9 +161,9 @@ def test_a_draft_that_fails_the_repos_own_tests_is_repaired_before_its_pull_requ
     document = json.loads(out)
     assert (document["failed_step"], document["failing"]) == ("tests", ["pytest"])
     assert "assert -1 == 3" in document["detail"] and "FAILED test_calc.py::test_add" in document["detail"]
-    verdict = adapters.gate_document(out, 1)
+    verdict = brief.gate_document(out, 1)
     assert isinstance(verdict, GateVerdict)
-    told = adapters.red_detail(CommandFailed("praxis", 1, ""), verdict)
+    told = brief.red_detail(CommandFailed("praxis", 1, ""), verdict)
     assert told.startswith("tests red | failing: pytest") and "assert -1 == 3" in told
     assert ledger_module.action("draft checks red: " + told, 1) == (ledger_module.RETRY, "checks_red")
     (repo / "calc.py").write_text("import os\n\n\n" + CALC)
@@ -659,8 +659,8 @@ def test_a_draft_with_a_new_type_error_is_sent_back_to_its_writer_before_review(
     p = payload()
     result = adapter.invoke("draft", p)
     first, second = prompts.read_text().split("\0")[:2]
-    told = second.split(adapters.SEND_BACK)
-    assert adapters.SEND_BACK not in first and told[1].startswith("tests red | failing: basedpyright")
+    told = second.split(brief.SEND_BACK)
+    assert brief.SEND_BACK not in first and told[1].startswith("tests red | failing: basedpyright")
     assert "reportAssignmentType" in told[1]
     assert "reason" not in result and git(remote, "show", result["head"] + ":example.txt") == "fixed"
 

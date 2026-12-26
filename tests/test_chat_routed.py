@@ -24,7 +24,8 @@ from test_runner import HEAD, MODELS, Adapters, JobAdapters, met, stop_for_an_ag
 from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
-from praxis.adapters import RESOLVER_CREDENTIAL_ENV, RESOLVER_URL_ENV, GitAdapters
+from praxis.adapter_process import RESOLVER_CREDENTIAL_ENV, RESOLVER_URL_ENV
+from praxis.adapters import GitAdapters
 from praxis.chat import CREDIT_EXHAUSTED, ROUTED, ChatClient, router_key
 from praxis.credit import CreditClosed, PaymentRefused
 from praxis.ledger import RUNNER_FAILED, Ledger

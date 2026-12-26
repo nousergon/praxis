@@ -67,6 +67,7 @@ from praxis import (
     sandbox,
     work_policy,
 )
+from praxis import checkout as repo_checkout
 from praxis.adapters import native_adapters
 from praxis.budget import host_meters
 from praxis.gate import exit_status, judge, sandbox_refusal
@@ -499,7 +500,7 @@ def credential_helper(config: HostConfigSpec) -> str:
 
 def heal_helpers(config: HostConfigSpec) -> dict[str, str]:
     """Make every provisioned routed checkout's credential helper `credential_helper`, rewriting one
-    another release left (`adapters.configure_helper`, the write `checkout` makes), then resolve
+    another release left (`checkout.configure_helper`, the write `checkout.checkout` makes), then resolve
     each as Git will for this process's children. Returns why, by repository, each one that cannot
     run cannot; serve records it and `health` is red while any is named. A checkout not yet
     provisioned is `qualify`'s and intake's to report, not this one's."""
@@ -509,12 +510,12 @@ def heal_helpers(config: HostConfigSpec) -> dict[str, str]:
         if not root.exists():
             continue
         try:
-            if adapters.configure_helper(root, helper):
+            if repo_checkout.configure_helper(root, helper):
                 log("praxis-startup", "credential_helper", f"{repo}: rewritten", "praxis-serve")
         except (OSError, subprocess.SubprocessError) as exc:
             refused[repo] = f"credential.helper not rewritten: {type(exc).__name__}"
             continue
-        if why := adapters.helper_refusal(root):
+        if why := repo_checkout.helper_refusal(root):
             refused[repo] = why
     return refused
 
@@ -1521,8 +1522,8 @@ def qualify(config: HostConfigSpec, path: Path, *,
         missing.append("router_registry")
     for repo in config["routes"]:  # the identity `checkout` established, re-read as the worker
         try:
-            adapters.verify_checkout(checkout_path(config, repo), checkout_url(repo),
-                                     identity=config["commit_identity"])
+            repo_checkout.verify_checkout(checkout_path(config, repo), checkout_url(repo),
+                                          identity=config["commit_identity"])
         except Refusal as exc:
             missing.append(f"checkout {repo}: {exc}")
     missing += [f"service {unit}" for unit in interfaces.get("services", []) if not is_active(unit)]
@@ -1838,9 +1839,9 @@ def checkout(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     failed: dict[str, str] = {}
     for repo, route in config["routes"].items():
         try:
-            done[repo] = str(adapters.checkout(checkout_url(repo), checkout_path(config, repo),
-                                               base=route.get("base", "main"), helper=helper,
-                                               identity=config["commit_identity"]))
+            done[repo] = str(repo_checkout.checkout(checkout_url(repo), checkout_path(config, repo),
+                                                    base=route.get("base", "main"), helper=helper,
+                                                    identity=config["commit_identity"]))
         except Exception as exc:  # noqa: BLE001 - reported by type; the next run retries.
             failed[repo] = failure_summary(exc)
     if not done:

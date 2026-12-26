@@ -263,7 +263,7 @@ of another family that sees the visibility (no waiver claims an agent job), and 
 filter `claim` applies, decides each job against them);
 gate_refusals (needs_fix entries whose landing gate's stdout proved no outcome, by the typed
 `evidence.gate_refusal` each carries (`records.GateRefusal`: `verdict_missing`, `verdict_invalid`,
-`verdict_exit_mismatch`; `adapters.gate_document`), never matched in the reason text; the entry keeps
+`verdict_exit_mismatch`; `brief.gate_document`), never matched in the reason text; the entry keeps
 its own reason code, `gate_could_not_run` or `checks_red`);
 package_lines (non-blank, non-comment source lines); clean/complete_day (booleans).
 A clean observation requires a completed configured sweep day and at least one landed item,
@@ -407,7 +407,7 @@ the state step updates it. It uses GitHub's update-branch, pinned to the recorde
 any terminal decision based on the old head's checks. That old head's red check may come from a
 cause the base has since fixed. A red line is never updated or followed, because its approval
 is tied to its exact head. The moved head is followed only when it is GitHub's merge
-(`adapters.follow_update`), which is checked in two ways:
+(`checkout.follow_update`), which is checked in two ways:
 
 - Provenance: the commit has exactly two parents, the first is the recorded head, and the base
   contains the second (`github.update_parent`).

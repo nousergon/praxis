@@ -990,7 +990,7 @@ def test_a_git_without_merge_tree_write_tree_refuses_to_follow_with_its_reason(
         version: str, refused: bool) -> None:
     """`git merge-tree --write-tree` arrived in Git 2.38; an older box Git cannot prove the merge,
     so the moved head is never followed, and the reason names what to install."""
-    from praxis.adapters import update_merge_refusal
+    from praxis.checkout import update_merge_refusal
 
     def git(*args: str) -> str:
         return {"version": version, "rev-parse": "t" * 40, "merge-tree": "t" * 40}.get(args[0], "")

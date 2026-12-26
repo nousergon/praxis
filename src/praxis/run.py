@@ -626,7 +626,7 @@ def review_free(complexity: object, marks: Sequence[str] | None, free: Sequence[
     `chains` decide by it; `drafting_rows` is its claim filter."""
     return complexity in free and set(NEVER_REVIEW_FREE).isdisjoint(marks or ())
 #: Marks that bound only a drafter, never a reviewer: a file past the tool loop's read cap limits the
-#: drafter's whole-file reads, while a reviewer reads the diff alone (`adapters.REVIEW_DIFF_BYTES`).
+#: drafter's whole-file reads, while a reviewer reads the diff alone (`brief.REVIEW_DIFF_BYTES`).
 DRAFT_ONLY_MARKS: tuple[str, ...] = (issue_spec.OVER_TOOL_CAP_MARK,)
 
 

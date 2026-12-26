@@ -1280,7 +1280,7 @@ def judge(settings: GateHost, base: str, reproduce: Sequence[str] = (), regenera
     regenerates are written there (`GateRunner.regenerated`). Every document a started gate emits
     carries the run's `phases` (`records.GatePhases`), whatever its outcome, and the run writes one
     `gate_run` line on stderr with them (`process.gate_run_fields`), keyed by its row's run id, which
-    its watcher passes to the host's journal (`adapters.GateWatch`), so the journal shows where a
+    its watcher passes to the host's journal (`adapter_process.GateWatch`), so the journal shows where a
     run's time went, a review's reproduction included. Each phase also says on stderr as it starts
     and ends (`process.GATE_PHASE`), for a run killed before its document. The run's id is
     `run_id`, the one its caller allocated (`process.GATE_RUN_ID`), or a new one, fixed before the

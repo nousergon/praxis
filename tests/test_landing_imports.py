@@ -18,7 +18,7 @@ def test_landing_and_run_imports_use_only_declared_packages() -> None:
         name for name, distributions in packages_distributions().items()
         if any(re.sub(r"[-_.]+", "-", dist.lower()) in declared for dist in distributions)
     }
-    for filename in ("adapters.py", "run.py"):
+    for filename in ("adapters.py", "adapter_process.py", "brief.py", "checkout.py", "run.py"):
         tree = ast.parse((ROOT / "src" / "praxis" / filename).read_text())
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):

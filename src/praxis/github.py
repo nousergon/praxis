@@ -911,7 +911,7 @@ def update_parent(transport: Transport, *, repo: str, pull: dict[str, Any], head
     """The base commit GitHub's update-branch merged, when the pull request's head moved from the
     recorded `head` by a commit shaped like that merge: exactly two parents, `head` first, then a
     commit the base branch contains. None otherwise. The shape is provenance only: the caller
-    proves the content (`adapters.update_merge_refusal`) before following the head."""
+    proves the content (`checkout.update_merge_refusal`) before following the head."""
     source, target = pull.get("head"), pull.get("base")
     new = source.get("sha") if _is_dict(source) else None
     base = target.get("ref") if _is_dict(target) else None

@@ -30,10 +30,8 @@ from adapter_support import (
 from adapter_support import repository as repository
 from test_runner import MODELS
 
-from praxis.adapters import (
-    GateWatch,
-    GitAdapters,
-)
+from praxis.adapter_process import GateWatch
+from praxis.adapters import GitAdapters
 from praxis.credit_tools import DEADLINE
 from praxis.process import CommandFailed, GateCouldNotRun, GateNotStarted
 from praxis.run import CommandAdapters
@@ -164,7 +162,7 @@ def test_a_red_draft_gate_whose_document_was_refused_carries_its_code_as_a_field
 def test_a_gate_refusal_code_survives_the_chain_error_summary() -> None:
     """The reason code leads the detail and a failure summary keeps a detail's tail, so the lead is
     bounded to fit: a long stderr is cut in the middle, never the code."""
-    from praxis.adapters import led
+    from praxis.brief import led
     from praxis.process import failure_summary
     summary = failure_summary(GateCouldNotRun("gate", 0, led("verdict_missing: exit 0", "x" * 5000)))
     assert summary.startswith("GateCouldNotRun: gate exited 0: verdict_missing: exit 0: ...xxx")
@@ -511,7 +509,7 @@ def test_the_adapter_cuts_its_children_before_the_runner_kills_it(
 def test_a_logged_git_child_names_only_its_subcommand() -> None:
     """The log line's Git parser skipped only --git-dir and --work-tree, so a `-c` value or a `-C`
     path could be logged as the command's name. Only a subcommand-shaped word is ever logged."""
-    from praxis.adapters import child_name
+    from praxis.adapter_process import child_name
     assert child_name(["git", "-C", "/srv/x", "-c", "a.b=c", "--git-dir", "/g", "commit", "-m", "m"],
                       gate=False) == "git commit"
     assert child_name(["git", "-c", "core.hooksPath=/srv/hooks"], gate=False) == "git"
