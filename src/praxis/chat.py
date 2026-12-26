@@ -165,7 +165,12 @@ def wire_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             calls = [{**b.get("wire", {}), "id": b["id"], "type": "function", "function": {
                 "name": b["name"], "arguments": json.dumps(b["input"])}}
                 for b in content if b["type"] == "tool_use"]
+            # A thinking model's reasoning goes back on its own turn, where it answered it: in a tool
+            # loop the provider reads every earlier turn's reasoning, and without it thinks each turn
+            # anew (2026-12-26: a draft's output tokens per turn rose about tenfold).
+            reasoning = "".join(b["thinking"] for b in content if b["type"] == "thinking")
             out.append({"role": "assistant", "content": text or None,
+                        **({"reasoning_content": reasoning} if reasoning else {}),
                         **({"tool_calls": calls} if calls else {})})
         else:
             out += [{"role": "tool", "tool_call_id": b["tool_use_id"], "content": str(b["content"])}
@@ -177,7 +182,8 @@ def wire_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def answer(choice: dict[str, Any]) -> dict[str, Any]:
     """One chat-wire choice as a Messages-shaped answer; an unfinished choice is refused.
 
-    A call's provider fields ride on its block as `wire` and go back with the call unchanged: a
+    A thinking model's `reasoning_content` is kept as a `thinking` block. A call's provider fields
+    ride on its block as `wire` and go back with the call unchanged: a
     provider may require them on the next turn (2026-12-08: one provider's thought signature, in
     `extra_content`). A call with no id gets its position, so its result still names it."""
     raw_message = choice.get("message")
@@ -196,6 +202,10 @@ def answer(choice: dict[str, Any]) -> dict[str, Any]:
         content.append(block)
     if stop is None or (not content and stop != "max_tokens"):
         raise ValueError("incomplete chat response")
+    # A thinking model's reasoning, as a Messages `thinking` block: the loop keeps the answer's blocks
+    # as its turn, so `wire_messages` sends it back as that turn's `reasoning_content`.
+    if isinstance(message.get("reasoning_content"), str) and message["reasoning_content"]:
+        content.insert(0, {"type": "thinking", "thinking": message["reasoning_content"]})
     return {"stop_reason": stop, "content": content}
 
 
@@ -360,9 +370,14 @@ class ChatClient:
                 self.known = (body, len(data), usage["prompt_tokens"])
                 raw_details = usage.get("prompt_tokens_details")
                 details_map: dict[str, Any] = raw_details if _is_dict(raw_details) else {}
+                raw_output = usage.get("completion_tokens_details")
+                thought = raw_output.get("reasoning_tokens") if _is_dict(raw_output) else None
                 event.update(usage={"input_tokens": usage["prompt_tokens"],
                                     "output_tokens": usage["completion_tokens"],
-                                    "cache_read_input_tokens": details_map.get("cached_tokens", 0)},
+                                    "cache_read_input_tokens": details_map.get("cached_tokens", 0),
+                                    # Of the output, the thinking: absent when the provider does not say.
+                                    **({"reasoning_output_tokens": thought}
+                                       if type(thought) is int and thought >= 0 else {})},
                              cost_usd=cost, response_id=result.get("id"))
                 raw_choices = result.get("choices")
                 if not _is_dict_list(raw_choices) or len(raw_choices) != 1:
