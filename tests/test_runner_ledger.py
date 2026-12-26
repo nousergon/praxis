@@ -1965,6 +1965,24 @@ def test_gate_could_not_run_backs_off_doubling_and_is_recorded_on_the_row(ledger
     assert backoff(other, now, "", {}) is None
 
 
+def test_a_gate_could_not_run_streak_past_the_cap_holds_four_hours_without_overflow() -> None:
+    from praxis.reasons import backoff
+
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    for n in (5, 38, 39, 200):
+        history = [{"stage": "needs_fix", "reason": GATE, "at": now.isoformat()}] * n
+        hold = backoff(history, now, "", {})
+        assert hold is not None
+        assert hold["until"] == (now + timedelta(hours=4)).isoformat()
+        assert hold["streak"] == n
+
+    history = [{"stage": "needs_fix", "reason": GATE, "at": now.isoformat()}] * 3
+    hold = backoff(history, now, "", {})
+    assert hold is not None
+    assert hold["until"] == (now + timedelta(hours=1)).isoformat()
+    assert hold["streak"] == 3
+
+
 def test_gate_could_not_run_is_released_when_the_environment_changes(ledger: Ledger) -> None:
     """The release follows the cause: a new pin or route configuration ends the hold at once."""
     ledger.admit(issue())
