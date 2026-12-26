@@ -119,7 +119,14 @@ def test_two_worker_slots_reviewing_with_one_dollar_line_split_its_headroom(ledg
 
     with ThreadPoolExecutor(2) as pool:
         outcomes = list(pool.map(run_slot, adapters))
-    assert outcomes == ["landed", "landed"]
+    # Both pull requests wait at pending_merge together, and passes running together read each one
+    # once (`settle_merges`): a slot whose row the other pass is reading reports the pending_merge it
+    # left, and that pass lands the row and ends its run. The run record is the outcome.
+    assert set(outcomes) <= {"landed", "pending_merge"}
+    assert [r["stage"] for r in ledger.execute(
+        "SELECT stage FROM praxis.issue_ledger ORDER BY issue")] == ["landed", "landed"]
+    assert [r["outcome"] for r in ledger.execute(
+        "SELECT outcome FROM praxis.runs WHERE kind='issue' ORDER BY issue")] == ["landed", "landed"]
     # The daily line is 5.00 and a review holds its 3.00 request bound: the second slot, reviewing at
     # the same moment, gets the 2.00 that is left, not another 5.00.
     assert sorted(a.left["gemini"] for a in adapters) == pytest.approx([2.0, 3.0])
