@@ -119,6 +119,15 @@ SCHEMA = "".join(f"ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS {name} {kind
     + ";\n" + OPEN_TABLE
 PAGE_COLUMNS = ", ".join(f"praxis_{name}" for name in [*DERIVED, *(c for c in COLUMNS if c not in UNPAGED)])
 
+#: Whether an item at stage `{o}.stage` whose ledger row is `{r}` is held for a person: Praxis's own
+#: pull request at pending_merge (never an adopted one) that `policy.hands_merge` would not hand to
+#: GitHub's merge (its receipt does not both ask to merge and record an empty red-line list; none
+#: recorded is red line 3), so only a person moves it. The one home of the hold in this pass's reads:
+#: the count of pull requests waiting for a person (`pending_person`) and the stall's queue, which
+#: leaves them out.
+HELD_FOR_PERSON = """({o}.stage='pending_merge' AND NOT {r}.specification ? 'adopt'
+      AND NOT ({r}.receipt->>'auto_merge' IS NOT DISTINCT FROM 'true'
+        AND {r}.receipt->'red_lines' IS NOT DISTINCT FROM '[]'::jsonb))"""
 #: When a row at pending_merge last entered that stage: its newest such history entry, else its update.
 PENDING_ENTERED = """coalesce((SELECT max((h->>'at')::timestamptz)
           FROM jsonb_array_elements(history) h WHERE h->>'stage'='pending_merge'), updated_at) entered"""
@@ -225,19 +234,25 @@ QUERIES = {
         OR r.kind='issue' AND starts_with(r.reason,%s) AND r.ended_at>now()-interval '24 hours'
         ORDER BY r.last_seen""",
     #: The configured tracker's queue now: items ready to claim (intake admits only an item some
-    #: lane may draft; a busy-file hold or a route backoff is transient, so not subtracted) and items
-    #: in flight (`ledger_sql.IN_FLIGHT`).
+    #: lane may draft; a busy-file hold or a route backoff is transient, so not subtracted), items
+    #: in flight (`ledger_sql.IN_FLIGHT`) Praxis can still move, and those held for a person
+    #: (`HELD_FOR_PERSON`), counted apart. One waiting on GitHub's merge queue is in flight.
     "queue": """SELECT count(*) FILTER (WHERE stage='ready' AND holder='' AND lease_until IS NULL) ready,
-        count(*) FILTER (WHERE """ + IN_FLIGHT.format(o="o") + """) in_flight
+        count(*) FILTER (WHERE """ + IN_FLIGHT.format(o="o") + """
+          AND NOT """ + HELD_FOR_PERSON.format(o="o", r="o") + """) in_flight,
+        count(*) FILTER (WHERE """ + HELD_FOR_PERSON.format(o="o", r="o") + """) held
         FROM praxis.issue_ledger o WHERE engine=%s AND """ + OF_TRACKER,
-    #: The count of waiting work (ready or in flight) after each moment any item changed stage, oldest
-    #: first, rebuilt from the items' history (the one record of every stage change), so how long work
-    #: has waited is read from the ledger, never from state the pass carries between ticks.
+    #: The count of waiting work (ready, or in flight and not held for a person, as `queue` counts
+    #: it) after each moment any item changed stage, oldest first, rebuilt from the items' history
+    #: (the one record of every stage change), so how long work has waited is read from the ledger,
+    #: never from state the pass carries between ticks. History records no receipt, so a
+    #: pending_merge entry is held by its row's receipt, the latest landing's.
     "queue_timeline": """SELECT at, sum(dw) OVER t waiting FROM (
           SELECT at, sum(w - coalesce(pw, 0)) dw FROM (
             SELECT at, w, lag(w) OVER p pw FROM (
               SELECT l.repo, l.issue, x.i, (x.h->>'at')::timestamptz at,
-                (o.stage='ready' OR """ + IN_FLIGHT.format(o="o") + """)::int w
+                ((o.stage='ready' OR """ + IN_FLIGHT.format(o="o") + """)
+                  AND NOT """ + HELD_FOR_PERSON.format(o="o", r="l") + """)::int w
               FROM praxis.issue_ledger l, jsonb_array_elements(l.history) WITH ORDINALITY x(h, i),
                 LATERAL (SELECT x.h->>'stage' stage, x.h->>'reason' reason) o
               WHERE l.engine=%s AND x.h ? 'stage' AND """ + OF_TRACKER + """) e
@@ -311,13 +326,12 @@ QUERIES = {
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge'
           AND receipt->>'auto_merge'='true' AND receipt->'red_lines'='[]'::jsonb
           AND NOT specification ? 'adopt' ORDER BY 2 LIMIT 1""",
-    #: Praxis's own pull requests at pending_merge held for a person because they are a red line: a
-    #: receipt whose red lines are not an empty list (`policy.landing_red_lines`: none recorded is
-    #: red line 3), oldest first. 2026-12-24: such pull requests waited with nothing telling anyone.
+    #: Praxis's own pull requests at pending_merge held for a person (`HELD_FOR_PERSON`: a red line,
+    #: or a landing that did not ask to merge), oldest first. 2026-12-24: such pull requests waited
+    #: with nothing telling anyone.
     "pending_person": """SELECT repo||'#'||issue item, """ + PENDING_ENTERED + """
-        FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge' AND NOT specification ? 'adopt'
-          AND (jsonb_typeof(receipt->'red_lines') IS DISTINCT FROM 'array'
-            OR receipt->'red_lines'<>'[]'::jsonb) ORDER BY 2, 1""",
+        FROM praxis.issue_ledger o WHERE engine=%s AND """ + HELD_FOR_PERSON.format(o="o", r="o") + """
+        ORDER BY 2, 1""",
     #: Pull requests waiting at pending_merge whose last state pass could not get GitHub to confirm
     #: the hold (`github.HoldUnconfirmed`): a red line GitHub may still merge on its own.
     "hold_unconfirmed": """SELECT repo||'#'||issue item FROM praxis.issue_ledger
@@ -547,12 +561,15 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     queue = rows("queue", ENGINE, tracker_key, tracker_key)[0]
     timeline = rows("queue_timeline", ENGINE, tracker_key, tracker_key)
     ready, flying = int(cast(int, queue["ready"])), int(cast(int, queue["in_flight"]))
-    # Stalled: work waits (ready or in flight) and nothing landed since the later of the newest
-    # landing and the start of this stretch of waiting work. An empty or short queue is idle, not a
-    # fault: Praxis spins down without work, so nothing pages for it.
+    held = int(cast(int, queue["held"]))
+    # Stalled: work waits (ready, or in flight and not held for a person) and nothing landed since
+    # the later of the newest landing and the start of this stretch of waiting work. An empty or
+    # short queue is idle, not a fault: Praxis spins down without work, so nothing pages for it. An
+    # item held for a person is theirs to move (`waiting_for_person`), so it is named, never a stall.
     busy = held_since(timeline, lambda m: m["waiting"]) if ready + flying else None
     out["stall_minutes"] = min(minutes(now, busy), minutes(now, waits["landed"] or busy)) if busy else 0
-    queue_note = f"{ready} ready, {flying} in flight; newest landing {waits['landed'] or 'never'}."
+    queue_note = (f"{ready} ready, {flying} in flight" + (f", {held} held for a person" if held else "")
+                  + f"; newest landing {waits['landed'] or 'never'}.")
     notes = [queue_note]
     if needs_fix:
         top = min(needs_fix, key=lambda k: (-needs_fix[k], k))
