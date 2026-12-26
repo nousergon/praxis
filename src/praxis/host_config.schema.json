@@ -751,6 +751,12 @@
           "title": "Measured Roots",
           "type": "array",
           "uniqueItems": true
+        },
+        "stop_drafts_at_percent": {
+          "exclusiveMinimum": 0,
+          "maximum": 100,
+          "title": "Stop Drafts At Percent",
+          "type": "number"
         }
       },
       "title": "Retention",

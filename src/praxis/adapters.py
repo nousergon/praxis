@@ -156,6 +156,7 @@ from praxis.records import (
     rubric_block,
     validated,
 )
+from praxis.retention import STOP_DRAFTS_AT_PERCENT, disk_full
 from praxis.review_findings import editable, finding_tests
 from praxis.run import unproven
 from praxis.verdict import VERDICT_TOOL, OutputForm, envelope, verdict_refusal
@@ -669,6 +670,15 @@ class GitAdapters(AdapterProcess):
                 line = f"{self.times.fields()}{self.throttle} issue={issue} reason={shlex.quote(reason)}"
                 log(self.run_id, "draft_step", line, "praxis-draft")
 
+    def disk_refusal(self) -> str:
+        """Why no new draft may start now (`retention.disk_full` on the state root's filesystem
+        against `stop_drafts_at_percent`), or "". A runtime document without a state root is
+        unreadable, never headroom."""
+        root = self.config.get("state_root")
+        if not isinstance(root, str) or not root:
+            return "disk usage unreadable: no state root configured"
+        return disk_full(Path(root), float(self.config.get("stop_drafts_at_percent", STOP_DRAFTS_AT_PERCENT)))
+
     def throttled(self) -> bool:
         """At a draft's deadline: whether this process's cgroup was CPU-throttled for at least
         THROTTLED_SHARE of the step's wall time since `draft` began, its figures kept for the
@@ -707,6 +717,11 @@ class GitAdapters(AdapterProcess):
             return {"drafted": False, "pushed": False, "unclaim": True, "setup": step,
                     "family": spec["family"], "reason": f"setup failed before a model call: {step}: {detail}"}
 
+        if full := self.disk_refusal():
+            # A new draft's worktree, fetch and gate cache would fill the host's disk (2026-12-08:
+            # it filled and every service stopped). A review, a landing and a resumed draft are not
+            # held here: only a new worktree is.
+            return setup("disk_full", full)
         if unrunnable := helper_refusal(repo):
             # Every Git call that needs the token would fail the same way, and a CLI drafter would
             # report it as the item's fault (2026-12-22: two drafts ended spec_blocked on it).

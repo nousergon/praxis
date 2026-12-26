@@ -23,7 +23,9 @@ worker process leaves its cycle report. Each pass removes, by fixed rules and ne
 What it removed, the bytes freed, the trees kept because a claim holds them, and each measured
 root's size with its largest top-level entries (`measure`; the state root first) are the pass's
 report, which the tick logs and the measurement pass records. A measured root is only measured:
-nothing outside the directories named above is ever removed.
+nothing outside the directories named above is ever removed. The report also carries how full the
+filesystem holding the state root is (`disk_used_percent`), the reading by which a new draft is
+refused once it reaches `retention.stop_drafts_at_percent` (`disk_full`).
 
 Each uv and Git child runs in its own session (`bounded`), and its whole process group is killed
 however the call ends, so no child it spawned outlives its timeout.
@@ -53,6 +55,9 @@ GATE_CACHE_MAX_BYTES = 4 * 1024**3
 #: The directories of an agent CLI home that hold its per-call session and log files. Nothing else in
 #: a home is read, so its credentials and configuration are never removed.
 CLI_LOGS = ("sessions", "log")
+#: The default `retention.stop_drafts_at_percent`: at or above this share of the state root's
+#: filesystem used, no new draft starts (`disk_full`), so drafts never fill the host's disk.
+STOP_DRAFTS_AT_PERCENT = 95
 #: A claim worktree is named by its claim token (`adapter_process.AdapterProcess.context`); any other entry is
 #: not one, and is left.
 TOKEN = re.compile(r"[a-zA-Z0-9-]{1,64}")
@@ -111,6 +116,26 @@ def disk_bytes(path: Path, seen: set[tuple[int, int]] | None = None, device: int
     return total
 
 
+def disk_used_percent(path: Path) -> float:
+    """The share of the filesystem holding `path` in use, as df(1) reports it: used over used plus
+    what an unprivileged writer may still take. Raises `OSError` when it cannot be read."""
+    usage = shutil.disk_usage(path)
+    usable = usage.used + usage.free
+    if usable <= 0:
+        raise OSError(f"filesystem reports no capacity: {path}")
+    return round(100 * usage.used / usable, 1)
+
+
+def disk_full(path: Path, at_percent: float) -> str:
+    """Why a new draft may not start on the filesystem holding `path`, or "" when it may: used at or
+    above `at_percent`, or unreadable (fail closed: an unknown is never headroom)."""
+    try:
+        used = disk_used_percent(path)
+    except OSError as exc:
+        return f"disk usage unreadable: {type(exc).__name__}: {exc}"
+    return f"disk {used:g}% used, at or above {at_percent:g}%" if used >= at_percent else ""
+
+
 def older(path: Path, now: float, seconds: float) -> bool:
     """Whether `path` itself (never a symlink's target) was last modified more than `seconds` ago."""
     try:
@@ -156,9 +181,14 @@ class Sweep:
         status = f"freed {self.freed} bytes: {kinds}; {self.leased} leased kept" + (
             f"; {len(self.errors)} failed" if self.errors else "")
         state = roots[0]["bytes"] if roots and roots[0]["root"] == str(state_root) else None
+        try:
+            used: float | None = disk_used_percent(state_root)
+        except OSError as exc:
+            used = None
+            self.errors.append(f"disk usage unreadable: {state_root}: {type(exc).__name__}")
         return {"status": status, "removed": dict(self.removed), "freed_bytes": self.freed,
                 "leased_kept": self.leased, "errors": self.errors, "gate_cache": self.gate_cache,
-                "state_bytes": state, "roots": roots}
+                "state_bytes": state, "disk_used_percent": used, "roots": roots}
 
 
 def measure(sweep: Sweep, roots: Sequence[Path]) -> list[dict[str, Any]]:
