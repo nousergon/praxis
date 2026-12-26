@@ -609,7 +609,7 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
         if person else 0.0)
     if person:
         detail["waiting_for_person"] = detail["waiting_for_person_oldest_hours"] = (
-            "Red-line pull requests held for a person: " + ", ".join(r["item"] for r in person[:5])
+            "Pull requests held for a person: " + ", ".join(r["item"] for r in person[:5])
             + f"; oldest {person[0]['item']}, since {person[0]['entered']}.")
     unconfirmed = rows("hold_unconfirmed", ENGINE, HOLD_UNCONFIRMED)
     out["merge_hold_unconfirmed"] = len(unconfirmed)

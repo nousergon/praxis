@@ -642,6 +642,22 @@ def test_items_held_for_a_person_do_not_count_as_a_stall(ledger: Ledger, receipt
     assert "praxis-stalled" in keys(default_conditions(), found)
 
 
+def test_the_person_wait_detail_does_not_call_an_unarmed_landing_a_red_line(ledger: Ledger) -> None:
+    """An own landing that did not ask to merge is held for a person (`HELD_FOR_PERSON`), but no
+    red line is involved; the detail named every held pull request a red line."""
+    ledger.execute(metrics.SCHEMA)
+    ledger.admit(issue(1))
+    claim = _must_claim(ledger)
+    head = "a" * 40
+    ledger.advance(claim, "drafted", head=head)
+    ledger.advance(claim, "reviewed", head=head)
+    ledger.pending_merge(claim, head=head, pull=1, receipt={"auto_merge": False, "red_lines": []})
+    found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {}, tracker_key="example/project")
+    assert found["waiting_for_person"] == 1
+    assert detail["waiting_for_person"].startswith("Pull requests held for a person: ")
+    assert "Red-line" not in detail["waiting_for_person"]
+
+
 @pytest.mark.parametrize("receipt", [
     {"auto_merge": True, "red_lines": []},
     {"auto_merge": True, "red_lines": [1]},
@@ -741,7 +757,7 @@ def test_red_line_pull_requests_left_for_a_person_are_counted_with_the_oldest_ag
     assert found["waiting_for_person"] == 2
     assert 4.9 <= cast(float, found["waiting_for_person_oldest_hours"]) <= 5.1
     assert detail["waiting_for_person"].startswith(
-        "Red-line pull requests held for a person: example/project#1, example/project#2; "
+        "Pull requests held for a person: example/project#1, example/project#2; "
         "oldest example/project#1")
     metrics.record(ledger, now, found)
     day = ledger.execute("SELECT praxis_waiting_for_person, praxis_waiting_for_person_oldest_h "
