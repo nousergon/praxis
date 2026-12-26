@@ -320,10 +320,29 @@ def test_stale_alarm_counts_requeueable_rows_missing_from_the_listing(
     run(config, ledger, listing(ready(1), ready(2)))
     fail(ledger, 1, "draft failed")
     fail(ledger, 2, "draft failed")
-    counts = run(config, ledger, listing(ready(2, BODY, "gate:external")))
+    counts = run(config, ledger, listing(ready(2, BODY, "gate:external"), dependencies={1: ready(1)}))
     assert counts["withdrawn"] == counts[intake.STALE_NEEDS_FIX] == 1
     assert ledger.get("tracker", 1)["stage"] == "needs_fix"
     assert ledger.get("tracker", 2)["stage"] == "withdrawn"
+
+
+def test_an_unlabelled_issue_needs_fix_row_is_withdrawn_not_counted_stale_and_a_relabel_readmits_it(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    """A person took the ready label off a needs_fix item to hold it. Intake lists only ready issues,
+    so the row was never requeued nor withdrawn and `stale needs_fix` stayed open for good. An
+    unreadable issue's readiness is unknown, so its row stays counted."""
+    run(config, ledger, listing(ready(1), ready(2), ready(3)))
+    for number in (1, 2, 3):
+        fail(ledger, number, "draft failed")
+    held = {1: ready(1, labels=[]), 2: ready(2, state="closed")}
+    counts = run(config, ledger, listing(dependencies=held))
+    assert counts["withdrawn"] == 2 and counts[intake.STALE_NEEDS_FIX] == 1
+    assert ledger.get("tracker", 1)["reason"] == "withdrawn: issue unlabelled"
+    assert ledger.get("tracker", 2)["reason"] == "withdrawn: issue closed"
+    assert ledger.get("tracker", 3)["stage"] == "needs_fix"
+    counts = run(config, ledger, listing(ready(1)))
+    assert counts["requeued"] == 1 and ledger.get("tracker", 1)["stage"] == "ready"
 
 
 def test_gate_digest_changes_unhold_admissible_rows_and_withdraw_refused_rows(
