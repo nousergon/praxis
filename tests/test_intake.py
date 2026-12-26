@@ -1253,6 +1253,24 @@ def test_the_withdrawn_stop_notice_does_not_ask_for_a_relabel(config: intake.Con
     assert ledger.get("tracker", 1)["stage"] == "ready"
 
 
+def test_a_missing_file_stop_tells_the_issue_to_mark_a_new_file_create(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    """A listed file absent at the base is usually a new file missing its `(create)` mark, so the
+    withdrawn notice names it and says to mark it; any other withdrawn code keeps today's text."""
+    issue = ready(body=BODY.replace("src/app.py", "src/absent.py"))
+    transport, posted = tracker(issue)
+    run(config, ledger, transport)
+    assert len(posted) == 1
+    assert "`src/absent.py`" in posted[0] and "`(create)`" in posted[0]
+    assert intake.STOP_ACTION["withdrawn"] in posted[0]
+    other = ready(2, body=BODY.replace("- `pytest -q`", ""))
+    other_transport, other_posted = tracker(other)
+    run(config, ledger, other_transport)
+    assert len(other_posted) == 1 and "`issue_checks_missing`" in other_posted[0]
+    assert "(create)" not in other_posted[0]
+
+
 def expire_lease(ledger: Ledger, *, intent: bool = False) -> None:
     """Claim item 1 and let its lease lapse, as a restart orphans it; `intent`: mid-landing, with its
     landing intent recorded (`Ledger.intend_landing`)."""
