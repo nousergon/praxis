@@ -14,6 +14,11 @@
           "title": "Credit",
           "type": "object"
         },
+        "draft_call_backstop": {
+          "minimum": 1,
+          "title": "Draft Call Backstop",
+          "type": "integer"
+        },
         "found_done_gate": {
           "title": "Found Done Gate",
           "type": "boolean"
@@ -55,7 +60,7 @@
     },
     "AlertCondition": {
       "additionalProperties": false,
-      "description": "One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the\nregistered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least` or\n`equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default\nevery entry), or pages each one (`each`); `rest` takes the matching entries no other condition\non the same map names. An unmeasured fact pages `<name>-unmeasured` with `unmeasured_action`,\nelse a generic restore action: missing data is never quiet.",
+      "description": "One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the\nregistered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least`,\n`below` or `equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default\nevery entry), or pages each one (`each`); `rest` takes the matching entries no other condition\non the same map names. An unmeasured fact pages `<name>-unmeasured` with `unmeasured_action`,\nelse a generic restore action: missing data is never quiet.",
       "properties": {
         "above": {
           "title": "Above",
@@ -68,6 +73,10 @@
         },
         "at_least": {
           "title": "At Least",
+          "type": "number"
+        },
+        "below": {
+          "title": "Below",
           "type": "number"
         },
         "dedup_minutes": {
@@ -281,7 +290,6 @@
       "required": [
         "pacing",
         "plan_usage",
-        "credit",
         "lines"
       ],
       "title": "BudgetInputs",
@@ -289,7 +297,7 @@
     },
     "Cadence": {
       "additionalProperties": false,
-      "description": "How soon serve looks again while work is in flight (`host.pass_seconds`, whose constants are\nthe defaults). While an item is claimed, drafted, reviewed or waiting at `pending_merge`, or one\nwas just requeued, serve passes every `in_flight_seconds`, stretched so those passes' GitHub\ncalls stay under `github_calls_per_hour`; an idle queue keeps the idle tick. The floor is twice\nthe claim pass's read dedup (`run.READ_AGAIN_SECONDS`), so each pass still reads each pull\nrequest; the ceiling is the idle tick, which every pass falls back to.",
+      "description": "How soon serve looks again while work is in flight (`host.pass_seconds`, whose constants are\nthe defaults). While an item is claimed, drafted, reviewed or waiting at `pending_merge`, or one\nwas just requeued, serve passes every `in_flight_seconds`, stretched so those passes' GitHub\ncalls stay under `github_calls_per_hour`, and backing off while only pull requests wait. The\nfloor is twice the claim pass's read dedup (`run.READ_AGAIN_SECONDS`), so each pass still reads\neach pull request; the ceiling is the idle tick, which every pass falls back to. While the\nledger rests (`host.Watch`), serve asks GitHub alone every `quiet_check_seconds` whether a ready\nissue arrived, so new work is taken within that and the ledger database is never woken idle.",
       "properties": {
         "github_calls_per_hour": {
           "minimum": 1,
@@ -300,6 +308,12 @@
           "maximum": 1800,
           "minimum": 60,
           "title": "In Flight Seconds",
+          "type": "integer"
+        },
+        "quiet_check_seconds": {
+          "maximum": 1800,
+          "minimum": 30,
+          "title": "Quiet Check Seconds",
           "type": "integer"
         }
       },
@@ -355,137 +369,6 @@
         "period_start_day"
       ],
       "title": "CreditLine",
-      "type": "object"
-    },
-    "Deploy": {
-      "additionalProperties": false,
-      "description": "How `praxis deploy` installs this host: the one definition of the worker's identity, the\nrelease root (`releases/`, `venvs/`, `current`, `previous`, `activation.json`)\nand the units rendered from them.",
-      "properties": {
-        "caps": {
-          "$ref": "#/$defs/UnitCaps"
-        },
-        "group": {
-          "minLength": 1,
-          "title": "Group",
-          "type": "string"
-        },
-        "health_seconds": {
-          "minimum": 0,
-          "title": "Health Seconds",
-          "type": "integer"
-        },
-        "home": {
-          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
-          "title": "Home",
-          "type": "string"
-        },
-        "python": {
-          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
-          "title": "Python",
-          "type": "string"
-        },
-        "release": {
-          "$ref": "#/$defs/DeployRelease"
-        },
-        "root": {
-          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
-          "title": "Root",
-          "type": "string"
-        },
-        "service": {
-          "patternProperties": {
-            "^[A-Z][A-Za-z]+$": {
-              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-              "type": "string"
-            }
-          },
-          "title": "Service",
-          "type": "object"
-        },
-        "source": {
-          "$ref": "#/$defs/DeploySource"
-        },
-        "unit": {
-          "patternProperties": {
-            "^[A-Z][A-Za-z]+$": {
-              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-              "type": "string"
-            }
-          },
-          "title": "Unit",
-          "type": "object"
-        },
-        "user": {
-          "minLength": 1,
-          "title": "User",
-          "type": "string"
-        }
-      },
-      "required": [
-        "user",
-        "group",
-        "home",
-        "root",
-        "python",
-        "release",
-        "source"
-      ],
-      "title": "Deploy",
-      "type": "object"
-    },
-    "DeployRelease": {
-      "additionalProperties": false,
-      "description": "The Praxis release a host runs: its version and the SHA-256 of its published host lock\n(`praxis-host.lock`), which pins every transitive package by hash, the wheel's own included.",
-      "properties": {
-        "lock_sha256": {
-          "pattern": "^[0-9a-f]{64}$",
-          "title": "Lock Sha256",
-          "type": "string"
-        },
-        "version": {
-          "pattern": "^[0-9]+(?:\\.[0-9]+)*(?:\\.post[0-9]+)?$",
-          "title": "Version",
-          "type": "string"
-        }
-      },
-      "required": [
-        "version",
-        "lock_sha256"
-      ],
-      "title": "DeployRelease",
-      "type": "object"
-    },
-    "DeploySource": {
-      "additionalProperties": false,
-      "description": "The operator's configuration repository: fetched by `praxis deploy`, checked out on the host.",
-      "properties": {
-        "branch": {
-          "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
-          "title": "Branch",
-          "type": "string"
-        },
-        "checkout": {
-          "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
-          "title": "Checkout",
-          "type": "string"
-        },
-        "config": {
-          "pattern": "^(?=[\\s\\S]*[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+)?)*(?![\\s\\S])",
-          "title": "Config",
-          "type": "string"
-        },
-        "repository": {
-          "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",
-          "title": "Repository",
-          "type": "string"
-        }
-      },
-      "required": [
-        "repository",
-        "checkout",
-        "config"
-      ],
-      "title": "DeploySource",
       "type": "object"
     },
     "HeartbeatMetric": {
@@ -839,7 +722,7 @@
     },
     "Retention": {
       "additionalProperties": false,
-      "description": "How long Praxis keeps what it leaves on its host (`retention.sweep`, each idle tick): a claim's\nworktree only while its claim is leased and for the runner's lease after, and the landing gate's\nfetched Pythons and leftover per-run directories, and each agent CLI home's session and log\nfiles (`retention.CLI_LOGS`), for `max_age_days` (default `retention.MAX_AGE_DAYS`), and the\ngate's uv cache under `gate_cache_max_bytes`. A CLI home\nis the directory the CLI keeps its state in under the worker's home; only its session and log\ndirectories are ever read, so its credentials and configuration are never touched. No CLI home\nconfigured, none is pruned. Each pass also sizes the state root and each `measured_roots`\ndirectory (the worker's home, say) with its largest top-level entries; a measured root is only\nmeasured, never pruned.",
+      "description": "How long Praxis keeps what it leaves on its host (`retention.sweep`, each idle tick): a claim's\nworktree only while its claim is leased and for the runner's lease after, and the landing gate's\nfetched Pythons and leftover per-run directories, and each agent CLI home's session and log\nfiles (`retention.CLI_LOGS`), for `max_age_days` (default `retention.MAX_AGE_DAYS`), and the\ngate's whole cache under `gate_cache_max_bytes`. A CLI home\nis the directory the CLI keeps its state in under the worker's home; only its session and log\ndirectories are ever read, so its credentials and configuration are never touched. No CLI home\nconfigured, none is pruned. Each pass also sizes the state root and each `measured_roots`\ndirectory (the worker's home, say) with its largest top-level entries; a measured root is only\nmeasured, never pruned.",
       "properties": {
         "cli_homes": {
           "items": {
@@ -873,6 +756,50 @@
       "title": "Retention",
       "type": "object"
     },
+    "ReviewRequestSettings": {
+      "additionalProperties": false,
+      "description": "The review list (`review_request`): the issue at `repo`#`issue` whose comments each ask\nPraxis to review one pull request it did not write, and how a writer's model family is read\nfrom that pull request: `trailers` maps a text found (any case) in a commit's `Co-Authored-By`\nvalue to a family, and `branches` maps a head-branch prefix to one. A pull request whose\nwriter maps to no family, or to more than one, is refused unreviewed.",
+      "properties": {
+        "branches": {
+          "patternProperties": {
+            "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "title": "Branches",
+          "type": "object"
+        },
+        "issue": {
+          "minimum": 1,
+          "title": "Issue",
+          "type": "integer"
+        },
+        "repo": {
+          "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",
+          "title": "Repo",
+          "type": "string"
+        },
+        "trailers": {
+          "patternProperties": {
+            "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "title": "Trailers",
+          "type": "object"
+        }
+      },
+      "required": [
+        "repo",
+        "issue",
+        "trailers",
+        "branches"
+      ],
+      "title": "ReviewRequestSettings",
+      "type": "object"
+    },
     "Route": {
       "additionalProperties": false,
       "description": "One target repository's route. Only what differs from the default is written: the base and\ntarget branch default to `main`.",
@@ -901,6 +828,10 @@
         },
         "queue": {
           "title": "Queue",
+          "type": "boolean"
+        },
+        "review_only": {
+          "title": "Review Only",
           "type": "boolean"
         },
         "target": {
@@ -1204,6 +1135,45 @@
       "title": "SweepDaySettings",
       "type": "object"
     },
+    "Systemd": {
+      "additionalProperties": false,
+      "description": "What Praxis adds to the units it renders (`praxis deploy --render`), beside the `deploy`\nsection that `nousergon_lib.host_deploy` owns and validates: directives for the worker unit's\n[Unit] and [Service] sections (dependencies, slice, CPU and stop bounds) and each unit's memory\ncap. A directive Praxis sets itself is refused (`deploy.SET`), and the memory directives a\n`caps.worker` entry renders are refused beside it (`CAP_DIRECTIVES`). `deploy_paths` are\nfurther paths the deploy unit may write, each skipped where absent: while a host's cutover from\nPraxis's own deployer is open, either deployer may run under the other's loaded unit, and that\ndeployer fetched into a checkout outside the release root.",
+      "properties": {
+        "caps": {
+          "$ref": "#/$defs/UnitCaps"
+        },
+        "deploy_paths": {
+          "items": {
+            "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
+            "type": "string"
+          },
+          "title": "Deploy Paths",
+          "type": "array"
+        },
+        "service": {
+          "patternProperties": {
+            "^[A-Z][A-Za-z]+$": {
+              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            }
+          },
+          "title": "Service",
+          "type": "object"
+        },
+        "unit": {
+          "patternProperties": {
+            "^[A-Z][A-Za-z]+$": {
+              "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+              "type": "string"
+            }
+          },
+          "title": "Unit",
+          "type": "object"
+        }
+      },
+      "title": "Systemd",
+      "type": "object"
+    },
     "UnitCap": {
       "additionalProperties": false,
       "description": "One unit's memory bounds: `high` throttles and reclaims (`MemoryHigh=`), `max` is the hard\nlimit past which the kernel kills it (`MemoryMax=`).",
@@ -1228,7 +1198,7 @@
     },
     "UnitCaps": {
       "additionalProperties": false,
-      "description": "The memory caps rendered into each unit `praxis deploy` installs; a unit without one renders\nnone.",
+      "description": "The memory caps rendered into each unit `praxis deploy --render` writes; a unit without one\nrenders none.",
       "properties": {
         "beat": {
           "$ref": "#/$defs/UnitCap"
@@ -1299,6 +1269,11 @@
     "adapters": {
       "$ref": "#/$defs/AdapterSettings"
     },
+    "ask_label": {
+      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]",
+      "title": "Ask Label",
+      "type": "string"
+    },
     "cadence": {
       "$ref": "#/$defs/Cadence"
     },
@@ -1306,7 +1281,9 @@
       "$ref": "#/$defs/CommitIdentity"
     },
     "deploy": {
-      "$ref": "#/$defs/Deploy"
+      "additionalProperties": true,
+      "title": "Deploy",
+      "type": "object"
     },
     "dsn_parameter": {
       "pattern": "^(?:/[A-Za-z0-9_.-]+)+(?![\\s\\S])",
@@ -1363,6 +1340,9 @@
     "retention": {
       "$ref": "#/$defs/Retention"
     },
+    "review_requests": {
+      "$ref": "#/$defs/ReviewRequestSettings"
+    },
     "routes": {
       "minProperties": 1,
       "patternProperties": {
@@ -1383,6 +1363,9 @@
       "pattern": "^(?:/(?:[^/.][^/]*|\\.(?:[^/.][^/]*)?|\\.\\.[^/]+))+(?![\\s\\S])",
       "title": "State Root",
       "type": "string"
+    },
+    "systemd": {
+      "$ref": "#/$defs/Systemd"
     },
     "tracker": {
       "pattern": "^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?![\\s\\S])",

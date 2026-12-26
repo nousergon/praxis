@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from itertools import combinations
 from pathlib import Path
@@ -26,8 +26,25 @@ from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.review_policy import review_required
 from pydantic import ValidationError
 
-from praxis import issue_spec, sandbox
-from praxis.github import API, GitHubError, Transport, close_landed, http_transport, read_issue
+from praxis import issue_spec, review_request, sandbox
+from praxis.budget import unpriced_call_usd
+from praxis.github import (
+    API,
+    ISSUE_GONE,
+    GitHubError,
+    Transport,
+    close_earlier_drafts,
+    close_landed,
+    comment_once,
+    commit_messages,
+    http_transport,
+    issue_comments,
+    notify_withdrawn,
+    read_issue,
+    read_pull,
+    tracker_closed,
+    unarmed_open,
+)
 from praxis.issue_spec import OVER_TOOL_CAP_MARK, RED_LINE_MARK, UNCLASSIFIED_MARK
 from praxis.ledger import (
     CHECKS_REFUSED,
@@ -43,6 +60,7 @@ from praxis.ledger import (
     RUNNER_FAILED,
     RUNNER_SPEC_BLOCKED,
     SHA,
+    TRACKER_CLOSED_REASON,
     WITHDRAWN,
     Claim,
     Issue,
@@ -53,11 +71,13 @@ from praxis.ledger import (
     rejected,
 )
 from praxis.models import Meter, argv, takes, uncapped_until
-from praxis.policy import RED_LINE_MARKS, landing_red_lines
+from praxis.policy import RED_LINE_MARKS, hands_merge, landing_red_lines
 from praxis.process import (
     GITHUB_STEPS,
     STDOUT_BYTES,
     STEP_END,
+    STEP_GRACE,
+    STEP_SECONDS_MAX,
     UNCLASSIFIED_CHILD_FAILURE,
     CommandFailed,
     Refusal,
@@ -72,6 +92,7 @@ from praxis.process import (
 from praxis.records import (
     COMPLEXITIES,
     FILE_RECEIPT,
+    HOST_FAULT_GATE_CODES,
     REJECTED_DRAFT,
     RUN_REPORT,
     VISIBILITIES,
@@ -87,6 +108,7 @@ from praxis.records import (
     ReplacementRefused,
     ReviewStepResult,
     StepFailure,
+    pushed_draft,
     validated,
 )
 from praxis.verdict import verdict_refusal
@@ -120,9 +142,10 @@ UNCERTAIN = {"land": LANDING_UNCERTAIN,
 #: would wait at `pending_merge` with no signal. Refused at startup, never left waiting.
 NO_STATE_STEP = "land opens pull requests but no state step settles them"
 #: A claim pass reads a pending pull request only when no pass read it within this many seconds.
-#: Serve wakes every idle slot while pull requests wait (`host.tick`); without this each woken slot
-#: would read every one of them, so GitHub calls grew with the slot count. Below serve's in-flight
-#: cadence (`records.Cadence`), so each of its passes still reads each pull request once.
+#: Every slot's pass reads them, and serve wakes every eligible slot when work arrives (`host.tick`);
+#: without this each woken slot would read every one of them, so GitHub calls grew with the slot
+#: count. Below serve's in-flight cadence (`records.Cadence`), so each of its passes still reads
+#: each pull request once.
 READ_AGAIN_SECONDS = 30
 
 
@@ -135,12 +158,23 @@ def source_lines(paths: list[Path]) -> int:
 #: How many review steps in a row may give no valid verdict at one head before the item is parked for
 #: a person (`review_unavailable`): a backstop against a reviewer that never answers validly, set wide.
 REVIEW_FAULT_LIMIT = 3
+#: How many review steps in a row at one head may find the host unable to run their reproduction
+#: (`records.HOST_FAULT_GATE_CODES`) before the item is parked for a person (`review_unavailable`),
+#: never counted. A backstop against an outage that never ends retrying one head forever, set wide:
+#: each retry waits out a setup hold (`process.PAUSES`), so it parks only after hours of outage.
+HOST_FAULT_LIMIT = 12
+#: How long admission passes a model over after its provider refused a call for payment
+#: (`credit.PaymentRefused`, at a draft or a review; `Ledger.payment_refused`). A prepaid balance
+#: gives no other signal that it was topped up, so the next call after the rest is the probe: a
+#: refused call costs nothing, and an item the rest lets through keeps its pushed draft for the
+#: review. One with no pushed draft to keep is counted instead (`Runner.review`).
+CREDIT_REST = timedelta(hours=1)
 
 
 class ReviewUnavailable(RunnerUnavailable):
     """No allowed reviewer gave a valid verdict: each was unreachable, failed, broke the findings
     contract or was refuted by its own tests. Nothing judged the draft, so it is never a review
-    round (2026-12-24: a round with no verdict was counted, and an item could be sent to redesign on
+    round (2026-12-24: a round with no verdict was counted, and an item could exhaust its review rounds on
     invalid verdicts alone): the item goes back to ready uncounted, as for any runner fault, with
     each reviewer's reason, the count of calls that yielded no verdict by reason code
     (`invalid_verdicts`) and the findings their tests refuted (`refuted`). `retry` is what its next
@@ -157,6 +191,12 @@ class ReviewUnavailable(RunnerUnavailable):
         self.failures = failures
         self.invalid_verdicts = invalid_verdicts
         self.refuted = refuted or []
+
+
+class ReviewCreditClosed(ReviewUnavailable):
+    """Every reviewer asked was refused for payment (`credit_closed`): those reviewer lanes' budget
+    stop, the same as a draft's closed credit (`Runner.budget_stop`), never a review fault. The
+    pushed draft is kept for its review (`retry`), with the fault counts it already had."""
 
 
 class Adapters(Protocol):
@@ -183,12 +223,31 @@ class LandingCallbacks:
     tracker_repo: str
     tracker_transport: Transport
     routes: Mapping[str, LandingRoute] = field(default_factory=dict[str, LandingRoute])
+    #: A push-mode transport for a target repository: the follow-ups on its pull requests
+    #: (`Runner.follow_up`). None leaves them due, logged, never done with another identity.
+    repo_transport: Callable[[str], Transport] | None = None
 
 
-#: A tracker answer that the issue is not there: deleted (410), or gone from the tracker (404).
-ISSUE_GONE = (404, 410)
 #: Leads the uncounted hold of a claim whose tracker issue could not be read (`Runner.claim`).
 ISSUE_UNREAD = "setup failed before a model call: claim: issue state unreadable: "
+
+
+def follow_up(callbacks: LandingCallbacks, row: dict[str, Any]) -> bool:
+    """Do the GitHub follow-up a settled pull request's row owes (`Ledger.follow_ups`): a landed
+    item's earlier open drafts closed (`github.close_earlier_drafts`), or the open pull request of a
+    row withdrawn `tracker_closed` commented once (`github.notify_withdrawn`). True once done; False
+    leaves it due, so the next pass retries it. The row's outcome never depends on it."""
+    receipt = row["receipt"] if _is_dict(row["receipt"]) else {}
+    repo, pull = str(receipt.get("repo") or row["repo"]), int(row["pull"])
+    if callbacks.repo_transport is None:
+        log(f"{repo}#{pull}", "follow_up", "retry:no_repo_transport", "praxis-tracker")
+        return False
+    transport = callbacks.repo_transport(repo)
+    if row["stage"] == "landed":
+        return close_earlier_drafts(transport, repo=repo, pull=pull, item_tracker=str(row["repo"]),
+                                    issue=int(row["issue"]))
+    return notify_withdrawn(transport, repo=repo, pull=pull,
+                            reason=str(row["reason"]).removeprefix(TRACKER_CLOSED_REASON))
 
 
 class ClaimHeld(Exception):
@@ -207,7 +266,7 @@ def no_reader(why: str) -> Callable[[int], dict[str, Any]]:
 class Admission:
     """What every claim re-checks before its item may be drafted (2026-12-22: in two minutes, nine
     drafts of long-closed issues from stale ready rows, seven of them for a repository with no
-    landing route). `routable` are the repositories with a landing route (`issue_spec.landing_route`),
+    landing route). `routable` are the repositories an item may be drafted for (`issue_spec.draft_route`),
     None where the operator's own commands land; `read_issue` reads the configured tracker's issue.
     Every runner has one (`Runner`, `runner`): one that cannot read (`no_reader`) holds every claim,
     so no runner claims an issue it has not read."""
@@ -239,11 +298,35 @@ class Admission:
                                         repo_org=self.tracker.split("/", 1)[0])
 
 
-def capture_stderr(proc: subprocess.Popen[bytes], timeout: int) -> bytes:
-    """Drain the stderr pipe while retaining only the last MiB."""
+#: The adapter child's structured step line (`agent_heartbeat.log`): exactly these keys.
+LOG_KEYS = frozenset({"run_id", "step", "outcome", "source"})
+
+
+def forward_lines(pending: bytearray) -> None:
+    """Write each complete structured step line in `pending` to this process's stderr, as it
+    arrives, and drop the complete lines. A child's lines were kept only for a failure's tail, so
+    on success its per-step times never reached the journal (2026-12-24: four drafts ran the whole
+    step and nobody could say where the time went). Anything else stays in the capture only."""
+    *lines, rest = bytes(pending).split(b"\n")
+    del pending[:]
+    pending.extend(rest[-STDOUT_BYTES:])
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if (_is_dict(record) and frozenset(record) == LOG_KEYS
+                and all(isinstance(v, str) for v in record.values())):
+            print(json.dumps(record), file=sys.stderr, flush=True)
+
+
+def capture_stderr(proc: subprocess.Popen[bytes], timeout: float) -> bytes:
+    """Drain the stderr pipe while retaining only the last MiB, forwarding the child's structured
+    step lines (`forward_lines`)."""
     assert proc.stderr is not None
     deadline = time.monotonic() + timeout
     captured = bytearray()
+    pending = bytearray()
     clipped = False
     while (remaining := deadline - time.monotonic()) > 0:
         if not select_fds([proc.stderr], [], [], min(remaining, 0.1))[0]:
@@ -254,6 +337,8 @@ def capture_stderr(proc: subprocess.Popen[bytes], timeout: int) -> bytes:
         if not chunk:
             break
         captured.extend(chunk)
+        pending.extend(chunk)
+        forward_lines(pending)
         if len(captured) > STDOUT_BYTES:
             del captured[:-STDOUT_BYTES]
             clipped = True
@@ -273,16 +358,21 @@ class CommandAdapters:
     Subprocess groups are killed on timeout so a child cannot continue landing.
     """
     def __init__(self, commands: dict[str, list[str]], timeout_seconds: int, *,
-                 github_token_env: str | None = None, landing: LandingCallbacks | None = None) -> None:
+                 github_token_env: str | None = None, landing: LandingCallbacks | None = None,
+                 draft_grace_seconds: int = 0) -> None:
         required = {"budget", "draft", "review", "check", "land"}
-        optional = {"state", "probe", "release", "close", "file", "redesign"}
+        optional = {"state", "probe", "release", "close", "file"}
         if not required <= set(commands) <= required | optional or not all(map(argv, commands.values())):
             raise ValueError("five step argv command lists, and optionally state, probe, release, close "
-                             "file and redesign, are required")
-        if not 1 <= timeout_seconds <= 3600:
+                             "and file, are required")
+        if not 1 <= timeout_seconds <= STEP_SECONDS_MAX:
             raise ValueError("invalid command timeout")
+        if not 0 <= draft_grace_seconds <= STEP_SECONDS_MAX - timeout_seconds:
+            raise ValueError("invalid draft grace")
         self.commands = commands
         self.timeout_seconds = timeout_seconds
+        #: Seconds the draft step's kill waits past its end, for its gate's permit wait (STEP_GRACE).
+        self.draft_grace_seconds = draft_grace_seconds
         self.github_token_env = github_token_env
         self.landing = landing
         self.unclassified_child_failures = 0
@@ -309,6 +399,17 @@ class CommandAdapters:
                 callbacks.tracker_transport, callbacks.tracker_repo,
                 repo=repo, pull=pull, item_tracker=str(item["repo"]), issue=int(item["issue"])):
             return {"state": "open"}
+        if answer.get("state") == "open" and item and not hands_merge(payload):
+            # An open pull request whose tracker issue closed is withdrawn so it frees its files
+            # (`Ledger.settle_merges`), only when its recorded receipt shows Praxis never handed it
+            # to GitHub's merge (`policy.hands_merge`) and GitHub reports it unmerged, auto-merge
+            # off and out of the merge queue (`github.unarmed_open`, a person's arming): one handed
+            # or armed will still land, so it keeps waiting to be settled and recorded.
+            why = tracker_closed(callbacks.tracker_transport, callbacks.tracker_repo,
+                                 item_tracker=str(item["repo"]), issue=int(item["issue"]))
+            if why is not None and callbacks.repo_transport is not None and unarmed_open(
+                    callbacks.repo_transport(repo), repo=repo, number=pull):
+                return {"state": "tracker_closed", "reason": why}
         return answer
 
     def command(self, step: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -324,6 +425,9 @@ class CommandAdapters:
         env = child_environment(extra)
         # The step's end, set once here: the adapter cuts its children before this kill.
         env[STEP_END] = f"{time.time() + self.timeout_seconds:.3f}"
+        grace = self.draft_grace_seconds if step == "draft" else 0
+        if grace:
+            env[STEP_GRACE] = str(grace)
         if extra and self.landing is not None:
             env[extra[0]] = self.landing.github_token(step, payload)
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as request:
@@ -333,7 +437,7 @@ class CommandAdapters:
                                   stderr=subprocess.PIPE, start_new_session=True,
                                   env=env) as proc:
                 try:
-                    captured = capture_stderr(proc, self.timeout_seconds)
+                    captured = capture_stderr(proc, self.timeout_seconds + grace)
                 finally:
                     # Kill the group on a timeout, and reap any descendant left after a clean exit.
                     with suppress(ProcessLookupError):
@@ -396,8 +500,9 @@ def refused_draft(evidence: dict[str, Any], head: str, branch: str) -> dict[str,
             "rejected": REJECTED_DRAFT.dump_python(record, mode="json")}
 
 
-def review_result(result: dict[str, Any], head: str) -> Refused | None:
-    """Validate the adapter's whole result at the requested head. The findings rule has one home,
+def review_result(result: dict[str, Any], payload: Mapping[str, Any]) -> Refused | None:
+    """Validate the adapter's whole result at the requested head, against the acceptance lines the
+    step's verdict answers (`issue_spec.reviewed_lines`). The findings rule has one home,
     `records.ReviewVerdict`; this is its second use at a second boundary, not a second check: the
     adapter step is a child process or an operator's command (`CommandAdapters`), so its result is
     untrusted input here whatever the adapter validated. Only what needs the repository (a cited
@@ -406,7 +511,8 @@ def review_result(result: dict[str, Any], head: str) -> Refused | None:
         if "invalid_verdict" in result:
             return Refused.model_validate(result["invalid_verdict"])
         answer = ReviewStepResult.model_validate(
-            result, context={"head": head, "proposal": result.get("proposal_checked") is True})
+            result, context={"head": payload["head"], "proposal": result.get("proposal_checked") is True,
+                             "acceptance": len(issue_spec.reviewed_lines(payload))})
     except ValidationError as exc:
         return verdict_refusal(exc)
     del result["reason"]
@@ -530,6 +636,16 @@ def reviews(row: Mapping[str, Any], visibility: str, marks: Sequence[str]) -> bo
     return takes(row, None, visibility, [m for m in marks if m not in DRAFT_ONLY_MARKS])
 
 
+def reviewing_rows(models: Mapping[str, Mapping[str, Any]],
+                   reviewers: Sequence[str]) -> tuple[dict[str, Any], ...]:
+    """Pure. The named reviewers as rows a claim judges by `ledger.lane_takes`: `reviews`, each named
+    by its family, which a kept draft's reviewer must not share."""
+    return tuple({"name": models[r]["family"], "draft": list(COMPLEXITIES),
+                  "visibility": list(models[r]["visibility"]),
+                  "decline": [m for m in models[r]["decline"] if m not in DRAFT_ONLY_MARKS]}
+                 for r in reviewers)
+
+
 def drafting_rows(models: Mapping[str, Mapping[str, Any]], names: Sequence[str],
                   reviewers: Sequence[str] | None,
                   rule: tuple[tuple[str, ...], tuple[str, ...]] = (REVIEW_FREE, ()),
@@ -575,14 +691,14 @@ class Chains(NamedTuple):
 
 
 def review_chain(models: Mapping[str, Mapping[str, Any]], order: Sequence[str], reviewers: Sequence[str],
-                 drafter: str, marks: Sequence[str], visibility: str) -> list[str]:
-    """Pure. The reviewers of `drafter`'s draft of an item with `marks` and `visibility`, in the order
+                 family: str, marks: Sequence[str], visibility: str) -> list[str]:
+    """Pure. The reviewers of a draft by `family` of an item with `marks` and `visibility`, in the order
     they are asked: first each lane whose row names one of the marks in `review_first`, then the
     drafting `order` reversed, then any other configured reviewer; only those of another family that
     read the visibility and decline none of the marks (`reviews`)."""
     first = [r for r in reviewers if set(models[r].get("review_first", ())) & set(marks)]
     walk = dict.fromkeys([*first, *reversed([n for n in order if n in reviewers]), *reviewers])
-    return [r for r in walk if models[r]["family"] != models[drafter]["family"]
+    return [r for r in walk if models[r]["family"] != family
             and reviews(models[r], visibility, marks)]
 
 
@@ -596,7 +712,8 @@ def chains(models: Mapping[str, Mapping[str, Any]], order: Sequence[str], review
     `praxis config check` walks; claims and intake apply the same rule through `drafting_rows`."""
     drafters = [n for n in order if models[n]["draft"] and takes(models[n], complexity, visibility, marks)]
     required = not review_free(complexity, marks, rule[0])
-    return Chains(drafters, {n: review_chain(models, order, reviewers, n, marks, visibility)
+    return Chains(drafters, {n: review_chain(models, order, reviewers, models[n]["family"], marks,
+                                             visibility)
                              for n in drafters}, required)
 
 
@@ -664,6 +781,41 @@ def coverage_gaps(models: Mapping[str, Mapping[str, Any]], order: Sequence[str],
     return gaps
 
 
+def send_beat(destination: str, run_id: str, lane: str, repo: str, issue: int, step: str, status: str,
+              started_at: str) -> bool:
+    """Write one heartbeat record of a run and log its outcome; whether it was written."""
+    from nousergon_lib import agent_heartbeat as heartbeat
+    ref = f"{repo}#{issue}"
+    outcome = heartbeat.send(heartbeat.record(
+        harness="praxis", session_id=run_id, status=status, at=datetime.now(UTC), started_at=started_at,
+        agent_type=lane, model=lane, repo=repo, doing=f"{step} {ref}", step=step, ref=ref), destination)
+    log(run_id, "heartbeat", outcome, "praxis-" + lane)
+    return outcome == "ok"
+
+
+def publish_ends(ledger: Ledger, destination: str | None, source: str) -> int:
+    """The ending record (status `ended`, its step the run's outcome) of every run the ledger ended
+    whose ending is unpublished (`Ledger.publish_ends`), whichever path ended it and whichever lane
+    ran it: the one writer of every run's ending, called by each slot's pass and terminal step and by
+    serve's tick while any is pending (`host.tick`), so a failed write is retried with no slot awake.
+    Without a heartbeat destination nothing is written or marked. Telemetry: a database failure is
+    logged under `source` and never stops a pass; `run_ends_unpublished` counts what stays."""
+    if not destination:
+        return 0
+    from nousergon_lib import agent_heartbeat as heartbeat
+
+    def send(row: dict[str, Any]) -> bool:
+        started = row["started_at"]
+        return send_beat(destination, str(row["run_id"]), str(row["lane"]), str(row["repo"]),
+                         int(row["issue"]), str(row["outcome"] or "ended"), "ended",
+                         heartbeat.iso(started) if isinstance(started, datetime) else "")
+    try:
+        return ledger.publish_ends(send)
+    except psycopg2.Error as exc:
+        log("run-ends", "publish", type(exc).__name__, source)
+        return 0
+
+
 class Runner:
     def __init__(self, ledger: Ledger, adapters: Adapters, *, lease_seconds: int,
                  models: dict[str, dict[str, Any]], trace_spool: Path | None = None,
@@ -706,6 +858,12 @@ class Runner:
         self.retry_at: float | None = None
         #: Each dollar-line model's meter and admission time, from which a step holds its headroom.
         self.meters: dict[str, tuple[dict[str, Any], datetime]] = {}
+        #: Each spend meter's unpriced-call figure admission used this pass (`budget.unpriced_call_usd`),
+        #: recorded with the selection so the page counts those calls the same.
+        self.unpriced: dict[str, float] = {}
+        #: Each spend meter's call sources admission counted this pass (`line_sources`), recorded
+        #: with the selection so the page sums the same receipts.
+        self.sources: dict[str, tuple[str, ...]] = {}
         #: Each model's configured draft slots (`runner.slots`), among which its drafts share its line.
         self.draft_slots: Mapping[str, int] = draft_slots or {}
         self.draft_family = models[self.lane]["family"]
@@ -721,6 +879,8 @@ class Runner:
         self.policy_sha: str | None = None
         #: The configured tracker's ledger key (`issue_spec.tracker_key`): only its rows are claimed.
         self.tracker_key = tracker_key
+        #: The review list's desk (`review_request.Desk`), or None: this runner answers no request.
+        self.requests: review_request.Desk | None = None
         #: What each claim re-checks before a draft (`admitted`): required, so no runner claims
         #: unread (praxis#184 review: a canary runner built without a tracker reader drafted a closed
         #: issue's row).
@@ -728,28 +888,31 @@ class Runner:
 
     def run_row(self, claim: Claim, step: str, *, terminal: bool = False, reason: str = "",
                 reviewer: str = "") -> None:
-        """A claim's run row, and its heartbeat: every claim and step writes both, whatever the model."""
+        """A claim's run row, and its heartbeat: every claim and step writes both, whatever the model.
+        A terminal step's heartbeat is its run's ending record, written by the one writer of every
+        ending (`publish_ends`)."""
         self.ledger.record_run(claim, lane=self.lane, step=step, terminal=terminal, reason=reason,
                                reviewer=reviewer, family=self.draft_family,
                                policy_sha=self.policy_sha if step == "review" else None,
                                policy_rule=("tests_alone" if reviewer == "waived" else "required")
                                if step == "review" and self.policy_sha else None)
-        self.beat(claim, step, "ended" if terminal else "working")
+        if terminal:
+            self.publish_ends()
+        else:
+            self.beat(claim, step, "working")
 
     def beat(self, claim: Claim, step: str, status: str) -> None:
         if not self.heartbeat:
             return
         from nousergon_lib import agent_heartbeat as heartbeat
-        from nousergon_lib.agent_heartbeat import log
         now = datetime.now(UTC)
         self.claimed_at = self.claimed_at or heartbeat.iso(now)
-        ref = f"{claim.repo}#{claim.issue}"
-        outcome = heartbeat.send(heartbeat.record(
-            harness="praxis", session_id=claim.token, status=status, at=now, started_at=self.claimed_at,
-            agent_type=self.lane, model=self.lane, repo=claim.repo, doing=f"{step} {ref}", step=step,
-            ref=ref),
-            self.heartbeat)
-        log(claim.token, "heartbeat", outcome, "praxis-" + self.lane)
+        send_beat(self.heartbeat, claim.token, self.lane, claim.repo, claim.issue, step, status,
+                  self.claimed_at)
+
+    def publish_ends(self) -> int:
+        """`publish_ends` from this runner's pass and terminal steps."""
+        return publish_ends(self.ledger, self.heartbeat, "praxis-" + self.lane)
 
     def waived(self, now: datetime) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Return the shared review-free complexities and any active dated drafter waivers."""
@@ -780,14 +943,20 @@ class Runner:
         raw_credit = budget.get("credit")
         credits_map: dict[str, Any] = raw_credit if _is_dict(raw_credit) else {}
         result: dict[str, str | None] = {}
+        closed = self.ledger.payment_refused(["praxis-" + name for name in names], now - CREDIT_REST)
         for name in names:
             spec = self.models[name]
             meter = models.get(spec["meter_key"])
             if name in unavailable:
                 result[name] = f"unavailable: {unavailable[name]}"
                 continue
+            if (at := closed.get("praxis-" + name)) is not None:
+                result[name] = f"credit closed: its provider refused a call for payment at {at}"
+                continue
             meter_kind: Meter = spec["meter"]
             match meter_kind:
+                case "prepaid":
+                    result[name] = None  # The provider refuses at zero (`chat.credit_spent`).
                 case "credit":
                     credit = credits_map.get(name)
                     allowed = _is_dict(credit) and credit.get("allowed") is True
@@ -809,6 +978,9 @@ class Runner:
                         result[name] = None if verdict["allowed"] is True else verdict["reason"]
                         self.spend_left[name] = verdict["left_usd"] if verdict["allowed"] is True else 0.0
                         self.meters[name] = (meter, now)
+                        self.sources[spec["meter_key"]] = self.line_sources(name)
+                        if (figure := unpriced_call_usd(meter)) is not None:
+                            self.unpriced[spec["meter_key"]] = figure
                 case _:
                     assert_never(meter_kind)
         return result
@@ -846,8 +1018,11 @@ class Runner:
         from nousergon_lib.agent_heartbeat import log
 
         from praxis.telemetry import drain
-        # A claim's draft or review spends only what it held for its own model; nothing else.
-        claimed, model = step in ("draft", "review"), payload.get("reviewer", self.lane)
+        # A claim's draft or review spends only what it held for its own model; nothing else. An
+        # adopted pull request's draft step only checks out its head and calls no model: it holds none.
+        specification: object = payload.get("specification")
+        adopted = step == "draft" and _is_dict(specification) and bool(specification.get("adopt"))
+        claimed, model = step in ("draft", "review") and not adopted, payload.get("reviewer", self.lane)
         held, left = claimed and model in self.meters, {} if claimed else dict(self.spend_left)
         outcome, why = "error", ""
         if not ref and payload.get("tracker_repo") and payload.get("tracker_issue"):
@@ -865,8 +1040,12 @@ class Runner:
             if step == "review":
                 # The one validation of a review step's answer: an answer that is no verdict rides
                 # on as `invalid_verdict`, and the runner asks the next reviewer (`Runner.review`).
-                if (refused := review_result(result, payload["head"])) is not None:
+                if (refused := review_result(result, payload)) is not None:
                     result = {"invalid_verdict": refused.model_dump()}
+                    # Its reason after the code, masked and bounded (2026-12-24: the log said only
+                    # `invalid:contract_refused`, and `Refused.detail` was written nowhere an
+                    # operator reads).
+                    why = failure_tail(refused.detail)
                 label = review_label(str(payload.get("reviewer", "")), result, refused)
                 return result
             answered = result.get("reason") if _is_dict(result) and result.get("pushed") is False else None
@@ -895,20 +1074,27 @@ class Runner:
                 "reviewer": "waived", "reason": "review waived by the active policy",
                 "complexity": claim.specification["complexity"], "drafter": self.lane}
 
-    def review(self, claim: Claim, payload: dict[str, Any], reviewers: list[str]) -> dict[str, Any]:
+    def review(self, claim: Claim, payload: dict[str, Any], reviewers: list[str], *,
+               ask: Callable[[dict[str, Any], str], dict[str, Any]] | None = None) -> dict[str, Any]:
         """The first listed reviewer that answers. A failed call (a usage refusal, an outage), or a
         verdict its own named tests refuted, moves to the next allowed opposite-family reviewer at the
         same head, using no review round; a verdict is never re-asked. Refuted findings ride on, whole,
         as `refuted`. A reproduction the gate's sandbox could not run stops the walk: the item is held
-        uncounted like any step with no valid verdict, never judged on an unchecked finding."""
+        uncounted like any step with no valid verdict, never judged on an unchecked finding; one that
+        could not run for the host's or the network's fault (`records.HOST_FAULT_GATE_CODES`) adds
+        nothing to the REVIEW_FAULT_LIMIT count; it counts toward HOST_FAULT_LIMIT instead. `ask`
+        replaces the held claim's step (`call`) for a review request, which no item row holds."""
+        step = ask or partial(self.call, claim, "review")
         failures: list[str] = []
         invalid: dict[str, int] = {}
         refuted: list[dict[str, Any]] = []
+        host_fault = False
+        closed = 0  # Reviewers refused for payment: their lanes' budget stop, never a fault.
         for reviewer in reviewers:
             self.review_family = self.models[reviewer]["family"]
             started = time.monotonic()
             try:
-                review = self.call(claim, "review", {**payload, "reviewer": reviewer}, reviewer)
+                review = step({**payload, "reviewer": reviewer}, reviewer)
             except LostLease:
                 raise
             except (RuntimeError, ValueError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
@@ -921,13 +1107,19 @@ class Runner:
                     # or the command adapter contract): the next reviewer is asked, and the
                     # refusal is counted by its code.
                     failures.append(f"{reviewer}: {refused.code}: {refused.detail}")
+                    if refused.code == "credit_closed":
+                        closed += 1
+                        continue
                     invalid[refused.code] = invalid.get(refused.code, 0) + 1
                     refuted += [finding.model_dump(mode="json", exclude_none=True)
                                 for finding in refused.refuted]
                     if refused.code == "reproduction_could_not_run":
                         # A sandbox that cannot check findings cannot check the next reviewer's
                         # either: hold now, through the same retry record and fault count (PR #199
-                        # review: a bare runner fault dropped both and re-drafted every claim).
+                        # review: a bare runner fault dropped both and re-drafted every claim). A
+                        # host or network fault (the package index unreachable) is no reviewer's: it
+                        # never adds to the fault count, only to the wider HOST_FAULT_LIMIT one.
+                        host_fault = refused.gate_reason_code in HOST_FAULT_GATE_CODES
                         break
                     continue
                 review.update(seconds=time.monotonic() - started, reviewer=reviewer,
@@ -935,15 +1127,31 @@ class Runner:
                               **({"refuted": refuted} if refuted else {}))
                 return review
         # No valid verdict: never a round. The claim boundary holds the item uncounted to review this
-        # head again, or parks it once REVIEW_FAULT_LIMIT steps in a row gave none.
-        unavailable = ReviewUnavailable(failures, invalid, refuted)
+        # head again, or parks it once REVIEW_FAULT_LIMIT steps in a row gave none, or HOST_FAULT_LIMIT
+        # in a row found the host unable to reproduce.
         head, prior = payload.get("head"), claim.review_retry or {}
-        pushed_draft = bool(payload.get("branch")) and head != payload.get("base")
-        pushed = ({key: payload[key] for key in ("branch", "base", "target", "gated_tests")}
-                  | {"family": self.draft_family} if pushed_draft else {})
-        faults = prior.get("faults") if prior.get("head") == head else 0
-        unavailable.retry = {"head": head, **pushed, "faults": (faults if type(faults) is int else 0) + 1}
+        was_pushed = bool(payload.get("branch")) and head != payload.get("base")
+        # With no pushed draft to keep (an agent job, an issue found done) each uncounted stop would buy
+        # a new one, without end: that step counts.
+        budget = was_pushed and bool(closed) and closed == len(failures)
+        unavailable = (ReviewCreditClosed if budget else ReviewUnavailable)(failures, invalid, refuted)
+        pushed = pushed_draft(payload) | {"family": self.draft_family} if was_pushed else {}
+        def prior_count(key: str) -> int:
+            value = prior.get(key) if prior.get("head") == head else 0
+            return value if type(value) is int else 0
+        unavailable.retry = {"head": head, **pushed,
+                             "faults": prior_count("faults") + (0 if host_fault or budget else 1),
+                             "host_faults": prior_count("host_faults") + (1 if host_fault else 0)}
         raise unavailable
+
+    def budget_stop(self, claim: Claim, reason: str,
+                    review_retry: dict[str, Any] | None = None) -> tuple[str, str]:
+        """A model's budget closed, at the draft before any call or at the review
+        (`ReviewCreditClosed`): nothing about the item. It goes back where it was claimed from
+        uncounted, a pushed draft kept for its review (`review_retry`), and the lane stops at its
+        budget; admission passes a model its provider refused for payment over for CREDIT_REST."""
+        self.ledger.unclaim(claim, reason=reason, review_retry=review_retry)
+        return "budget_stop", reason
 
     def call(self, claim: Claim, step: str, payload: dict[str, Any], reviewer: str = "") -> dict[str, Any]:
         """One step of a held claim: its run row, the lease check, then the adapter."""
@@ -983,7 +1191,9 @@ class Runner:
 
     def refuse_review(self, claim: Claim, evidence: dict[str, Any],
                       reason: str, reason_code: ReasonCode, *, failed: bool = True) -> str:
-        """Record one failed review step, and commission a redesign when its budget is spent."""
+        """Record one failed review step; once its budget is spent the item stops for a person
+        (`REVIEW_EXHAUSTED`, an issue stop): its tracker notice carries the rounds' findings
+        (`intake.stop_comment`), and only a relabel starts a fresh review budget."""
         if failed:
             evidence["review_failure"] = {key: evidence.pop(key) for key in
                                           ("verdict", "reviewer_reason", "findings", "failed_reviewers")
@@ -1029,6 +1239,10 @@ class Runner:
             drain(self.ledger, self.trace_spool)
         self.store_gate_runs()
         self.ledger.recover()
+        # A slot that died while serve lived (killed, out of memory) left its claim held: released
+        # now by the next pass of any slot, never at its lease's end.
+        self.ledger.release_orphans()
+        self.publish_ends()
         rule = self.waived(datetime.now(UTC))
         self.record_policy(rule)
         names = list(dict.fromkeys(self.drafters + self.reviewers
@@ -1062,7 +1276,7 @@ class Runner:
                                  adopted.specification.get("marks"), rule[0])
             selection.update(result="claimed", author_family=family, reviewers_for_item=reviewers,
                              waived=waived, item=f"{adopted.repo}#{adopted.issue}")
-            self.ledger.record_selection(now, selection)
+            self.ledger.record_selection(now, selection, self.unpriced, self.sources)
             self.claimed_at = ""
             self.beat(adopted, "claimed", "working")
             return adopted, reviewers, waived
@@ -1087,7 +1301,8 @@ class Runner:
                               complexities=complexities, lane=drafter, visibilities=visibilities,
                               item=self.item, jobs=lane_jobs, declined=marks,
                               others=self.alternates(drafter), retry_own=same_drafter, before=before,
-                              passed=passed)))
+                              passed=passed,
+                              open_reviewers=reviewing_rows(self.models, eligible))))
                           is not None), None)
             if claim is not None:
                 selection["same_drafter_retry"] = same_drafter
@@ -1095,17 +1310,22 @@ class Runner:
         else:
             paired = any(reviewers for _, reviewers in pairs)
             selection["result"] = "idle" if paired else "wait: no allowed drafter with an allowed reviewer"
-            self.ledger.record_selection(now, selection)
+            self.ledger.record_selection(now, selection, self.unpriced, self.sources)
             return "idle" if paired else "budget_stop"
         marks = list(claim.specification.get("marks") or [])
-        reviewers = [r for r in review_chain(self.models, self.configured, self.reviewers, drafter, marks,
-                                             claim.visibility) if r in reviewers]
+        # The draft is this lane's, or the one the item keeps for its review, which another family may
+        # have written: then this lane's own model may be its reviewer.
+        kept = claim.review_retry or {}
+        family = (str(kept.get("family")) if kept.get("branch") and not claim.job
+                  else self.models[drafter]["family"])
+        reviewers = [r for r in review_chain(self.models, self.configured, self.reviewers, family, marks,
+                                             claim.visibility) if r in eligible]
         waiver = review_free(claim.specification.get("complexity"), marks,
                              self.lands_unreviewed(rule, drafter, job=claim.job))
         self.lane, self.draft_family = drafter, self.models[drafter]["family"]
         selection.update(result="claimed", drafter=drafter, reviewers_for_item=reviewers, waived=waiver,
                          item=f"{claim.repo}#{claim.issue}")
-        self.ledger.record_selection(now, selection)
+        self.ledger.record_selection(now, selection, self.unpriced, self.sources)
         self.claimed_at = ""
         self.beat(claim, "claimed", "working")
         return claim, reviewers, waiver
@@ -1117,13 +1337,16 @@ class Runner:
         unrouted) is retired with its reason code (`Ledger.retire`), never drafted nor counted, and
         the next is claimed. A tracker read that fails puts the item back uncounted and holds the lane
         (`ClaimHeld`), as GitHub's own failures hold every step. An adopted pull request is the
-        operator's route, never re-read here."""
+        operator's route, never re-read here, but lands only where an item may be drafted."""
         while (claim := take()) is not None:
-            if "adopt" in claim.specification:
-                return claim
+            routable = self.admission.routable
+            refused: tuple[issue_spec.ClaimRefusal, str] | None = None
             try:
-                refused = self.admission.refusal(
-                    claim.issue, str(claim.specification.get("target_repo") or claim.repo))
+                if "adopt" not in claim.specification:
+                    refused = self.admission.refusal(
+                        claim.issue, str(claim.specification.get("target_repo") or claim.repo))
+                elif routable is not None and claim.repo not in routable:
+                    refused = "no_landing_route", claim.repo
             except Exception as exc:  # noqa: BLE001 - unknown is never claimable: an uncounted hold.
                 reason = ISSUE_UNREAD + failure_summary(exc)
                 outage = github_outage(exc)
@@ -1227,31 +1450,39 @@ class Runner:
                                    "specification": claim.specification, "lane": self.lane,
                                    "run_id": claim.token, "draft_family": self.draft_family,
                                    "failures": list(claim.failures), "job": claim.job,
-                                   "rejected": list(claim.rejected)}
+                                   "rejected": list(claim.rejected),
+                                   "runner_faults": list(claim.runner_faults)}
         payload["review_failures"] = list(claim.review_failures)
         if (not claim.job and review_required(claim.specification.get("complexity"))
                 and len(claim.review_failures) >= self.review_round_limit):
             return "needs_fix", self.refuse_review(
-                claim, {}, "redesign required before another review", REVIEW_EXHAUSTED, failed=False)
+                claim, {}, "a person decides before another review", REVIEW_EXHAUSTED, failed=False)
         retry = claim.review_retry or {}
         if retry.get("branch") and not claim.job:
             # The last review step gave no valid verdict on this pushed draft: review it again at its
-            # head, under its own drafter's family, with no new draft (`adapters.GitAdapters.resume`).
+            # head, under its own drafter's family (whose reviewers `pick` chose), with no new draft
+            # (`adapters.GitAdapters.resume`).
             payload["review_retry"] = retry
             self.draft_family = str(retry.get("family"))
-            reviewers = [r for r in reviewers if self.models[r]["family"] != self.draft_family]
         started = time.monotonic()
         draft = self.call(claim, "draft", payload)
         draft["seconds"] = time.monotonic() - started
         if draft.get("unclaim") is True and draft.get("pushed") is False:
             # Nothing was sent to a model: the family's budget closed, or Praxis's own setup (fetch,
-            # worktree) failed. The item goes back to ready; a setup failure holds the lane, since
-            # every claim would fail the same way, and names its step for the operator's alarm.
+            # worktree) failed; or the landing gate never started for the draft (gate busy). The item
+            # goes back to ready; a setup failure holds the lane, since every claim would fail the
+            # same way, and names its step for the operator's alarm.
             reason = str(draft.get("reason") or "credit closed before a call was sent")
-            self.ledger.unclaim(claim, reason=reason)
             if type(draft.get("retry_at")) in (int, float):
                 self.retry_at = float(draft["retry_at"])
-            return ("setup_hold" if draft.get("setup") else "budget_stop"), reason
+            if draft.get("gate_busy") is True:
+                # The gate never started (`credit_tools.GateBusy`): uncounted, its work kept.
+                self.ledger.unclaim(claim, reason=reason)
+                return "gate_busy", reason
+            if not draft.get("setup"):
+                return self.budget_stop(claim, reason)
+            self.ledger.unclaim(claim, reason=reason)
+            return "setup_hold", reason
         if (draft.get("pushed") is False and not claim.job and claim.runner_faults and not claim.failures
                 and not claim.review_failures and code(str(draft.get("reason") or "")) == "spec_blocked"
                 and not any(r.startswith(RUNNER_SPEC_BLOCKED) for r in claim.runner_faults)):
@@ -1271,8 +1502,11 @@ class Runner:
             # An agent job splits, rewrites or closes the issue; it never lands a draft of its own.
             return "needs_fix", self.fail(claim, draft, reason="an agent job may not push a draft")
         head, branch = drafted(draft, self.draft_family)
-        payload.update(head=head, branch=branch, base=draft.get("base", ""), target=draft.get("target"),
-                       gated_tests=draft.get("gated_tests") or [])
+        # Everything review and landing read of the pushed draft (`records.PUSHED_DRAFT`), among it
+        # the listed files it left unchanged with its drafter's reasons, and its review rubric.
+        payload.update(pushed_draft(draft), head=head, branch=branch, base=draft.get("base", ""),
+                       target=draft.get("target"), gated_tests=draft.get("gated_tests") or [],
+                       gated_checks=draft.get("gated_checks") or [])
         self.ledger.advance(claim, "drafted", head=head, evidence=draft)
         # Shared policy or a dated drafter waiver: land on checks alone, recorded as waived, never as
         # a pass. A waiver never reaches a red line: a waived draft's exact range is checked first,
@@ -1427,24 +1661,25 @@ class Runner:
 
         resolved = self.ledger.resolve_landings(find)
         settled = self.ledger.settle_merges(inspect or native_state, read_again_seconds=read_again_seconds)
+        landing = getattr(self.adapters, "landing", None)
+        if isinstance(landing, LandingCallbacks):
+            for row in self.ledger.follow_ups():
+                # One row's failure (a transport or token error) is logged and left due; the other
+                # due rows still run this pass.
+                try:
+                    done = follow_up(landing, row)
+                except Exception as exc:  # noqa: BLE001 - retried by the next pass, never fatal.
+                    log(f"{row['repo']}#{row['issue']}", "follow_up", f"retry:{type(exc).__name__}",
+                        "praxis-tracker")
+                    continue
+                if done:
+                    self.ledger.noticed(str(row["repo"]), int(row["issue"]), str(row["marker"]))
         return {**settled, **{f"landing_{key}": count for key, count in resolved.items()}}
-
-    def open_redesign(self, repo: str, issue: int, epoch: int) -> int:
-        """Use the tracker adapter to deliver a recorded request without a model call."""
-        try:
-            result = self.adapters.invoke("redesign", {
-                "tracker_repo": repo, "tracker_issue": issue, "review_epoch": epoch,
-            })
-        except (KeyError, subprocess.TimeoutExpired) as exc:
-            raise RuntimeError("redesign adapter unavailable") from exc
-        replacement = result.get("issue")
-        if type(replacement) is not int or replacement <= 0 or replacement == issue:
-            raise ValueError("redesign receipt requires a new issue number")
-        return replacement
 
     def once(self) -> str:
         self.reconcile(read_again_seconds=READ_AGAIN_SECONDS)
-        self.ledger.open_redesign(self.open_redesign, tracker_key=self.tracker_key)
+        if (answered := self.request()) is not None:
+            return answered
         try:
             picked = self.pick()
         except ClaimHeld as held:
@@ -1460,6 +1695,13 @@ class Runner:
             # Never write through a superseded token or claim that an uncertain merge failed.
             self.ledger.recover()
             outcome, reason = "lease_lost", "claim lost; inspect external effects"
+        except ReviewCreditClosed as stop:
+            try:
+                outcome, reason = self.budget_stop(
+                    claim, "credit closed at review: " + failure_tail("; ".join(stop.failures)), stop.retry)
+            except LostLease:
+                self.ledger.recover()
+                outcome, reason = "lease_lost", "claim lost; inspect external effects"
         except Exception as exc:  # noqa: BLE001 - claim boundary; records chain_error and releases lease.
             outage = github_outage(exc)
             # GitHub's own failure says nothing about the item: it is held uncounted like a setup
@@ -1467,7 +1709,8 @@ class Runner:
             # GitHub may have half done (a server error while opening its pull request) stays uncertain.
             # A model route no reviewer could reach (`RouteUnavailable`), or any other part of the
             # runner that could not run (`RunnerUnavailable`), is held the same way.
-            parked = isinstance(exc, ReviewUnavailable) and exc.retry["faults"] >= REVIEW_FAULT_LIMIT
+            parked = isinstance(exc, ReviewUnavailable) and (
+                exc.retry["faults"] >= REVIEW_FAULT_LIMIT or exc.retry["host_faults"] >= HOST_FAULT_LIMIT)
             held = ((outage is not None and (self.step not in UNCERTAIN or outage.throttled))
                     or isinstance(exc, RunnerUnavailable)) and not parked
             reason, evidence = ((f"{RUNNER_FAILED}{self.step}: {failure_summary(exc)}",
@@ -1486,7 +1729,10 @@ class Runner:
                 elif isinstance(exc, ReviewUnavailable):
                     # The backstop: a person fixes the reviewers; never counted against the item.
                     reason = (f"review could not produce a verdict: {exc.retry['faults']} review steps in a "
-                              f"row gave none at {exc.retry['head']}")
+                              f"row gave none at {exc.retry['head']}"
+                              + (f"; {exc.retry['host_faults']} found the host unable to reproduce"
+                                 if exc.retry["host_faults"] else "")
+                              + (f": {failure_tail('; '.join(exc.failures))}" if exc.failures else ""))
                     self.ledger.advance(claim, "needs_fix", reason=reason, reason_code="review_unavailable",
                                         evidence={**(evidence or {}), "review_retry": exc.retry},
                                         job_failure=False)
@@ -1500,8 +1746,6 @@ class Runner:
             self.run_row(claim, outcome, reason=reason, terminal=True)
             self.reason = reason
             self.release(claim, outcome)
-        if outcome == "needs_fix":
-            self.ledger.open_redesign(self.open_redesign, token=claim.token, tracker_key=self.tracker_key)
         if outcome == "pending_merge" and self.reconcile(read_again_seconds=READ_AGAIN_SECONDS):
             row = self.ledger.get(claim.repo, claim.issue)
             if row["stage"] in ("landed", "needs_fix"):
@@ -1523,6 +1767,113 @@ class Runner:
                         ref=f"{claim.repo}#{claim.issue}", label=outcome + (
                             f" {code(self.reason)}" if outcome in ("needs_fix", "setup_hold") and self.reason
                             else ""))
+
+
+    def request(self) -> str | None:
+        """Answer the oldest waiting review request (`review_request`), or None when none waits or
+        no reviewer may take it now, so the pass goes on to the items. The claim boundary of a
+        request, as `once` is an item's: a request a later round superseded, or whose lease ran out,
+        posts nothing; a runner fault or a step with no valid verdict puts it back to wait and holds
+        the lane, as for an item."""
+        if self.requests is None or (taken := self.ledger.claim_request(self.lease_seconds)) is None:
+            return None
+        claim = Claim(repo=taken["repo"], issue=taken["pull"], token=taken["claim_token"],
+                      specification={"review_request": taken["prompt"], "repo": taken["repo"],
+                                     "pull": taken["pull"], "round": taken["round"]},
+                      visibility="private")
+        outcome, self.reason = "setup_hold", ""
+        try:
+            outcome = self.answer(self.requests, claim, taken["head"])
+        except LostLease:
+            outcome = "review_superseded"
+        except Exception as exc:  # noqa: BLE001 - claim boundary: the request waits again, uncounted.
+            outage = github_outage(exc)
+            self.retry_at = outage.retry_at if outage is not None else None
+            self.reason = f"review request held: {failure_summary(exc)}"
+            self.ledger.unclaim_request(claim.token, self.reason)
+            self.ledger.unclaim_request(claim.token, self.reason, stage="posted")
+        finally:
+            self.release(claim, outcome or "idle")
+        return outcome
+
+    def answer(self, desk: review_request.Desk, claim: Claim, head: str) -> str | None:
+        """Review one claimed request's pull request at its exact head, through the steps an adopted
+        pull request takes to review (its `draft` step checks the head out, then `review`), and post
+        the one verdict comment. No landing step is reachable from here."""
+        repo, pull, ref = claim.repo, claim.issue, f"{claim.repo}#{claim.issue}"
+        transport = desk.connect(repo)
+        read = read_pull(transport, repo, pull)
+        if why := review_request.moved(read, head):
+            return self.end_request(claim, "cancelled", why)
+        # A verdict already on the pull request for this head (an earlier reviewer's, or this
+        # request's own retry after a lost answer) answers it: one comments read per claim, never
+        # per idle tick, and no model call.
+        if review_request.answered(issue_comments(transport, repo, pull), head):
+            return self.end_request(claim, "cancelled", "already_answered")
+        _, branch, source = review_request.head_of(read)
+        if source != repo:
+            return self.end_request(claim, "refused", "fork_pull_request")
+        writer = review_request.writer_family(commit_messages(transport, repo, pull), branch, desk.settings)
+        if writer is None:
+            return self.end_request(claim, "refused", "writer_family_unknown")
+        prompt = claim.specification["review_request"]
+        visibility = (self.publish({"target_repo": repo, "review_request": prompt})[0]
+                      if self.publish is not None else "private")
+        claim = Claim(repo=repo, issue=pull, token=claim.token, specification=claim.specification,
+                      visibility=visibility)
+        configured = [r for r in self.reviewers if self.models[r]["family"] != writer
+                      and reviews(self.models[r], visibility, [])]
+        if not configured:
+            return self.end_request(claim, "refused", "no_cross_family_reviewer")
+        refusals = self.refusals(self.adapters.invoke("budget", {"lane": self.lane, "models": configured}),
+                                 datetime.now(UTC), configured)
+        if not (eligible := [r for r in configured if refusals[r] is None]):
+            self.ledger.unclaim_request(claim.token, "no reviewer of another family may run now: "
+                                        + "; ".join(f"{r}: {refusals[r]}" for r in configured))
+            return None
+        adoption = {"pull": pull, "head": head, "branch": branch, "author_family": writer}
+        payload: dict[str, Any] = {"repo": repo, "claim": claim.token, "run_id": claim.token, "issue": pull,
+                                   "lane": self.lane, "specification": {"adopt": adoption}}
+        checked = self.invoke("draft", payload, ref=ref)
+        if checked.get("unclaim") is True:
+            raise RunnerUnavailable(str(checked.get("reason") or "the head could not be checked out"))
+        if checked.get("drafted") is not True or checked.get("head") != head:
+            return self.end_request(claim, "cancelled", "head_moved")
+        self.draft_family = writer
+
+        def ask(step: dict[str, Any], _reviewer: str) -> dict[str, Any]:
+            if not self.ledger.request_held(claim.token):
+                raise LostLease("review request no longer held")
+            return self.invoke("review", step, ref=ref)
+        review = self.review(claim, {"repo": repo, "claim": claim.token, "run_id": claim.token, "head": head,
+                                     "base": checked.get("base"), "branch": branch, "draft_family": writer,
+                                     "specification": claim.specification, "gated_tests": []},
+                             eligible, ask=ask)
+        if review.get("family") in ("", writer) or review.get("family") != self.review_family:
+            return self.end_request(claim, "refused", "same_family_reviewer")
+        if why := review_request.moved(read_pull(transport, repo, pull), head):
+            return self.end_request(claim, "cancelled", why)
+        verdict = {key: review.get(key)
+                   for key in ("verdict", "family", "reviewer", "reviewer_reason", "findings")}
+        if not self.ledger.settle_request(claim.token, "posted", verdict=verdict):
+            return "review_superseded"
+        try:
+            comment_once(transport, repo, pull, review_request.verdict_comment(
+                review, head, round_=int(claim.specification["round"]), writer=writer))
+        except Exception:
+            self.ledger.unclaim_request(claim.token, "verdict comment not posted", stage="posted")
+            raise
+        log(claim.token, f"review_request {ref}", f"posted {verdict['verdict']} by {verdict['family']}",
+            "praxis-" + self.lane)
+        return "review_posted"
+
+    def end_request(self, claim: Claim, stage: str, reason: review_request.RequestReason) -> str:
+        """Settle a held request without a verdict, logged once with its reason code."""
+        self.reason = reason
+        settled = self.ledger.settle_request(claim.token, stage, reason)
+        log(claim.token, f"review_request {claim.repo}#{claim.issue}", f"{stage} {reason}",
+            "praxis-" + self.lane)
+        return f"review_{stage}" if settled else "review_superseded"
 
 
 def roles(config: dict[str, Any], models: dict[str, dict[str, Any]], args: argparse.Namespace,
@@ -1547,6 +1898,19 @@ def waiver(config: dict[str, Any], models: dict[str, dict[str, Any]],
     if args.canary and not models[args.canary]["draft"]:
         return None
     return config.get("review_waiver")
+
+
+def draft_grace(config: dict[str, Any], timeout: int, lease: int) -> int:
+    """Pure. The draft step's grace (`process.STEP_GRACE`): the native gate's permit wait
+    (`records.GateHost`), cut to what the fixed lease has over its four command timeouts and 60
+    seconds, so a claim never outlives its lease, and to STEP_SECONDS_MAX. None for an operator's
+    own commands, whose gate Praxis does not run."""
+    native = config.get("native")
+    if not _is_dict(native):
+        return 0
+    from praxis.records import GateHost
+    wait = native.get("gate_permit_wait_seconds", GateHost.model_fields["permit_wait_seconds"].default)
+    return max(0, min(int(wait), lease - (4 * timeout + 60), STEP_SECONDS_MAX - timeout))
 
 
 def runner(
@@ -1593,8 +1957,9 @@ def runner(
     admission = admission_of(native, tracker, landing)
     spool = config.get("native", {}).get("trace_spool")
     gate_runs = config.get("native", {}).get("gate_runs_spool")
-    return Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
-                  CommandAdapters(commands, timeout, github_token_env=token_env, landing=landing),
+    built = Runner(Ledger(os.environ[config["dsn_env"]], calendar=SweepCalendar(**config["sweep_day"])),
+                  CommandAdapters(commands, timeout, github_token_env=token_env, landing=landing,
+                                  draft_grace_seconds=draft_grace(config, timeout, lease)),
                   lease_seconds=lease, models=models,
                   trace_spool=Path(spool) if spool else None,
                   gate_runs=Path(gate_runs) if gate_runs else None, drafters=drafters, reviewers=reviewers,
@@ -1607,6 +1972,23 @@ def runner(
                   draft_slots=config.get("slots") or {},
                   tracker_key=issue_spec.tracker_key(tracker) if isinstance(tracker, str) else None,
                   admission=admission)
+    built.requests = requests_desk(config, landing)
+    return built
+
+
+def requests_desk(config: Mapping[str, Any], landing: LandingCallbacks | None) -> review_request.Desk | None:
+    """The runner's review-request desk from the runtime document's `review_requests` (the host's
+    review list settings), with GitHub reached through the operator's per-repository token; None
+    without a list or an operator's credentials, so such a runner answers no request."""
+    settings = config.get("review_requests")
+    if not _is_dict(settings) or landing is None:
+        return None
+    native: Mapping[str, Any] = config.get("native") or {}
+    hub: object = native.get("github")
+    api: object = hub.get("api") if _is_dict(hub) else None
+    address = api if isinstance(api, str) and api else API
+    return review_request.Desk(settings=cast(Any, settings), connect=lambda repo: http_transport(
+        landing.github_token("review", {"repo": repo}), api=address))
 
 
 UNLABELLED = "unlabelled"
@@ -1639,7 +2021,7 @@ def admission_of(native: Mapping[str, Any], tracker: str | None,
             reader = no_reader("no tracker token in the configured environment")
     if not isinstance(label, str) or not label.strip():
         label, reader = UNLABELLED, no_reader("no ready label configured")
-    routable = (frozenset(repo for repo, route in routes.items() if issue_spec.landing_route(route))
+    routable = (frozenset(repo for repo, route in routes.items() if issue_spec.draft_route(route))
                 if _is_dict(routes) else None)
     return Admission(tracker=tracker or "", ready_label=label, routable=routable, read_issue=reader)
 

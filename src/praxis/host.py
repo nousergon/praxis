@@ -6,13 +6,16 @@ deployment fact once. The runner and its native adapters read the rendered runti
 (`runtime`); a hook is this command again, so no host script beside the package is needed.
 
 `serve` is the always-on service: one worker process per configured slot (`work`) and one tick that
-runs tracker intake and wakes idle slots only when intake left them work or a pull request awaits
-GitHub. Each loop it rewrites its serve record; `beat` (run by the operator's scheduler) sends the
-heartbeat only while `health` holds (live loop, recent intake, a recent completed pass on every
-slot), so any stop shows as the alarm's gap. The tick is the ledger's one rhythm: an idle slot
-makes no database contact of its own, so a scale-to-zero database sleeps between idle ticks. While
-work is in flight serve also passes between ticks (`pass_seconds`), so a red check, a merge or a
-requeue is acted on within minutes rather than at the next tick.
+runs tracker intake and wakes idle slots only when intake left them work, or one slot when a waiting
+pull request changed on GitHub. Each loop it rewrites its serve record; `beat` (run by the
+operator's scheduler) sends the heartbeat only while `health` holds (live loop, recent intake, a
+recent completed pass on every slot), so any stop shows as the alarm's gap. An idle slot makes no
+database contact of its own: it rests until serve wakes it. While work is in flight serve also
+passes between ticks (`pass_seconds`), so a red check, a merge or a requeue is acted on within
+minutes rather than at the next tick. Once a ledger pass leaves nothing to do but wait on GitHub,
+serve rests (`Watch`): it asks GitHub alone, every quiet check and on each idle tick, whether the
+ready listing or a waiting pull request changed, and touches the ledger only when one did, so a
+scale-to-zero ledger database sleeps for as long as Praxis has no work.
 """
 from __future__ import annotations
 
@@ -32,16 +35,17 @@ import threading
 import time
 import traceback
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import redirect_stderr, suppress
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager, redirect_stderr, suppress
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 from urllib.parse import quote
 
 import yaml
+from nousergon_lib import host_deploy
 from nousergon_lib.agent_heartbeat import log
 from nousergon_lib.github_app import mode_token
 from nousergon_lib.yaml_strict import safe_load_unique
@@ -54,10 +58,12 @@ from praxis import (
     github,
     intake,
     issue_spec,
+    ledger,
     metrics,
     policy,
     records,
     retention,
+    review_request,
     sandbox,
     work_policy,
 )
@@ -68,16 +74,19 @@ from praxis.ledger import Ledger
 from praxis.models import table
 from praxis.process import (
     CREDENTIAL_PROGRAM,
+    GATE_RUN_ID,
     PACKAGE_DIR,
+    REGENERATED,
+    UNCLASSIFIED_CHILD_FAILURE,
     Refusal,
     WorkerProcess,
     configured_slots,
     credential_failure,
+    exception_name,
     failure_summary,
     masked,
     memory_room,
     release_tools,
-    seconds_until_tick,
     start_workers,
     wake_workers,
     work,
@@ -85,16 +94,15 @@ from praxis.process import (
 from praxis.process import credential_helper as helper_value
 from praxis.records import (
     HOST_CONFIG,
-    PINNED_CONFIG,
     PUSH_MODE,
     ROUTE_SETTINGS,
     SCHEMAS,
     TRACKER_MODE,
     CycleReport,
-    DeployRelease,
     GateHost,
     HostConfigSpec,
     app_grants,
+    config_changes,
     declared_conditions,
     github_login,
     schema,
@@ -108,6 +116,7 @@ from praxis.run import (
     draft_order,
     drafting_rows,
     eligible_drafters,
+    publish_ends,
     run_with_landing,
     runner,
     validate_order,
@@ -138,6 +147,12 @@ TICK_SECONDS = 1800
 #: a fifth of a GitHub App installation's floor of 5,000.
 IN_FLIGHT_SECONDS = 90
 GITHUB_CALLS_PER_HOUR = 1000
+#: How often serve, while the ledger rests (`Watch`), asks GitHub alone whether work arrived: a newly
+#: labelled issue is taken within about two minutes, and the ledger database is never woken to learn
+#: that nothing did.
+QUIET_CHECK_SECONDS = 120
+#: The tick steps that make no ledger call, run on the idle tick while the ledger rests.
+RESTING_STEPS = frozenset({"alert_intake"})
 #: GitHub calls one pass makes beyond those per route: the ready listing (one page per 100 issues).
 PASS_CALLS = 1
 #: GitHub calls one read of a pending pull request makes at most (`adapters.GitAdapters.state`): the
@@ -150,6 +165,13 @@ LOOP_SECONDS = 5.0
 #: Liveness: the serve record is rewritten every loop, so one older than this means the process is
 #: stuck or gone (24 loops: a slow config read or slot start never reaches it).
 FRESH_SECONDS = 120.0
+#: A tick still running this long after it started reads as stuck: `live` turns false and names it.
+#: The serve record's `at` is refreshed by its own timer while a tick runs (`beating`), so a long tick
+#: never reads as a dead loop (2026-12-24: a first tick of about 4.5 minutes, the day's `git gc` over
+#: five checkouts, failed a deploy's health window); this deadline is what still catches a hung one.
+#: No configuration key bounds a whole tick, so it is one tick period: a tick running past it has
+#: already cost the next tick's intake, and it sits six times above the longest measured tick.
+TICK_DEADLINE_SECONDS = TICK_SECONDS
 #: Failed intake ticks tolerated before the host reads unhealthy: three in a row is 90 minutes
 #: without admission. One failure is retried by the next tick on its own.
 PROGRESS_TICKS = 3
@@ -159,31 +181,87 @@ PROGRESS_SECONDS = PROGRESS_TICKS * TICK_SECONDS + FRESH_SECONDS
 #: A slot that exited is restarted no sooner than this.
 RESTART_SECONDS = 60.0
 MAX_SLOTS_PER_LANE = 8
-#: The intake counts that mean an item became claimable.
-READY_COUNTS = ("admitted", "refreshed", intake.ADOPTED, "requeued")
+#: The intake count of review requests newly waiting (`review_intake`), and of all that wait.
+REVIEWS_ADMITTED, REVIEWS_WAITING = "review requests admitted", "review requests waiting"
+#: The intake counts that mean an item, or a review request, became claimable.
+READY_COUNTS = ("admitted", "refreshed", intake.ADOPTED, "requeued", REVIEWS_ADMITTED)
 #: The steps whose GitHub calls are made on the tracker, not on the item's repository.
-TRACKER_STEPS = frozenset({"file", "redesign"})
+TRACKER_STEPS = frozenset({"file"})
 #: The Git host the GitHub App serves (its credential helper refuses any other).
 GIT_HOST = "github.com"
 
 STOP = threading.Event()
 WAKE = threading.Event()
+#: Set by SIGHUP (`systemctl reload`): serve judges the configuration `current` links now
+#: (`reloaded`) at the top of its next loop, never inside a tick.
+RELOAD = threading.Event()
 
 
 def load(path: Path) -> HostConfigSpec:
     """The validated host configuration at `path` (YAML or JSON), or a ValueError naming each
     failed field. A key the record does not declare, or one a mapping repeats, refuses the file.
-    The one reader of the host configuration file, beside `pin`."""
+    The one reader of the host configuration file."""
     return validated(HOST_CONFIG, parsed(path))
 
 
-def pin(path: Path) -> DeployRelease:
-    """The Praxis pin (`deploy.release`) of the host configuration at `path`, or a ValueError naming
-    each failed field. The running deployer reads a fetched configuration only through this: the
-    pin's own fields are strict, and any other key, known to this release or not, is ignored
-    (`records.PinnedConfig`), so a newer or older release's configuration never blocks the deploy
-    that installs it. The candidate release validates the whole file (`config check`, `qualify`)."""
-    return validated(PINNED_CONFIG, parsed(path))["deploy"]["release"]
+def beside(directory: Path, name: str) -> dict[str, bytes]:
+    """Every file in a release's configuration directory but its configuration file `name`, by
+    relative path, with its bytes."""
+    found: dict[str, bytes] = {}
+    for entry in sorted(directory.rglob("*")):
+        relative = entry.relative_to(directory).as_posix()
+        if entry.is_file() and relative != name:
+            found[relative] = entry.read_bytes()
+    return found
+
+
+@dataclass(frozen=True)
+class Reload:
+    """Whether a worker running the configuration file `running` may take `candidate` without a
+    restart (`reload_plan`): the candidate's validated configuration and the reloadable keys that
+    changed, or the refusal that makes it a restart."""
+    config: HostConfigSpec | None
+    changed: tuple[str, ...]
+    refusal: str | None
+
+
+def reload_plan(running: Path, candidate: Path) -> Reload:
+    """The one judgement of a configuration reload, made by the deploy that sends it and by the
+    serve that takes it. The candidate is validated as at startup (`load`); it is refused when it
+    is invalid, when any restart-only key changed (`records.config_changes`), or when any other file
+    of its release's configuration directory differs from the running one's, which a running process
+    may read by path."""
+    try:
+        new = load(candidate)
+    except (OSError, ValueError) as invalid:
+        return Reload(None, (), "invalid: " + failure_summary(invalid))
+    try:
+        old = load(running)
+    except (OSError, ValueError) as unreadable_running:
+        return Reload(None, (), "running configuration unreadable: " + failure_summary(unreadable_running))
+    reloadable, restart = config_changes(old, new)
+    if restart:
+        return Reload(None, (), "restart-only keys changed: " + ", ".join(restart))
+    others = beside(running.parent, running.name), beside(candidate.parent, candidate.name)
+    if differ := sorted(name for name in others[0].keys() | others[1].keys()
+                        if others[0].get(name) != others[1].get(name)):
+        return Reload(None, (), "files beside the configuration changed: " + ", ".join(differ))
+    return Reload(new, tuple(reloadable), None)
+
+
+def reloaded(link: Path, running: Path) -> tuple[Path, dict[str, Any]]:
+    """Serve's answer to SIGHUP: the configuration file it runs from next, and the record of the
+    decision (`outcome` reloaded, refused or unchanged; the release it judged; the keys that
+    changed; the refusal's reason). `link` is the `--config` path serve was started with, resolved
+    again now; a refusal keeps `running`."""
+    candidate = Path(os.path.realpath(link))
+    decision: dict[str, Any] = {"at": time.time(), "release": str(candidate), "keys": [], "reason": None}
+    if candidate == running:
+        return running, {**decision, "outcome": "unchanged"}
+    plan = reload_plan(running, candidate)
+    if plan.refusal is not None:
+        return running, {**decision, "outcome": "refused", "reason": plan.refusal}
+    return candidate, {**decision, "outcome": "reloaded", "keys": list(plan.changed)}
 
 
 def parsed(path: Path) -> object:
@@ -246,7 +324,9 @@ class Step:
 
 
 def gate_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
-    return judge(gate_host(config, args.repo), args.base, args.reproduce)
+    regenerated = os.environ.get(REGENERATED)
+    return judge(gate_host(config, args.repo), args.base, args.reproduce,
+                 Path(regenerated) if regenerated else None, os.environ.get(GATE_RUN_ID), args.declared)
 
 
 @dataclass(frozen=True)
@@ -271,7 +351,7 @@ def alert_intake_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[
     if spec is None:
         return {"status": "not configured"}
     moment = cast(Tick, args.tick)
-    routable = frozenset(repo.split("/")[1] for repo in config["routes"])
+    routable = frozenset(repo.split("/")[1] for repo in records.drafted(config["routes"]))
 
     def emit(run: str, name: str, outcome: str, /, **_fields: object) -> None:
         log(run, name, outcome, "praxis-serve")
@@ -301,8 +381,9 @@ def quarantined(config: HostConfigSpec) -> int:
 
 
 def alert_transport() -> metrics.Publish:
-    """The fleet's alert transport (`krepis.alerts.publish`, the host extra), imported on first use."""
-    return cast(metrics.Publish, importlib.import_module("krepis.alerts").publish)
+    """The fleet's alert transport, the `krepis.alerts` module itself (the host extra), imported on
+    first use: it carries both halves `metrics.Publish` calls, `publish` and `publish_clear`."""
+    return cast(metrics.Publish, importlib.import_module("krepis.alerts"))
 
 
 def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
@@ -314,7 +395,9 @@ def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, 
     moment, store = cast(Tick, args.tick), S3(config["region"])
     conditions = declared_conditions(config.get("signals", {}))
     budget = config.get("signals", {}).get("budget")
-    expected_meters: set[str] = {"draft", "review", *budget["lines"]} if budget is not None else set()
+    expected_meters: set[str] = set()
+    if budget is not None:
+        expected_meters = {"draft", *budget["lines"], *(["review"] if "credit" in budget else [])}
     return metrics.tick(measured, conditions, moment.ledger, store.write, alert_transport(),
                         meters=meters(config, moment.now)["models"], expected_meters=expected_meters,
                         reports={**moment.reports, "gate_runs": {"quarantined": quarantined(config)}},
@@ -323,7 +406,7 @@ def metrics_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, 
 
 def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
     """Bound Praxis's own disk use (`retention`): release claim worktrees no live claim holds,
-    prune the landing gate's cache while no gate runs, age out each configured CLI home's session
+    bound the landing gate's whole cache while no gate runs, age out each configured CLI home's session
     and log files, compact each routed checkout's Git objects once a sweep day, and age out clone
     staging directories and cycle reports; then size the state root and each configured
     `retention.measured_roots`. Its report is the tick's log line and the measurement pass's facts."""
@@ -347,9 +430,13 @@ def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str
     retention.worktrees(sweep, Path(document["native"]["worktrees"]), moment.ledger.leased_tokens,
                         config["runner"]["lease_seconds"], now, release)
     slots = config["adapters"].get("gate_concurrency", GateHost.model_fields["concurrency"].default)
-    ran = retention.gate_cache(sweep, root / GATE_CACHE, root / GATE_PERMITS, slots,
-                               day=day, now=now, max_age=max_age, binary=release_tools()[0]["uv"],
-                               max_bytes=kept.get("gate_cache_max_bytes", retention.GATE_CACHE_MAX_BYTES))
+    # Over its bound, the gate cache pass drains the gates for as long as a gate waits for a permit:
+    # the measured wait within which every normal gate run on the host ended (`records.GateHost`).
+    drain = config["adapters"].get("gate_permit_wait_seconds",
+                                   GateHost.model_fields["permit_wait_seconds"].default)
+    retention.gate_cache(sweep, root / GATE_CACHE, root / GATE_PERMITS, slots, day=day, now=now,
+                         max_age=max_age, binary=release_tools()[0]["uv"], drain_seconds=drain,
+                         max_bytes=kept.get("gate_cache_max_bytes", retention.GATE_CACHE_MAX_BYTES))
     retention.cli_logs(sweep, map(Path, kept.get("cli_homes", [])), now=now, max_age=max_age)
     retention.compact(sweep, [checkout_path(config, repo) for repo in checkouts], day=day, max_age_days=days)
     routed = {checkout_path(config, repo).name for repo in config["routes"]}
@@ -357,7 +444,7 @@ def retention_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str
                     now=now, max_age=max_age, keep=routed)
     retention.stale(sweep, "cycle_reports", root / REPORTS, retention.CYCLE_REPORT, now=now, max_age=max_age)
     measured = map(Path, kept.get("measured_roots", []))
-    return {**sweep.report(root, list(measured)), "gate_cache": "pruned" if ran else "gate running"}
+    return sweep.report(root, list(measured))
 
 
 #: The one registry of step kinds the runner or the tick calls. Rendering, dispatch and
@@ -368,7 +455,8 @@ STEPS: dict[str, Step] = {
     "close": Step("close_command", "host", close_step, help="close one tracker issue found done (stdin)"),
     "gate": Step("check", "route", gate_step, ("--repo", "{repo}", "--base", "{base}"),
                  help="the route's landing gate on the draft worktree (cwd)", status=exit_status,
-                 options=(("--reproduce", "only run this pytest node, for a review finding; repeatable"),)),
+                 options=(("--reproduce", "only run this pytest node, for a review finding; repeatable"),
+                          ("--declared", "one check the issue declares, run when it is static; repeatable"))),
     "budget": Step("budget_command", "host", budget_step,
                    help="every budget meter the runner reads (the budget adapter's hook)"),
     "alert_intake": Step("alert_intake", "tick", alert_intake_step),
@@ -405,7 +493,7 @@ def credential_helper(config: HostConfigSpec) -> str:
     """The Git `credential.helper` value for every checkout: the GitHub App helper by its Git name,
     minting push-mode tokens from the derived grants. Git finds it on the worker's PATH, which leads
     with the running release's scripts (`deploy.units`), so no stored value names a release's
-    virtualenv, which `deploy.prune` removes (2026-12-22: every draft push failed on a pruned one)."""
+    virtualenv, which the deployer prunes (2026-12-22: every draft push failed on a pruned one)."""
     return helper_value(grants_file(config), PUSH_MODE)
 
 
@@ -455,11 +543,14 @@ def runtime(config: HostConfigSpec, prefix: Sequence[str]) -> dict[str, Any]:
         "github": {"tracker_repo": config["tracker"], "ready_label": config["intake"]["ready_label"],
                    "token_env": TOKEN_ENV,
                    "api": config.get("github_api", github.API),
-                   "login": github_login(config["commit_identity"])},
+                   "login": github_login(config["commit_identity"]),
+                   **({"ask_label": label} if (label := config.get("ask_label")) else {})},
         **{key: argv for key, argv in rendered.items() if " " not in key},
     }
     top: dict[str, Any] = {"dsn_env": DSN_ENV, "heartbeat": {"destination": config["heartbeat_destination"]},
-                           "native": native}
+                           "native": native,
+                           **({"review_requests": dict(requests)}
+                              if (requests := config.get("review_requests")) is not None else {})}
     return {**config["runner"], **top, "native": {**config["adapters"], **native}}
 
 
@@ -471,14 +562,22 @@ def write(target: Path, text: str) -> None:
     os.replace(handle.name, target)
 
 
-def publish(config: HostConfigSpec, path: Path) -> Path:
-    """Write the derived files, atomically: the runtime document (`<state_root>/runtime.json`,
-    returned) and the App grants the credential helper reads."""
+def publish(config: HostConfigSpec, path: Path, target: Path | None = None) -> Path:
+    """Write the derived files, atomically: the runtime document (`<state_root>/runtime.json`, or
+    `target`; returned) and the App grants the credential helper reads."""
     grants = app_grants(config).model_dump(exclude_none=True)
     write(grants_file(config), yaml.safe_dump({"github_app": grants}))
-    target = Path(config["state_root"]) / "runtime.json"
+    target = target or Path(config["state_root"]) / "runtime.json"
     write(target, json.dumps(runtime(config, hook(path)), sort_keys=True))
     return target
+
+
+def pass_runtime(config: HostConfigSpec, lane: str) -> Path:
+    """The runtime document of this process's claim pass, beside its cycle report: written once at
+    the pass's start and read by its runner and every adapter child it starts (each reopens it per
+    step), and written by no other process. So a reload that serve or another slot publishes while
+    an item is in flight never changes a setting that item's steps read."""
+    return Path(config["state_root"]) / REPORTS / f"runtime-{lane}-{os.getpid()}.json"
 
 
 def gate_host(config: HostConfigSpec, repo: str) -> GateHost:
@@ -527,10 +626,15 @@ def check(path: Path) -> dict[str, Any]:
             "uncovered": coverage_gaps(whole.models, whole.configured, whole.reviewers)}
 
 
-def aws(service: str, region: str) -> object:
-    """An AWS client on the host's instance role (boto3 ships with nousergon-lib)."""
+def aws(service: str, region: str, *, timeout: float | None = None) -> object:
+    """An AWS client on the host's instance role (boto3 ships with nousergon-lib); with `timeout`,
+    botocore's connect and read timeouts at that many seconds and a single attempt."""
     boto3: Any = importlib.import_module("boto3")
-    return boto3.client(service, region_name=region)
+    if timeout is None:
+        return boto3.client(service, region_name=region)
+    config: Any = importlib.import_module("botocore.config").Config(
+        connect_timeout=timeout, read_timeout=timeout, retries={"total_max_attempts": 1})
+    return boto3.client(service, region_name=region, config=config)
 
 
 class Parameters(Protocol):
@@ -561,14 +665,15 @@ def tracker_transport(config: HostConfigSpec, repo: str | None = None) -> github
 
 def bind(config: HostConfigSpec) -> LandingCallbacks:
     """The runner's credential callbacks: a GitHub step gets a token for the item's repository, or
-    for the tracker when it files or redesigns there."""
+    for the tracker when it files there."""
     def step_token(step: str, payload: dict[str, Any]) -> str:
         if step in TRACKER_STEPS:
             return token(config, TRACKER_MODE, config["tracker"])
         return token(config, PUSH_MODE, str(payload["repo"]))
 
     return LandingCallbacks(github_token=step_token, tracker_repo=config["tracker"],
-                            tracker_transport=tracker_transport(config), routes=queue_routes(config))
+                            tracker_transport=tracker_transport(config), routes=queue_routes(config),
+                            repo_transport=lambda repo: repo_transport(config, repo))
 
 
 def repo_transport(config: HostConfigSpec, repo: str) -> github.Transport:
@@ -632,7 +737,8 @@ def queue_routes(config: HostConfigSpec) -> dict[str, LandingRoute]:
         message = adapters.commit_message(payload, dict(config["routes"][repo]))
         return policy.land(redline_policy(config), repo_transport(config, repo), payload,
                            root=checkout_path(config, repo), message=message,
-                           own=github_login(config["commit_identity"]))
+                           own=github_login(config["commit_identity"]),
+                           ask_label=config.get("ask_label"))
 
     def state(payload: dict[str, Any]) -> dict[str, Any]:
         repo = str(payload["repo"])
@@ -667,18 +773,20 @@ def intake_drafters(config: HostConfigSpec, now: datetime, *,
 def intake_config(config: HostConfigSpec, classify: intake.Classifier) -> intake.Config:
     settings = config["intake"]
     frozen = settings.get("frozen_list")
+    drafted = records.drafted(config["routes"])
     return intake.Config(
         tracker=config["tracker"], tracker_key=issue_spec.tracker_key(config["tracker"]),
-        checkouts={repo: checkout_path(config, repo) for repo in config["routes"]},
+        checkouts={repo: checkout_path(config, repo) for repo in drafted},
         stale_after=timedelta(hours=settings["stale_after_hours"]),
         ready_label=settings["ready_label"], urgent_labels=tuple(settings.get("urgent_labels", ())),
         priority_labels=tuple(settings["priority_labels"]), unpushable=tuple(settings.get("unpushable", ())),
         excluded_targets=frozenset(config.get("excluded", {})),
+        review_only_targets=frozenset(config["routes"].keys() - set(drafted)),
         frozen_list=Path(frozen) if frozen else None,
         frozen_adoption_note=settings.get("frozen_adoption_note", ""),
         max_issue_size=settings.get("max_issue_size", intake.DEFAULT_MAX_ISSUE_SIZE),
-        base_refs={repo: f"refs/remotes/origin/{route.get('base', 'main')}"
-                   for repo, route in config["routes"].items()}, classify=classify,
+        base_refs={repo: f"refs/remotes/origin/{config['routes'][repo].get('base', 'main')}"
+                   for repo in drafted}, classify=classify,
         claimable=intake_drafters(config, datetime.now(UTC), reviewed=True),
         drafters=intake_drafters(config, datetime.now(UTC), reviewed=False),
         generated_files=config["runner"].get("issue_spec", {}).get("generated_files", {}),
@@ -698,7 +806,7 @@ def issue_check(config: HostConfigSpec, body: str, *, title: str, labels: Sequen
     with tempfile.TemporaryDirectory() as scratch:
         settings = intake_config(config, classify)
         settings = replace(settings, checkouts={repo: Path(scratch, repo.split("/")[1])
-                                                for repo in config["routes"]})
+                                                for repo in settings.checkouts})
         named = issue_spec.repo_lines(body, repo_org=settings.repo_org)
         for repo, path in settings.checkouts.items():
             if named == {path.name}:
@@ -717,7 +825,11 @@ def failure_report(exc: BaseException) -> dict[str, Any]:
     """Every tick step's failure fields: the masked summary and, when
     a GitHub App token was refused or not minted, the sanitized `credential_<outcome>:<reason>` the
     `credential-tick` condition pages."""
-    report: dict[str, Any] = {"error": failure_summary(exc)}
+    summary = failure_summary(exc)
+    # A tick step runs in this process, so what it raised is no child's: its class is named, never
+    # left as an unclassified child failure (2026-12-24: the metrics step logged only that, every tick).
+    named = exception_name(exc) if summary == UNCLASSIFIED_CHILD_FAILURE else summary
+    report: dict[str, Any] = {"error": named}
     if (credential := credential_failure(exc)) is not None:
         report["credential"] = f"{credential.code}:{credential.reason}"
     return report
@@ -727,9 +839,12 @@ def pass_seconds(config: HostConfigSpec, report: Mapping[str, Any], previous: fl
     """Pure. Seconds from a serve pass that reported `report` to the next: None while nothing is in
     flight (no item working or awaiting GitHub, none requeued), so only the idle tick passes; else
     the in-flight cadence, stretched so the pass's GitHub calls (the ready listing, a base read per
-    route, `PULL_READ_CALLS` per pull request awaiting GitHub) stay within the hourly budget, and
-    never past the idle tick. A pass that could not count its items in flight keeps `previous`:
-    unknown is neither idle nor busy."""
+    route, `PULL_READ_CALLS` per pull request awaiting GitHub) stay within the hourly budget. While
+    only pull requests await GitHub (none working, nothing requeued or newly claimable, no slot just
+    woken to settle one: `settling`), a wait a person may hold for hours, each pass doubles
+    `previous` (exponential backoff polling); anything working or arriving returns to the in-flight
+    cadence. Never past the idle tick. A pass that could not count its items in flight keeps
+    `previous`: unknown is neither idle nor busy."""
     counts = [report.get(key) for key in ("working", "awaiting_github")]
     if any(type(count) is not int for count in counts):
         return previous
@@ -737,19 +852,154 @@ def pass_seconds(config: HostConfigSpec, report: Mapping[str, Any], previous: fl
     requeued = report.get("requeued")
     if not (working or awaiting or (type(requeued) is int and requeued)):
         return None
+    arrived = report.get("settling") is True or any(
+        type(count := report.get(key)) is int and count for key in READY_COUNTS)
     cadence = config.get("cadence", {})
     calls = PASS_CALLS + len(config["routes"]) + PULL_READ_CALLS * awaiting
     budgeted = calls * 3600 / cadence.get("github_calls_per_hour", GITHUB_CALLS_PER_HOUR)
-    return float(min(max(cadence.get("in_flight_seconds", IN_FLIGHT_SECONDS), budgeted), TICK_SECONDS))
+    seconds = max(cadence.get("in_flight_seconds", IN_FLIGHT_SECONDS), budgeted)
+    if not (working or arrived) and previous is not None:
+        seconds = max(seconds, 2 * previous)
+    return float(min(seconds, TICK_SECONDS))
+
+
+def resting_seconds(config: HostConfigSpec, pulls: int, previous: float | None) -> float:
+    """Pure. Seconds to the next GitHub-only look while the ledger rests (`Watch`): the quiet check
+    when no pull request waits, else `pass_seconds`'s backoff for pull requests alone."""
+    if not pulls:
+        return float(config.get("cadence", {}).get("quiet_check_seconds", QUIET_CHECK_SECONDS))
+    return cast(float, pass_seconds(config, {"working": 0, "awaiting_github": pulls}, previous))
+
+
+def at_rest(report: Mapping[str, Any]) -> bool:
+    """Pure. Whether a ledger pass left nothing for the ledger to do until GitHub changes: it
+    succeeded, nothing is working, nothing arrived or was requeued, no agent job or stop notice
+    waits, no slot was just woken to settle a pull request (`settling`, `retrying`: a later pass
+    sees what it did), no run's ending record is left unpublished (`endings_unpublished`, which only
+    a ledger tick retries), and everything awaiting GitHub is a pull request serve watches (`watched`)."""
+    return (report.get("outcome") == "ok" and report.get("working") == 0 and report.get("settling") is False
+            and report.get("retrying") is False and report.get("endings_unpublished") == 0
+            and type(report.get("watched")) is int and report.get("awaiting_github") == report["watched"]
+            and not any(report.get(key) for key in (*READY_COUNTS, "agent jobs queued",
+                                                     intake.STOP_NOTICE_FAILED, intake.TRACKER_UNREADABLE)))
+
+
+def listing_print(transport: github.Transport, tracker: str, label: str) -> tuple[tuple[int, str], ...]:
+    """The ready listing intake reads (`github.issues_with_label`), as each issue's number and when
+    it last changed: a labelled, relabelled or edited issue changes it."""
+    return tuple(sorted((int(issue["number"]), str(issue.get("updated_at")))
+                        for issue in github.issues_with_label(transport, tracker, label)))
+
+
+def pull_print(transport: github.Transport, repo: str, pull: int, head: str) -> tuple[object, ...]:
+    """A waiting pull request as its settle grades it (`adapters.GitAdapters.state`), through the
+    same readers: `github.pull_state` (merged, closed, ejected from the merge queue, or a head
+    other than `head`) and, while open, `github.open_check_state` (its base's required checks on
+    `head`), with the mergeability a conflict is read from. The state step itself is not called
+    here: it acts (holds, updates the branch, hands off to merge). An unreadable read raises."""
+    found = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
+    if not isinstance(found, dict):
+        raise github.GitHubError("invalid pull request read")
+    read = cast(dict[str, Any], found)
+    state = github.pull_state(transport, repo=repo, number=pull, expected_head=head, pull=read)
+    graded = (github.open_check_state(transport, repo=repo, sha=head, pull=read) if state == "open"
+              else (state, ""))
+    if graded[1].startswith("required checks unreadable"):
+        raise github.GitHubError(graded[1])
+    return (repo, pull, state, *graded, read.get("mergeable"), read.get("mergeable_state"))
+
+
+@dataclass
+class Watch:
+    """Serve's view of GitHub while the ledger rests, so an idle Praxis makes no ledger call: the
+    ready listing read before the last ledger pass, each pull request that pass left waiting with
+    GitHub's state of it, and the state the ledger has acted on (`settled`). A ledger pass reads
+    them (`tick`); while `at_rest` holds, a look at GitHub alone (`unchanged`) stands in for the next
+    pass until any of them changes. Any read that fails is a change: an unknown is a pass. A wake to
+    settle is unacknowledged (`asked`: the state it was sent for and each row's settle request
+    number, `Ledger.request_settle`) until a later ledger pass shows every row answered for that
+    request or a newer one (`answered`, as Kubernetes' `observedGeneration` against `generation`):
+    only a read that began after the request answers it, never a slower pass that read GitHub before
+    serve saw the change. Until then each pass wakes a slot again."""
+    listing: tuple[tuple[int, str], ...] | None = None
+    pulls: tuple[tuple[Any, ...], ...] = ()
+    prints: tuple[tuple[object, ...], ...] | None = None
+    settled: tuple[tuple[object, ...], ...] | None = None
+    asked: tuple[tuple[tuple[object, ...], ...], tuple[object, ...]] | None = None
+    since: float | None = None
+    #: The review list as the last ledger pass read it (`review_request.list_print`), and how many
+    #: review requests that pass left waiting.
+    reviews: tuple[object, ...] | None = None
+    waiting: int = 0
+
+    def read_reviews(self, config: HostConfigSpec) -> tuple[object, ...] | None:
+        """The review list's print, or None when none is configured or it is unreadable (a change)."""
+        if (settings := config.get("review_requests")) is None:
+            return None
+        try:
+            return review_request.list_print(tracker_transport(config, settings["repo"]), settings)
+        except Exception:  # noqa: BLE001 - unreadable is a change, so the ledger pass runs.
+            return None
+
+    def read_listing(self, config: HostConfigSpec) -> tuple[tuple[int, str], ...] | None:
+        try:
+            return listing_print(tracker_transport(config), config["tracker"],
+                                 config["intake"]["ready_label"])
+        except Exception:  # noqa: BLE001 - unreadable is a change, so the ledger pass runs.
+            return None
+
+    def read_pulls(self, config: HostConfigSpec,
+                   pulls: Sequence[Sequence[Any]]) -> tuple[tuple[object, ...], ...] | None:
+        """Each waiting pull request's `pull_print`; None when any is unreadable or has no pull
+        number or head recorded: unknown is a change, so a slot settles them."""
+        if any(type(row[3]) is not int or not isinstance(row[4], str) for row in pulls):
+            return None
+        try:
+            return tuple(pull_print(repo_transport(config, row[2]), row[2], row[3], row[4]) for row in pulls)
+        except Exception:  # noqa: BLE001 - unreadable is a change, so a slot settles them.
+            return None
+
+    def unchanged(self, config: HostConfigSpec) -> bool:
+        """Whether GitHub still shows what the last ledger pass left: the same ready listing and the
+        same state of every waiting pull request."""
+        return (self.listing is not None and self.read_listing(config) == self.listing
+                and self.read_pulls(config, self.pulls) == self.prints
+                and ("review_requests" not in config
+                     or (self.reviews is not None and self.read_reviews(config) == self.reviews)))
+
+    def busy(self, config: HostConfigSpec) -> bool:
+        """Whether the listing holds an issue other than a waiting pull request's, which intake may
+        act on by time alone (a retry's backoff, a blocker closed), so the idle tick gives it intake."""
+        tracker = issue_spec.tracker_key(config["tracker"])
+        waiting = {issue for issue_repo, issue, *_ in self.pulls if issue_repo == tracker}
+        # A review request left waiting (no reviewer could run) is retried on each idle tick.
+        return bool(self.waiting) or any(number not in waiting for number, _ in self.listing or ())
+
+    def settle(self, prints: tuple[tuple[object, ...], ...] | None,
+               answered: tuple[object, ...]) -> tuple[bool, bool]:
+        """Pure but for this record. Whether the waiting pull requests need a slot's settle: a new
+        state (`settling`) or an earlier wake the ledger does not yet show answered (`retrying`). A
+        wake is acknowledged once every row's answered request number reached the one it was sent
+        with."""
+        if (self.asked is not None and prints is not None and prints == self.asked[0]
+                and len(answered) == len(self.asked[1])
+                and all(type(now) is int and type(then) is int and now >= then
+                        for now, then in zip(answered, self.asked[1], strict=True))):
+            self.settled, self.asked = prints, None
+        moved = prints is None or prints != self.settled
+        retrying = moved and self.asked is not None and prints == self.asked[0]
+        return moved and not retrying, retrying
 
 
 def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[int, WorkerProcess],
-         lanes: dict[int, str], *, steps: bool = True) -> dict[str, Any]:
-    """Admit and requeue from the tracker, count the items in flight (`Ledger.in_flight`) and wake
-    the slots when intake left them claimable work or a pull request awaits GitHub (each slot's pass
-    reads it first, `Runner.reconcile`); then, with `steps` (the idle tick, not a pass between
-    ticks), each registered tick step (`STEPS`). Each step's failure is its own report and log
-    line, so one failed step never hides the next."""
+         lanes: dict[int, str], *, steps: bool = True, watch: Watch | None = None,
+         resting: Collection[str] | None = None, every: bool | None = None) -> dict[str, Any]:
+    """Admit and requeue from the tracker, count the items in flight (`Ledger.in_flight`) and wake the
+    slots when intake left them claimable work, or one slot when a pull request awaits GitHub (any
+    slot's pass reads them all first, `Runner.reconcile`; `wake_workers`); then, with `steps` (the
+    idle tick, not a pass between ticks), each registered tick step (`STEPS`). `every` (default:
+    `steps`) wakes every slot, the idle slots' one fallback pass. Each step's failure is its own
+    report and log line, so one failed step never hides the next."""
     ledger = Ledger(os.environ[DSN_ENV], calendar=SweepCalendar(**document["sweep_day"]))
     now = datetime.now(UTC)
     run_id = f"praxis-tick:{now:%Y%m%dT%H%M}"
@@ -760,7 +1010,9 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
             reports[name] = {"outcome": "ok", **run()}
         except Exception as exc:  # noqa: BLE001 - the next tick retries; the summary is masked.
             reports[name] = {"outcome": "error", **failure_report(exc)}
-        log(run_id, name, str(reports[name].get("status", reports[name]["outcome"])), "praxis-serve")
+        outcome = str(reports[name].get("status", reports[name]["outcome"]))
+        error = reports[name].get("error")
+        log(run_id, name, f"{outcome}: {error}" if outcome == "error" and error else outcome, "praxis-serve")
 
     # The landing policy classifies intake too; an unreadable one fails the tick (`policy.Unavailable`)
     # rather than admitting work unclassified.
@@ -771,32 +1023,84 @@ def tick(config: HostConfigSpec, document: dict[str, Any], processes: Mapping[in
     classify = policy.issue_classifier(current_policy)
 
     def admit() -> dict[str, Any]:
-        measured = config.get("signals", {}).get("metrics")
-
-        def page(stopped: Mapping[str, int]) -> object:
-            # A stop pages at once, not on the idle tick's measurement pass: the same condition, its
-            # same dedup key, so the pass's own reading of it never pages twice.
-            assert measured is not None
-            return metrics.page_now(measured, declared_conditions(config.get("signals", {})),
-                                    {f"intake.{intake.STOPPED}": dict(stopped)}, alert_transport())
-
-        settings = replace(intake_config(config, classify), page=page if measured is not None else None)
+        settings = intake_config(config, classify)
+        listing = watch.read_listing(config) if watch else None  # before intake: what arrives later is new
         counts = intake.intake(settings, ledger, tracker_transport(config), environment=environment(config))
-        flight = ledger.in_flight()
-        counts = {**counts, **flight}
-        ready = any(counts.get(name) for name in READY_COUNTS) or bool(flight["awaiting_github"])
-        woken = wake_workers(processes, lanes, ready=ready,
+        flight = ledger.in_flight(settings.tracker_key)
+        # Runs ended with no ending record (the write failed in every slot's pass, or no slot passed):
+        # serve writes them itself, with no slot to wake, and stays off rest until none is left
+        # (`at_rest`), so each idle tick retries them; counted in `in_flight`'s one statement.
+        if endings := flight.pop("endings"):
+            endings -= publish_ends(ledger, config["heartbeat_destination"], "praxis-serve")
+        pulls = tuple(tuple(row) for row in flight.pop("pulls"))
+        prints = watch.read_pulls(config, pulls) if watch else None
+        # A slot settles the waiting pull requests only when GitHub's state of them moved since the
+        # ledger last acted on it, or an earlier wake is not yet acknowledged by the ledger.
+        awaiting = bool(flight["awaiting_github"])
+        settling, retrying = (True, False) if watch is None else watch.settle(
+            prints, tuple(row[5] for row in pulls))
+        settling, retrying = awaiting and settling, awaiting and retrying
+        counts = {**counts, **flight, "watched": len(prints or ()), "settling": settling,
+                  "retrying": retrying, "endings_unpublished": endings}
+        # Numbered before the wake, after GitHub was read: the woken pass's read answers it.
+        requested = ledger.request_settle() if settling or retrying else {}
+        woken = wake_workers(processes, lanes, ready=any(counts.get(name) for name in READY_COUNTS),
                              agent_jobs=bool(counts.get("agent jobs queued")),
+                             awaiting_github=settling or retrying, every=steps if every is None else every,
                              agent_lanes=document.get("agent_lanes") or [],
                              drafts=lambda lane: drafts(document, lane))
-        return {**counts, "woken": woken}
+        if watch is not None:
+            watch.listing, watch.pulls, watch.prints = listing, pulls, prints
+            if not awaiting:
+                watch.settled, watch.asked = prints, None
+            elif woken and (settling or retrying) and prints is not None:
+                watch.asked = (prints, tuple(requested.get((row[0], row[1])) for row in pulls))
+        if "review_requests" not in config:
+            return {**counts, "woken": woken}
+        # After the items' intake and wake, so an unreadable review list fails this step without
+        # holding back an item; a request it admitted or left waiting wakes the slots, any of which
+        # answers it (`reviews_wake`).
+        reviews = review_intake(config, ledger, watch)
+        if reviews_wake(reviews):
+            woken += wake_workers(processes, lanes, ready=True, agent_jobs=False, awaiting_github=False,
+                                  agent_lanes=document.get("agent_lanes") or [],
+                                  drafts=lambda lane: drafts(document, lane))
+        return {**counts, **reviews, "woken": woken}
 
-    step("intake", admit)
+    if resting is None:
+        step("intake", admit)
     for registered in STEPS.values() if steps else ():
-        if registered.scope == "tick":
+        if registered.scope == "tick" and (resting is None or registered.key in resting):
             context = argparse.Namespace(tick=Tick(now, ledger, dict(reports)))
             step(registered.key, lambda run=registered.run, context=context: run(config, context))
-    return {**reports.pop("intake"), **reports}
+    return {**reports.pop("intake", {"outcome": "ok", "resting": True}), **reports}
+
+
+def reviews_wake(reviews: Mapping[str, int]) -> bool:
+    """Pure. Whether a ledger pass's review intake wakes the slots: a request it admitted, or one
+    still waiting because no reviewer could run when last claimed (a spend, credit or route refusal
+    that may since have cleared). The idle tick's pass forced by `Watch.busy` reads the list
+    unchanged and admits nothing, so waking on admissions alone would retry a waiting request at most
+    once; waking on waiting requests retries it on every idle tick."""
+    return bool(reviews[REVIEWS_ADMITTED] or reviews[REVIEWS_WAITING])
+
+
+def review_intake(config: HostConfigSpec, ledger: Ledger, watch: Watch | None) -> dict[str, int]:
+    """Read the review list into the ledger (`review_request.intake`) when its print changed since
+    the last pass read it (always without a `watch`), and count the requests waiting. Called only
+    from a ledger pass, so a resting serve never reaches it."""
+    settings = config.get("review_requests")
+    if settings is None:
+        return {REVIEWS_ADMITTED: 0, REVIEWS_WAITING: 0}
+    transport = tracker_transport(config, settings["repo"])
+    printed = review_request.list_print(transport, settings)
+    admitted = 0
+    if watch is None or printed != watch.reviews:
+        admitted = review_request.intake(transport, ledger, settings, config["routes"])
+    waiting = ledger.waiting_requests()
+    if watch is not None:
+        watch.reviews, watch.waiting = printed, waiting
+    return {REVIEWS_ADMITTED: admitted, REVIEWS_WAITING: waiting}
 
 
 def meters(config: HostConfigSpec, now: datetime | None = None) -> dict[str, Any]:
@@ -817,25 +1121,110 @@ def worker_records(config: HostConfigSpec) -> Path:
 
 
 def record(config: HostConfigSpec, fields: dict[str, Any]) -> None:
-    """Rewrite the serve record atomically. `at` is liveness (the loop ran); `progress_at` is the
-    last successful intake tick and `failed_ticks` the failures since it."""
+    """Rewrite the serve record atomically. `at` is liveness (the loop, or its timer during a tick,
+    ran); `tick_started_at` is when the tick in hand started (None between ticks); `progress_at` is
+    the last successful intake tick and `failed_ticks` the failures since it."""
     write(serve_record(config), json.dumps({"at": time.time(), "pid": os.getpid(), **fields}, sort_keys=True))
 
 
+class ServeRecord:
+    """The serve record's one writer: the loop sets its fields and the tick's timer (`beating`)
+    rewrites them with a fresh `at`, one write at a time under the lock."""
+
+    def __init__(self, config: HostConfigSpec) -> None:
+        self.lock = threading.Lock()
+        self.config, self.fields = config, cast(dict[str, Any], {})
+
+    def write(self, config: HostConfigSpec, fields: dict[str, Any]) -> None:
+        with self.lock:
+            self.config, self.fields = config, fields
+            record(config, fields)
+
+    def refresh(self) -> None:
+        with self.lock:
+            record(self.config, self.fields)
+
+
+@contextmanager
+def beating(written: ServeRecord, seconds: float) -> Generator[None]:
+    """Refresh `written` every `seconds` while the block runs, so liveness never depends on how long
+    a tick takes; the record's `tick_started_at` and TICK_DEADLINE_SECONDS judge a stuck one."""
+    done = threading.Event()
+
+    def beat() -> None:
+        while not done.wait(seconds):
+            written.refresh()
+
+    timer = threading.Thread(target=beat, name="praxis-serve-record", daemon=True)
+    timer.start()
+    try:
+        yield
+    finally:
+        done.set()
+        timer.join()
+
+
 def slot_record(config: HostConfigSpec, *, slot: int, lane: str, serve: int, pid: int, passed: bool,
-                now: float) -> None:
+                now: float, release: str | None = None) -> None:
     """Logical slot `slot`'s record, `workers/<slot>.json`, written by its worker process `pid`
-    (child of serve `serve`) when its loop starts and after every pass. `passed_at` is the slot's
-    last completed pass in this serve generation: a replacement process inherits it and never
-    resets it, so restarting a failing worker cannot look like progress."""
+    (child of serve `serve`) when its loop starts, when it takes a reload, and after every pass.
+    `passed_at` is the slot's last completed pass in this serve generation: a replacement process
+    inherits it and never resets it, so restarting a failing worker cannot look like progress.
+    `release` is the configuration file its passes run from (`in_use`)."""
     path = worker_records(config) / f"{slot}.json"
     prior: dict[str, Any] = {}
     with suppress(OSError, ValueError):
         prior = json.loads(path.read_text())
     same = prior.get("serve") == serve and prior.get("lane") == lane
-    write(path, json.dumps({"slot": slot, "lane": lane, "serve": serve, "pid": pid,
+    write(path, json.dumps({"slot": slot, "lane": lane, "serve": serve, "pid": pid, "release": release,
                             "passed_at": now if passed else prior.get("passed_at") if same else None},
                            sort_keys=True))
+
+
+@dataclass
+class Slot:
+    """One worker slot's configuration file and lane, which change only at a claim boundary
+    (`claim`): never while a pass, and so a step, is in hand."""
+    config: HostConfigSpec
+    index: int
+    serve: int
+    path: Path
+    lane: str
+
+    def take(self) -> bool:
+        """Take what this slot's own serve (`serve`) now runs: the configuration file serve took on
+        a reload, loaded again as at startup (one it cannot load is refused and kept from), and the
+        lane serve now gives this slot index. Whether anything changed; an unreadable record, or
+        one another serve wrote, changes nothing."""
+        try:
+            written = json.loads(serve_record(self.config).read_text())
+            if written.get("pid") != self.serve:
+                return False
+            release = written["release"]
+            lanes = {int(entry["slot"]): str(entry["lane"]) for entry in written.get("workers", [])}
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        path = Path(release) if isinstance(release, str) and release else self.path
+        if path != self.path:
+            try:
+                _ = load(path)
+            except (OSError, ValueError) as invalid:
+                log(f"praxis-reload:{self.index}", "refused", failure_summary(invalid), "praxis-" + self.lane)
+                path = self.path
+        lane = lanes.get(self.index, self.lane)
+        if (path, lane) == (self.path, self.lane):
+            return False
+        log(f"praxis-reload:{self.index}", "reloaded", json.dumps(
+            {"slot": self.index, "release": str(path), "lane": lane, "was": self.lane}), "praxis-" + lane)
+        self.path, self.lane = path, lane
+        return True
+
+    def claim(self, run: Callable[[Path, str], str | tuple[str, float]]) -> str | tuple[str, float]:
+        """One claim pass, run with the file and lane taken at its start."""
+        if self.take():
+            slot_record(self.config, slot=self.index, lane=self.lane, serve=self.serve, pid=os.getpid(),
+                        passed=False, now=time.time(), release=str(self.path))
+        return run(self.path, self.lane)
 
 
 def running(pid: object) -> bool:
@@ -851,11 +1240,42 @@ def running(pid: object) -> bool:
 
 
 def prune(config: HostConfigSpec, slots: Iterable[int]) -> None:
-    """Drop the records of logical slots the configuration no longer has."""
+    """Drop the records of logical slots the configuration no longer has, once their worker has
+    exited: a slot configured away by a reload finishes its item in hand first (`in_use`)."""
     keep = {str(slot) for slot in slots}
     for entry in worker_records(config).glob("*.json"):
         if entry.stem not in keep:
+            with suppress(OSError, ValueError, AttributeError):
+                if running(json.loads(entry.read_text()).get("pid")):
+                    continue
             entry.unlink(missing_ok=True)
+
+
+def in_use(config: HostConfigSpec) -> set[Path]:
+    """The release directories whose configuration a running worker process reads: serve's file
+    and each running slot's. After a reload a slot runs its item in hand from the file it started
+    with, so a deploy prunes none of these (`praxis in-use`, the shared deployer's `deploy.reload.in_use`).
+    A record that exists but cannot be read raises: a partial list would let prune remove a release
+    a slot still reads, and the deployer prunes nothing when this fails. A record removed while it
+    is read was a stopped process's."""
+    files: list[str] = []
+    for path in (serve_record(config), *sorted(worker_records(config).glob("*.json"))):
+        try:
+            written = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as unreadable:
+            raise ValueError(f"{path.name}: unreadable record") from unreadable
+        if not isinstance(written, dict):
+            raise ValueError(f"{path.name}: unreadable record")  # noqa: TRY004 - one refusal for both
+        record = cast(dict[str, Any], written)
+        if running(record.get("pid")):
+            release = record.get("release")
+            if not isinstance(release, str) or not release:  # a running process whose file is unknown
+                raise ValueError(f"{path.name}: a running process names no release")
+            files.append(release)
+    # `<release>/config/<file>`: the release is two levels up.
+    return {Path(file).parent.parent for file in files}
 
 
 def fresh(at: object, now: float, limit: float) -> bool:
@@ -868,38 +1288,88 @@ def fresh(at: object, now: float, limit: float) -> bool:
 def slot_view(config: HostConfigSpec, slot: dict[str, Any], serve: int, now: float,
               window: float) -> dict[str, Any]:
     """One configured slot judged for serve generation `serve`: `started` (its worker of this
-    generation runs) and `passed` (it completed a pass inside the window). A record of another
-    generation or lane is no record."""
+    generation runs) and `passed` (it completed a pass of this lane inside the window). A record of
+    another generation is no record. One of this generation on another lane is a slot a reload moved
+    while it finished its item in hand (`Slot.take` moves it at its next claim): it is started, so a
+    deploy's readiness never rolls back a reload serve took, but its passes are not this lane's
+    (`lane_pending` names the lane it still runs)."""
     entry: dict[str, Any] = {}
     with suppress(OSError, ValueError):
         entry = json.loads((worker_records(config) / f"{slot['slot']}.json").read_text())
-    if entry.get("serve") != serve or entry.get("lane") != slot["lane"]:
+    if entry.get("serve") != serve:
         entry = {}
-    passed_at = entry.get("passed_at")
+    pending = entry.get("lane") if entry and entry.get("lane") != slot["lane"] else None
+    passed_at = None if pending else entry.get("passed_at")
     return {**slot, "pid": entry.get("pid"), "passed_at": passed_at, "started": running(entry.get("pid")),
-            "passed": fresh(passed_at, now, window)}
+            "passed": fresh(passed_at, now, window), "lane_pending": pending}
+
+
+def age(at: object, now: float) -> str:
+    return f"{now - at:.0f}s ago" if isinstance(at, (int, float)) else "never"
+
+
+def overdue(written: Mapping[str, Any], now: float) -> bool:
+    """Whether the tick in hand has run past TICK_DEADLINE_SECONDS: stuck, however fresh `at` is."""
+    started = written.get("tick_started_at")
+    return isinstance(started, (int, float)) and now - started > TICK_DEADLINE_SECONDS
+
+
+def stale_loop(written: Mapping[str, Any], pid: int, now: float) -> str:
+    """Why `live` is false: the serve process is gone, its tick is past its deadline, or its record
+    is older than FRESH_SECONDS."""
+    if not running(pid):
+        return f"serve process {pid} is not running"
+    if overdue(written, now):
+        return (f"tick started {age(written['tick_started_at'], now)}, past its deadline of "
+                f"{TICK_DEADLINE_SECONDS:.0f}s")
+    return f"serve record written {age(written['at'], now)}, older than {FRESH_SECONDS:.0f}s"
+
+
+def intake_age(progress_at: object, now: float, written: Mapping[str, Any]) -> str:
+    """Why `progress` is false, from the serve record's own `progress_at` and `failed_ticks`."""
+    ticks = written.get("failed_ticks", 0)
+    if not isinstance(progress_at, (int, float)):
+        return f"no successful intake tick in this serve generation ({ticks} failed)"
+    return f"last successful intake tick {age(progress_at, now)} ({ticks} failed since)"
+
+
+def idle(slots: Sequence[Mapping[str, Any]], field: str, now: float, window: float = 0.0) -> str:
+    """Each slot view whose `field` is false, with its fact: no running worker of this generation,
+    or no completed pass within the window (and when its last one was)."""
+    def why(slot: Mapping[str, Any]) -> str:
+        name = f"slot {slot['lane']}-{slot['slot']}"
+        if field == "started":
+            return f"{name} has no running worker of this serve generation"
+        last = "" if slot["passed_at"] is None else f" (last {age(slot['passed_at'], now)})"
+        return f"{name} has no completed pass within {window:.0f}s{last}"
+    return "; ".join(why(slot) for slot in slots if not slot[field])
 
 
 def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = False) -> dict[str, Any]:
     """Whether the service works, from its records alone, judged for one serve generation, `pid`
     (the process that wrote the serve record; it must still run, and `progress_at` is that run's own).
 
-    Progress (default; the paging signal): `live` (the serve loop ran within FRESH_SECONDS),
+    Progress (default; the paging signal): `live` (the serve loop ran within FRESH_SECONDS and no
+    tick has run past TICK_DEADLINE_SECONDS),
     `progress` (an intake tick succeeded within PROGRESS_SECONDS) and `passed` (every configured
-    slot completed a pass within a tick plus a lease) and `drained` (no gate run record has waited in
-    the spool longer than that window). A started worker never counts, so restart
-    churn of a slot, or of serve itself, stops the heartbeat. Readiness (`ready`, deploy only):
+    slot completed a pass within a tick plus a lease, owed only while `awake`: `asleep`, serve rests
+    (`quiet_since`) and wakes no slot, so its live loop and quiet checks are the progress) and
+    `drained` (no gate run record has waited in the spool longer than that window); `state` names
+    which. A started worker never counts, so restart churn of a slot, or of serve itself, stops the
+    heartbeat. Readiness (`ready`, deploy only):
     `live` and `started` (every configured slot has a running worker of this generation), so a
     fresh install deploys before its first pass. Both modes also need `credential_helpers` empty: no
     routed checkout whose Git credential helper serve found unrunnable (`heal_helpers`). Unreadable
     is unknown, and unknown is never healthy. `version` is this process's installed `praxis-sweep`
-    (`praxis.__version__`, `0+unknown` when unreadable): run from a release, the version it runs."""
+    (`praxis.__version__`, `0+unknown` when unreadable): run from a release, the version it runs.
+    `reason` names each failing part this mode judges with its fact, from the records and slot
+    views alone, joined by `; ` (None when healthy), so the beat's line says why it sent nothing."""
     now = time.time() if now is None else now
     mode = "ready" if ready else "progress"
     try:
         written = json.loads(serve_record(config).read_text())
         pid = int(written["pid"])
-        live = fresh(float(written["at"]), now, FRESH_SECONDS) and running(pid)
+        live = fresh(float(written["at"]), now, FRESH_SECONDS) and running(pid) and not overdue(written, now)
         progress_at = written.get("progress_at")
         configured = list(written.get("workers", []))
         refused = dict(written["credential_helpers"])
@@ -909,8 +1379,12 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
                 "credential_helpers": None, "reason": "no readable serve record"}
     progress = fresh(progress_at, now, PROGRESS_SECONDS)
     window = TICK_SECONDS + config["runner"]["lease_seconds"] + FRESH_SECONDS
+    # Asleep (`Watch`: serve rests and wakes no slot), no slot passes, so none is owed one.
+    state = "asleep" if isinstance(quiet := written.get("quiet_since"), (int, float)) else "awake"
+    since = quiet if state == "asleep" else written.get("awake_since")
     slots = [slot_view(config, slot, pid, now, window) for slot in configured]
-    started, passed = all(slot["started"] for slot in slots), all(slot["passed"] for slot in slots)
+    started = all(slot["started"] for slot in slots)
+    passed = state == "asleep" or all(slot["passed"] for slot in slots)
     # Stranded telemetry: every pass that ran the gate, and every claim, drains the spool, and a
     # passing slot passes within `window`, so a file older than it is one no drain stored.
     backlog = sandbox.backlog(Path(config["state_root"]) / GATE_RUNS, now)
@@ -918,35 +1392,79 @@ def health(config: HostConfigSpec, now: float | None = None, *, ready: bool = Fa
     # A checkout whose helper cannot run fails every push (2026-12-22): red in both modes, so a
     # deploy rolls back and the heartbeat stops, naming the repository.
     working = live and started if ready else live and progress and passed and drained
-    return {"mode": mode, "healthy": working and not refused,
+    # One reason for the journal: each failing part this mode judges, with its fact.
+    failing = [] if live else ["live false: " + stale_loop(written, pid, now)]
+    if ready and (not_started := idle(slots, "started", now)):
+        failing.append(f"started false: {not_started}")
+    if not ready and not progress:
+        failing.append(f"progress false: {intake_age(progress_at, now, written)}")
+    if not ready and not passed and (not_passed := idle(slots, "passed", now, window)):
+        failing.append(f"passed false: {not_passed}")
+    if not ready and not drained:
+        failing.append(f"drained false: oldest gate-run spool file {backlog.oldest_seconds or 0:.0f}s old")
+    if refused:
+        named = (f"{repo}: {why}" for repo, why in sorted(refused.items()))
+        failing.append("credential_helpers: " + "; ".join(named))
+    return {"mode": mode, "healthy": working and not refused, "reason": "; ".join(failing) or None,
             "credential_helpers": refused, "version": praxis.__version__,
-            "pid": pid, "release": written.get("release"), "live": live, "progress": progress,
+            "pid": pid, "release": written.get("release"), "reload": written.get("reload"), "state": state,
+            "since": since if isinstance(since, (int, float)) else None, "live": live, "progress": progress,
             "started": started, "passed": passed,
             "slots": slots, "progress_at": progress_at, "failed_ticks": written.get("failed_ticks", 0),
             "drained": drained, "spool_files": backlog.files,
             "oldest_spool_age_seconds": backlog.oldest_seconds}
 
 
+#: The state file under `heartbeat_destination` the console reads (it never reads the ledger).
+STATE_FILE = "praxis/state.json"
+#: The state file write's connect and read timeouts, one attempt: well inside the beat unit's
+#: deadline, so a stalled upload, made after the metric, never costs a heartbeat.
+STATE_WRITE_SECONDS = 5
+
+
+def state_file(state: Mapping[str, Any], now: float) -> bytes:
+    """Pure. The state file's body from a `health` answer: awake or asleep since when, healthy, the
+    failing checks, the serve release and when it was written. Nothing health does not already say."""
+    def iso(at: object) -> str | None:
+        return datetime.fromtimestamp(at, UTC).isoformat() if isinstance(at, (int, float)) else None
+
+    return json.dumps({"state": state.get("state"), "since": iso(state.get("since")),
+                       "healthy": bool(state["healthy"]), "reason": state.get("reason"),
+                       "release": state.get("release"), "at": iso(now)}, sort_keys=True).encode()
+
+
 def beat(config: HostConfigSpec, cloudwatch: object | None = None,
-         now: float | None = None) -> dict[str, Any]:
+         now: float | None = None, *, write: Callable[[str, bytes], None] | None = None) -> dict[str, Any]:
     """Publish the heartbeat, the one paging signal; no database is touched. It is sent only while
     the service is healthy (`health`), so its missing-data alarm pages for every way the host stops
     working: a dead or stuck loop, failing intake, gate run records stranded in the spool, or a slot
-    with no completed pass, however often
-    its worker or serve restarts. `health` names which."""
+    with no completed pass while awake, however often its worker or serve restarts. `health` names
+    which. Every beat, healthy or not, then writes the state file (`STATE_FILE`) the console reads,
+    bounded by `STATE_WRITE_SECONDS`; a failed write is logged, after the heartbeat was sent."""
+    now = time.time() if now is None else now
     state = health(config, now)
     if state["healthy"]:
         metric = config["heartbeat_metric"]
         client: Any = aws("cloudwatch", config["region"]) if cloudwatch is None else cloudwatch
         client.put_metric_data(Namespace=metric["namespace"],
                                MetricData=[{"MetricName": metric["name"], "Value": 1, "Unit": "Count"}])
+    url = config["heartbeat_destination"].rstrip("/") + "/" + STATE_FILE
+    try:
+        if write is None:
+            write = S3(config["region"], aws("s3", config["region"], timeout=STATE_WRITE_SECONDS)).write
+        write(url, state_file(state, now))
+    except Exception as exc:  # noqa: BLE001 - the console's file is not the paging signal.
+        log("praxis-beat", "state_file", f"error: {failure_summary(exc)}", "praxis-serve")
     return {"outcome": "ok" if state["healthy"] else "unhealthy", **state}
 
 
 def protection_refusals(config: HostConfigSpec) -> list[str]:
-    """Probe each route using the same repository App grant as the landing step."""
+    """Probe each route that lands, using the same repository App grant as the landing step. A
+    `review_only` route never lands, so its branch protection is not a landing precondition."""
     refused: list[str] = []
     for repo, route in sorted(config["routes"].items()):
+        if route.get("review_only"):
+            continue
         branch = route.get("target", "main")
         try:
             transport = github.http_transport(token(config, PUSH_MODE, repo),
@@ -1029,13 +1547,38 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     (`pass_seconds`) and beat each minute. SIGTERM stops every slot
     after its item in hand, beating while they drain. Its record names the configuration file this
     process started from, resolved through any link once (`release`), so a deployer can tell an
-    older process still running from the release it linked since."""
+    older process still running from the release it linked since.
+
+    It reads only that resolved file, never the link again: a deploy relinks `current` before it
+    restarts the worker, and a loop that re-read the link loaded the next release's configuration,
+    which this release may refuse. Whatever ends the loop, a stop or a raise, the slots drain
+    before serve exits (`drain`): under `KillMode=mixed` systemd kills every process left the
+    moment serve's own exits, so an exit before the drain kills each slot's item in hand
+    (2026-12-24: a deploy's stop killed seven claimed items' slots in the same second). Before any
+    slot starts, every claim whose holding process is gone is released (`Ledger.release_orphans`),
+    so an item a killed generation held never waits for its lease.
+
+    SIGHUP (`systemctl reload`, the unit's `ExecReload`) is the one exception to reading only that
+    file: at the top of the next loop serve resolves the link it was started with again and takes
+    that file only when `reload_plan` finds only reloadable keys changed, keeping its file
+    otherwise; the decision is logged once and kept in the record (`reload`). Each slot takes the
+    new file, and the lane its slot index now has, at its own next claim boundary (`Slot`), so no
+    step in hand ever sees a change; every running slot is woken to reach that boundary, and a slot
+    the configuration no longer has is stopped after its item in hand."""
+    link = path
+    release = os.path.realpath(path)
+    path = Path(release)
     config = load(path)
     if refused := protection_refusals(config):
         log("praxis-startup", "protection", json.dumps(refused), "praxis-serve")
         raise Refusal("; ".join(refused))
     os.environ[DSN_ENV] = dsn(config)
-    release = os.path.realpath(path)
+    try:
+        released = Ledger(dsn(config)).release_orphans()
+        said = f"released {len(released)}" + (": " + ", ".join(released) if released else "")
+    except Exception as exc:  # noqa: BLE001 - every slot's pass releases them too; never blocks a start.
+        said = "error: " + failure_summary(exc)
+    log("praxis-startup", "release_orphans", said, "praxis-serve")
     # Before the first record, so the `health --ready` a deploy judges this generation by has
     # already seen every checkout's helper rewritten and resolved on this unit's PATH.
     helpers = heal_helpers(config)
@@ -1049,81 +1592,167 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
     last_tick, outcome = -1.0, "not run"
     interval: float | None = None
     next_pass: float | None = None
+    watch = Watch()
+    awake_since = time.time()  # when serve last woke: its start, or the end of its last rest
+    measured_day: date | None = None  # the sweep day the last `metrics` step measured
     progress_at: float | None = None
     failed_ticks = 0
     workers: list[dict[str, Any]] = []
+    written = ServeRecord(config)
+    last_reload: dict[str, Any] | None = None
+    retired: set[int] = set()  # the pids asked to stop because their slot was configured away
 
-    def snapshot(config: HostConfigSpec, lanes: dict[int, str], held: object) -> None:
+    def snapshot(config: HostConfigSpec, lanes: dict[int, str], held: object,
+                 tick_started_at: float | None = None) -> None:
         """This generation's serve record, as the loop stands now."""
         prune(config, lanes)
-        record(config, {"release": release, "slots": len(lanes), "workers": workers,
-                        "alive": sum(process.poll() is None for process in processes.values()),
-                        "held": held, "tick": int(last_tick), "tick_outcome": outcome,
-                        "progress_at": progress_at, "failed_ticks": failed_ticks, "draining": False,
-                        "next_pass_at": next_pass, "credential_helpers": helpers})
+        written.write(config, {"release": release, "slots": len(lanes), "workers": workers,
+                               "alive": sum(process.poll() is None for process in processes.values()),
+                               "held": held, "tick": int(last_tick), "tick_outcome": outcome,
+                               "tick_started_at": tick_started_at, "progress_at": progress_at,
+                               "failed_ticks": failed_ticks, "draining": False, "next_pass_at": next_pass,
+                               "pass_seconds": interval, "quiet_since": watch.since,
+                               "state": "awake" if watch.since is None else "asleep",
+                               "awake_since": awake_since,
+                               "credential_helpers": helpers, "reload": last_reload})
 
-    while not STOP.is_set():
-        config = load(path)
-        document = json.loads(publish(config, path).read_text())
-        lanes = dict(enumerate(configured_slots(document.get("slots", {}), max_per_lane=MAX_SLOTS_PER_LANE)))
-        held = start_workers(lanes, processes, started, size_mib=document.get("slot_memory_mib"),
-                             room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS, spawn=start)
-        workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]  # draining keeps them
-        # Before the tick, so this generation is live the moment its workers start: a deploy's
-        # `health --ready` never waits on intake (2026-12-22: a first tick of two minutes and more
-        # left the previous generation's record in place past the health window, twice).
-        snapshot(config, lanes, held)
-        now = time.time()
-        full = (grid := now // TICK_SECONDS) > last_tick
-        if full or (next_pass is not None and now >= next_pass):
-            if full:
-                helpers = heal_helpers(config)
-            try:
-                # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
-                report = tick(config, document, processes, lanes, steps=full)
-                outcome = f"{report['outcome']}: " + json.dumps(report, sort_keys=True)
-            except Exception as exc:
-                trace = masked("".join(traceback.format_exception(exc)))
-                logging.getLogger(__name__).exception(
-                    "Serve tick %d failed\n%s", int(grid), trace, exc_info=False,
-                )
-                report, outcome = {"outcome": "error"}, "error: " + failure_summary(exc)
-            if report["outcome"] == "ok":
-                progress_at, failed_ticks = time.time(), 0
-            else:
-                failed_ticks += 1
-            interval = pass_seconds(config, report, interval)
-            next_pass = None if interval is None else time.time() + interval
-            log(f"praxis-tick:{int(grid)}" if full else f"praxis-pass:{int(now)}", "intake", outcome,
-                "praxis-serve")
-            if full:
-                last_tick = grid
+    try:
+        while not STOP.is_set():
+            woken: list[subprocess.Popen[bytes]] = []
+            if RELOAD.is_set():
+                RELOAD.clear()
+                adopted, last_reload = reloaded(link, path)
+                log(f"praxis-reload:{int(time.time())}", last_reload["outcome"],
+                    json.dumps(last_reload, sort_keys=True), "praxis-serve")
+                # Only slots already running are woken: one started below may not yet have its
+                # SIGUSR1 handler, and it starts from the new file anyway.
+                woken = [process for process in processes.values()
+                         if process.poll() is None and process.pid not in retired] if adopted != path else []
+                path, release = adopted, str(adopted)
+            config = load(path)
+            document = json.loads(publish(config, path).read_text())
+            lanes = dict(enumerate(configured_slots(document.get("slots", {}),
+                                                    max_per_lane=MAX_SLOTS_PER_LANE)))
+            for index, process in processes.items():
+                if index not in lanes and process.poll() is None and process.pid not in retired:
+                    process.send_signal(signal.SIGTERM)  # after its item in hand, as `drain` asks
+                    retired.add(process.pid)
+            held = start_workers(lanes, processes, started, size_mib=document.get("slot_memory_mib"),
+                                 room_bytes=memory_room(), restart_after_seconds=RESTART_SECONDS,
+                                 spawn=start)
+            workers = [{"slot": index, "lane": lane} for index, lane in lanes.items()]  # draining keeps them
+            # Before the tick, so this generation is live the moment its workers start: a deploy's
+            # `health --ready` never waits on intake (2026-12-22: a first tick of two minutes and more
+            # left the previous generation's record in place past the health window, twice).
             snapshot(config, lanes, held)
-        STOP.wait(LOOP_SECONDS)
+            for process in woken:  # each takes the new file at its next claim boundary (`Slot`)
+                if process.poll() is None and process.pid not in retired:
+                    process.send_signal(signal.SIGUSR1)
+            now = time.time()
+            full = (grid := now // TICK_SECONDS) > last_tick
+            if full or (next_pass is not None and now >= next_pass):
+                if full:
+                    helpers = heal_helpers(config)
+                snapshot(config, lanes, held, tick_started_at=time.time())
+                day = SweepCalendar(**document["sweep_day"]).day(datetime.fromtimestamp(now, UTC))
+                # At rest, GitHub alone is asked whether anything changed; only a change (or an idle
+                # tick with a listed issue intake may act on by time) reaches the ledger.
+                resting = (watch.since is not None and not (full and watch.busy(config))
+                           and watch.unchanged(config))
+                # A change that ends a rest wakes only the slots it gives work (`wake_workers`).
+                woke = not resting and watch.since is not None
+                if woke:
+                    watch.since, awake_since = None, time.time()
+                try:
+                    # Intake's own failure is a report, not a raise (`tick`): it is what fails the tick.
+                    with beating(written, LOOP_SECONDS):
+                        report = tick(config, document, processes, lanes, steps=full, watch=watch,
+                                      every=full and not woke,
+                                      resting=None if not resting else
+                                      RESTING_STEPS | {"metrics"} if day != measured_day else RESTING_STEPS)
+                    if full:
+                        measured_day = day
+                    outcome = (f"quiet since {watch.since:.0f}: ready listing and waiting pull requests"
+                               " unchanged; ledger untouched" if resting else f"{report['outcome']}")
+                    outcome += ": " + json.dumps(report, sort_keys=True)
+                except Exception as exc:
+                    trace = masked("".join(traceback.format_exception(exc)))
+                    logging.getLogger(__name__).exception(
+                        "Serve tick %d failed\n%s", int(grid), trace, exc_info=False,
+                    )
+                    report, outcome = {"outcome": "error"}, "error: " + failure_summary(exc)
+                if report["outcome"] == "ok":
+                    progress_at, failed_ticks = time.time(), 0
+                else:
+                    failed_ticks += 1
+                if resting or (at_rest(report) and watch.listing is not None):
+                    watch.since = watch.since or time.time()
+                    interval = resting_seconds(config, len(watch.pulls), interval)
+                else:
+                    interval = pass_seconds(config, report, interval)
+                next_pass = None if interval is None else time.time() + interval
+                log(f"praxis-tick:{int(grid)}" if full else f"praxis-pass:{int(now)}", "intake",
+                    f"{outcome}; next pass in {'tick' if interval is None else f'{interval:.0f}s'}",
+                    "praxis-serve")
+                if full:
+                    last_tick = grid
+                snapshot(config, lanes, held)
+            STOP.wait(LOOP_SECONDS)
+    finally:
+        # Every exit drains, a raise included: the raise propagates once no slot is left.
+        drain(processes, lambda alive: written.write(config, {
+            "release": release, "workers": workers, "alive": alive, "progress_at": progress_at,
+            "failed_ticks": failed_ticks, "draining": True, "credential_helpers": helpers,
+            "reload": last_reload}))
+    return 0
+
+
+def drain(processes: Mapping[int, subprocess.Popen[bytes]], beat: Callable[[int], None]) -> None:
+    """Ask every running slot to stop after its item in hand (SIGTERM), then wait until none runs,
+    calling `beat` with how many still run each loop, so a long item in hand never reads as a dead
+    service. The one way serve stops its slots."""
     for process in processes.values():
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)
-    # Draining keeps the record fresh, so a long item in hand never reads as a dead service.
     while alive := sum(process.poll() is None for process in processes.values()):
-        record(config, {"release": release, "workers": workers, "alive": alive, "progress_at": progress_at,
-                        "failed_ticks": failed_ticks, "draining": True, "credential_helpers": helpers})
+        beat(alive)
         time.sleep(LOOP_SECONDS)
-    return 0
 
 
 #: The unclaimable report's bound, so an operator can paste it whole (`unclaimable`).
 REPORT_CHARS = 24_000
 
 
+def stop_reason(row: Mapping[str, Any]) -> str:
+    """Prefer the recorded code; legacy withdrawals have no failure code."""
+    return row.get("code") or ("withdrawn" if row["stage"] == "withdrawn" else ledger.code(row["reason"]))
+
+
+def report_groups(found: Mapping[str, list[dict[str, Any]]], key: str, limit: int) -> dict[str, Any]:
+    """Count each reason's stages and targets, bounding its issue list."""
+    return {why: {"count": len(listed_rows),
+                  "stages": dict(Counter(str(r["stage"]) for r in listed_rows)),
+                  "repos": dict(Counter(str(r["target"]) for r in listed_rows)),
+                  "issues": [r["issue"] if r["repo"] == key else f"{r['repo']}#{r['issue']}"
+                             for r in listed_rows][:limit],
+                  "more": max(0, len(listed_rows) - limit)}
+            for why, listed_rows in sorted(found.items())}
+
+
 def unclaimable(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     """Read only: every unleased ready or needs_fix row a claim would retire (`run.Admission`, the
     rule each claim applies) or never take (a former tracker's), counted by why, ledger stage and
-    target repository, with their issue numbers, in under REPORT_CHARS characters. The ledger is
-    read in a read-only transaction (`Ledger.claimable_rows`); the tracker through its one ready
+    target repository, plus stopped and withdrawn rows by reason code, with their issue numbers,
+    in under REPORT_CHARS characters. The ledger uses read-only transactions
+    (`Ledger.claimable_rows`, `Ledger.stopped_rows`); the tracker through its one ready
     listing, then one read per row not in it, with the tracker token intake already uses. An
     adopted pull request is the operator's route, never re-read."""
     key = issue_spec.tracker_key(config["tracker"])
     rows = Ledger(dsn(config)).claimable_rows()
+    stopped_rows = Ledger(dsn(config)).stopped_rows()
+    stopped: dict[str, list[dict[str, Any]]] = {}
+    for row in stopped_rows:
+        stopped.setdefault(stop_reason(row), []).append(row)
     routes: dict[str, object] = runtime(config, hook(path))["native"]["routes"]
     transport = tracker_transport(config)
     listed = {issue["number"]: issue for issue in github.issues_with_label(
@@ -1134,7 +1763,7 @@ def unclaimable(config: HostConfigSpec, path: Path) -> dict[str, Any]:
 
     admission = Admission(tracker=config["tracker"], ready_label=config["intake"]["ready_label"],
                           routable=frozenset(repo for repo, route in routes.items()
-                                             if issue_spec.landing_route(route)), read_issue=read)
+                                             if issue_spec.draft_route(route)), read_issue=read)
     found: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         if row["adopted"]:
@@ -1153,17 +1782,11 @@ def unclaimable(config: HostConfigSpec, path: Path) -> dict[str, Any]:
         found.setdefault(why, []).append(row)
 
     def report(limit: int) -> dict[str, Any]:
-        groups = {why: {"count": len(listed_rows),
-                        "stages": dict(Counter(str(r["stage"]) for r in listed_rows)),
-                        "repos": dict(Counter(str(r["target"]) for r in listed_rows)),
-                        "issues": [r["issue"] if r["repo"] == key else f"{r['repo']}#{r['issue']}"
-                                   for r in listed_rows][:limit],
-                        "more": max(0, len(listed_rows) - limit)}
-                  for why, listed_rows in sorted(found.items())}
         return {"tracker": key, "rows": len(rows), "unclaimable": sum(len(v) for v in found.values()),
-                "reasons": groups}
+                "reasons": report_groups(found, key, limit),
+                "stopped": {"rows": len(stopped_rows), "reasons": report_groups(stopped, key, limit)}}
 
-    limit = max((len(v) for v in found.values()), default=0)
+    limit = max((len(v) for v in (*found.values(), *stopped.values())), default=0)
     while len(json.dumps(report(limit), sort_keys=True)) >= REPORT_CHARS and limit:
         limit //= 2
     return report(limit)
@@ -1173,11 +1796,11 @@ def cycle(path: Path, lane: str) -> str | tuple[str, float]:
     """One claim pass on `lane` through the runner, with the configuration re-read; its outcome
     from the pass's typed report (`records.CycleReport`), with GitHub's retry time when it named one."""
     config = load(path)
-    runtime_path = publish(config, path)
-    if not drafts(json.loads(runtime_path.read_text()), lane):
-        return "disabled"
     report = Path(config["state_root"]) / REPORTS / f"{lane}-{os.getpid()}.json"
     report.parent.mkdir(parents=True, exist_ok=True)
+    runtime_path = publish(config, path, pass_runtime(config, lane))
+    if not drafts(json.loads(runtime_path.read_text()), lane):
+        return "disabled"
     run_with_landing(lambda _document: bind(config),
                      ["--config", str(runtime_path), "--lane", lane, "--result-file", str(report)])
     answer = CycleReport.model_validate_json(report.read_text())
@@ -1185,24 +1808,24 @@ def cycle(path: Path, lane: str) -> str | tuple[str, float]:
 
 
 def work_slot(path: Path, lane: str, slot: int) -> int:
-    """One slot: claim passes until SIGTERM, resting until SIGUSR1 (the tick's wake) or the next
-    tick boundary whenever the queue gave it nothing."""
+    """One slot: claim passes until SIGTERM, resting until SIGUSR1 (serve's wake, `wake_workers`)
+    whenever the queue gave it nothing."""
     config = load(path)
     os.environ[DSN_ENV] = dsn(config)
     signal.signal(signal.SIGTERM, lambda _signum, _frame: (STOP.set(), WAKE.set()))
     signal.signal(signal.SIGUSR1, lambda _signum, _frame: WAKE.set())
     serve_pid, pid = os.getppid(), os.getpid()
-    slot_record(config, slot=slot, lane=lane, serve=serve_pid, pid=pid, passed=False, now=time.time())
+    held = Slot(config, slot, serve_pid, path, lane)
+    slot_record(config, slot=slot, lane=lane, serve=serve_pid, pid=pid, passed=False, now=time.time(),
+                release=str(path))
 
     def passed(outcome: str, fields: dict[str, object]) -> None:
-        slot_record(config, slot=slot, lane=lane, serve=serve_pid, pid=pid, passed=outcome != "error",
-                    now=time.time())
-        log(f"praxis-work:{lane}:{os.getpid()}", "pass", outcome + (f": {fields['error']}" if fields else ""),
-            "praxis-" + lane)
+        slot_record(config, slot=slot, lane=held.lane, serve=serve_pid, pid=pid, passed=outcome != "error",
+                    now=time.time(), release=str(held.path))
+        log(f"praxis-work:{held.lane}:{os.getpid()}", "pass",
+            outcome + (f": {fields['error']}" if fields else ""), "praxis-" + held.lane)
 
-    work(lambda: cycle(path, lane), lane=lane, stop=STOP.is_set, clear=WAKE.clear, log=passed,
-         wait=lambda seconds: WAKE.wait(seconds_until_tick(time.time(), TICK_SECONDS) if seconds is None
-                                        else seconds))
+    work(lambda: held.claim(cycle), lane=lane, stop=STOP.is_set, clear=WAKE.clear, log=passed, wait=WAKE.wait)
     return 0
 
 
@@ -1248,16 +1871,19 @@ def command_parser() -> argparse.ArgumentParser:
     steps.add_parser("beat", help="publish the heartbeat while every slot is progressing")
     steps.add_parser("health", help="whether every slot is progressing (read only)").add_argument(
         "--ready", action="store_true", help="deploy readiness: serve live and every slot started")
-    steps.add_parser("qualify", help="check this release and install its ledger schema")
+    steps.add_parser("qualify", help="check this release, without a database write")
+    steps.add_parser("migrate", help="install this release's ledger schema (the deploy's last qualification)")
+    steps.add_parser("reload-check", help="exit 0 when the worker running --running may take this "
+                     "configuration by reload (`reload_plan`), else 1 with the reason").add_argument(
+        "--running", type=Path, required=True, help="the configuration file the worker runs now")
+    steps.add_parser("in-use", help="print the release directories running worker processes read, "
+                     "one per line")
     steps.add_parser("unclaimable",
-                     help="count the ready and needs_fix rows a claim would retire (read only)")
-    deploy_step = steps.add_parser("deploy", help="reconcile this host with its configuration repository")
-    deploy_step.add_argument("--render", type=Path, help="write this release's systemd units here and exit")
-    deploy_step.add_argument("--contract", action="store_true", help="print the signals each run publishes")
-    deploy_step.add_argument("--alarm", type=Path,
-                             help="with --contract: check this CloudWatch alarm definition (JSON) against it")
-    deploy_step.add_argument("--namespace",
-                             help="with --contract and no --config: the heartbeat_metric namespace")
+                     help="count rows a claim would retire, plus stopped and withdrawn rows "
+                          "by reason code (read only)")
+    steps.add_parser("deploy", help="bring this host to its configuration (the shared deployer), or with "
+                     "--render write this release's systemd units").add_argument(
+        "--render", type=Path, help="the directory to write the units to")
     for name, step in STEPS.items():
         if step.scope == "tick":
             continue
@@ -1289,12 +1915,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.step == "config" and args.action == "schema":
         sys.stdout.write(schema(SCHEMAS["host_config.schema.json"]))
         return 0
-    if args.step == "deploy" and (args.alarm or args.namespace) and not args.contract:
-        parser.error("--alarm and --namespace apply only to deploy --contract")
-    if args.step == "deploy" and args.namespace:
-        if args.config is not None:  # one home: with a configuration, its heartbeat namespace
-            parser.error("--namespace replaces --config; give one")
-        return deploy.describe(args.namespace, args.alarm)
     if args.config is None:
         parser.error(f"--config or ${CONFIG_ENV} is required")
     path = Path(args.config)
@@ -1303,7 +1923,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         region = load(path)["region"]
         os.environ["AWS_REGION"] = os.environ["AWS_DEFAULT_REGION"] = region
     if args.step == "issue" and args.action == "form":
-        form = issue_spec.issue_template(tuple(load(path)["routes"]))
+        form = issue_spec.issue_template(tuple(records.drafted(load(path)["routes"])))
         if args.check is None:
             sys.stdout.write(form)
             return 0
@@ -1320,12 +1940,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         print(json.dumps(result, sort_keys=True))
         return 0 if result["accepted"] else 1
-    if args.step == "deploy" and args.contract:
-        return deploy.describe(load(path)["heartbeat_metric"]["namespace"], args.alarm)
+    if args.step == "deploy" and args.render is not None:
+        return deploy.render(load(path), path, args.render)
     if args.step == "deploy":
-        return deploy.main(load(path), render=args.render)
+        # The deploy unit's command, and the very command Praxis's own deployer's unit runs, so a
+        # host whose systemd still has that unit loaded starts the shared deployer of this release.
+        return host_deploy.main(["--config", str(path), "deploy"])
+    if args.step == "reload-check":
+        plan = reload_plan(args.running, path)
+        print(json.dumps({"reloadable": plan.refusal is None, "keys": list(plan.changed),
+                          "reason": plan.refusal}))
+        return 0 if plan.refusal is None else 1
+    if args.step == "in-use":
+        try:
+            using = in_use(load(path))
+        except (OSError, ValueError) as unknown:  # a partial list is no answer: the deployer prunes nothing
+            print(json.dumps({"step": args.step, "error": failure_summary(unknown)}), file=sys.stderr)
+            return 1
+        sys.stdout.write("".join(f"{release}\n" for release in sorted(using)))
+        return 0
     if args.step == "serve":
         signal.signal(signal.SIGTERM, lambda _signum, _frame: STOP.set())
+        signal.signal(signal.SIGHUP, lambda _signum, _frame: RELOAD.set())
         return serve(path)
     if args.step == "work":
         return work_slot(path, args.lane, args.slot)
@@ -1354,10 +1990,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.step == "unclaimable":
             result = unclaimable(load(path), path)
         elif args.step == "qualify":
+            result = qualify(load(path), path)
+            if not result["qualified"]:  # by name on stderr, the one stream a deploy's failure carries
+                print("qualify refused: " + "; ".join(result["missing"]), file=sys.stderr)
+        elif args.step == "migrate":
+            # The one step of a deploy that changes something outside the host, so the deploy section
+            # lists it last and counts it in `qualify_changes`: a rehearsal leaves it out.
             config = load(path)
-            result = qualify(config, path)
-            if result["qualified"]:
-                Ledger(dsn(config)).install()
+            Ledger(dsn(config)).install()
+            result = {"migrated": True}
         else:
             result = STEPS[args.step].run(load(path), args)
             print(json.dumps(result, sort_keys=True))

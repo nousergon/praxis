@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal, cast
 
 import yaml
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 from pydantic import BaseModel, Field, model_validator
 
 from praxis.records import (
@@ -195,8 +196,84 @@ def replacement_form(record: Replacement) -> dict[str, object]:
 
 #: The heading of the base files a drafter reads but never changes, at any heading level or as a bold
 #: label: the form an agent's reviewed rewrite renders (`records.Replacement.acceptance`).
-BASE_FILES_HEADING = re.compile(rf"^[ \t]*(?:#{{1,6}}[ \t]*|\*\*){BASE_FILES}\b[^\n]*$", re.I | re.M)
+#: A bold label is the whole line, closed, with an optional colon (`**Required base files:**`), as the
+#: form and a Markdown label write it: a paragraph that merely begins with the phrase is a criterion.
+BASE_FILES_HEADING = re.compile(
+    rf"^[ \t]*(?:#{{1,6}}[ \t]+{BASE_FILES}\b[^\n]*|\*\*{BASE_FILES}:?\*\*:?[ \t]*)$", re.I | re.M)
 NEXT_HEADING = re.compile(r"^[ \t]*(?:#{1,6}[ \t]|\*\*[^*\n]+\*\*:?[ \t]*$)", re.M)
+NAMED_TEST = re.compile(r"(?<![\w/.-])test_\w+(?!\w|\.py\b|/)")
+
+
+#: The `::` names of a pytest node in a command; its parameter id (`[...]`) names no test.
+PYTEST_NODE = re.compile(r"(?<![^\s'\"])[\w/.-]+\.py(::[^\s\['\"]+)")
+
+
+def _declared(acceptance: Sequence[str]) -> str:
+    """The declared Acceptance a reviewer answers: the item's first acceptance entry, which is the
+    issue's Acceptance section as its container ends it (`_sections`), comments removed. No heading
+    inside it cuts it, but the `Required base files` heading, which opens its own section
+    (`required_base_files`, and a replacement's rendering, `records.Replacement.acceptance`)."""
+    text = ISSUE_COMMENT.sub("", acceptance[0].replace("\r\n", "\n")) if acceptance else ""
+    lines = text.split("\n")
+    cut = next((token.map[0] for token in MARKDOWN.parse(text) if token.map and not token.level
+                and BASE_FILES_HEADING.match(lines[token.map[0]])), len(lines))
+    return "\n".join(lines[:cut])
+
+
+def named_tests(acceptance: Sequence[str], checks: Sequence[str] = ()) -> list[str]:
+    """Distinct test names the declared Acceptance names (`_declared`, the whole section a reviewer
+    answers, outside code blocks), then those the Checks name as a pytest node
+    (`<module>.py::<test>`), in order."""
+    accepted = _metadata_text(_declared(acceptance))
+    nodes = " ".join(node for check in checks for node in PYTEST_NODE.findall(check))
+    return list(dict.fromkeys(NAMED_TEST.findall(accepted) + NAMED_TEST.findall(nodes)))
+
+
+def _label(token: Token, source: list[str], opened: list[Token]) -> bool:
+    """Whether a top-level paragraph is a bold label: one bold line followed by a list, which it
+    titles. A bold line standing alone is a criterion."""
+    if token.level or token.type != "paragraph_open" or not token.map or token.map[1] - token.map[0] != 1:
+        return False
+    following = opened[opened.index(token) + 1:]
+    return (bool(re.fullmatch(r"[ \t]*\*\*[^*\n]+\*\*:?[ \t]*", source[token.map[0]]))
+            and bool(following) and following[0].type in ("bullet_list_open", "ordered_list_open"))
+
+
+def acceptance_lines(acceptance: Sequence[str]) -> list[str]:
+    """Pure. The declared Acceptance (`_declared`) as the numbered lines a reviewer answers one by one
+    (`records.ReviewVerdict.acceptance`): each top-level list item, and each other top-level block,
+    as one line with its whitespace collapsed; a code block belongs to the line before it. A heading,
+    a bold label introducing a list (`_label`), an HTML block and a thematic break are no line: a
+    reviewer answers criteria, not their titles."""
+    text = _declared(acceptance)
+    source, blocks = text.splitlines(), list[str]()
+    tokens = MARKDOWN.parse(text)
+    opened = [token for token in tokens if token.level == 0 and token.nesting != -1]
+    for token in tokens:
+        if (token.level == 0 and token.type == "heading_open") or _label(token, source, opened):
+            continue
+        top = token.level == 0 and token.type not in ("bullet_list_open", "ordered_list_open")
+        item = token.level == 1 and token.type == "list_item_open"
+        if (token.map is None or token.nesting == -1 or token.type in ("html_block", "hr")
+                or not (top or item)):
+            continue
+        line = " ".join(" ".join(source[token.map[0]:token.map[1]]).split())
+        if token.type in CODE and blocks:
+            blocks.append(blocks.pop() + " " + line)
+        elif line:
+            blocks.append(line)
+    return blocks
+
+
+def reviewed_lines(payload: Mapping[str, Any]) -> list[str]:
+    """The acceptance lines a review step's verdict answers (`acceptance_lines`); none for a proposal
+    review, which judges a rewrite's issues, not a change against these lines."""
+    if payload.get("proposal"):
+        return []
+    specification: Mapping[str, Any] = payload.get("specification") or {}
+    given: object = specification.get("acceptance")
+    return acceptance_lines([entry for entry in cast(list[object], given) if isinstance(entry, str)]
+                            if isinstance(given, list) else [])
 
 
 def required_base_files(body: str) -> list[str]:
@@ -303,17 +380,29 @@ def cited_paths(body: str) -> list[str]:
 
 def acceptance_outside_pull_request(body: str) -> str | None:
     """The first acceptance line that needs something outside the pull request (`OUTSIDE_PULL_REQUEST`),
-    or None. Read are the Acceptance section's own lines, up to its first subheading (a nested
-    `### Implementation` says how, not what is accepted), and every line saying what done means or
-    when it is done, that line alone; background prose may talk about production without making it
-    the result."""
-    prepared, context = _sections(body)
-    accepted = _metadata_text(prepared.get("Acceptance", ""))
-    if nested := NEXT_HEADING.search(accepted):
-        accepted = accepted[:nested.start()]
-    lines = [*_lines(accepted),
-             *(line for line in _lines(_metadata_text("".join(context))) if DONE_LINE.search(line))]
-    return next((line for line in lines if OUTSIDE_PULL_REQUEST.search(line)), None)
+    or None. Read is every line from the first Acceptance heading, label or form answer to the end of
+    the body, whatever ends the section itself, so no heading, label or section boundary can hide a
+    line from it; and, before that heading, every line saying what done means or when it is done, that
+    line alone, since background prose may talk about production without making it the result. This
+    reads every line the section and its context ever held, so a change to where the section ends
+    (`_acceptance_end`) can only tighten it. Comments and code blocks are not read."""
+    text, _, _, headings = _outline(body)
+    start = next((heading[0] for heading in headings if heading[2].removesuffix(":") == "Acceptance"),
+                 len(text))
+    lines = _metadata_text(text).split("\n")
+    at = text[:start].count("\n")
+    before = [line for line in _lines("\n".join(lines[:at])) if DONE_LINE.search(line)]
+    return next((line for line in [*before, *_lines("\n".join(lines[at:]))]
+                 if OUTSIDE_PULL_REQUEST.search(line)), None)
+
+
+def acceptance_without_lines(body: str) -> bool:
+    """Whether the issue's Acceptance section has text but no line a reviewer could answer
+    (`acceptance_lines`), such as an HTML block or headings alone. Review would then check no
+    acceptance line, so intake refuses it (`issue_acceptance_without_lines`)."""
+    prepared, _ = _sections(body)
+    accepted = prepared.get("Acceptance", "")
+    return bool(accepted.strip()) and not acceptance_lines([accepted])
 
 
 UNCLASSIFIED_MARK = "unclassified"
@@ -335,9 +424,9 @@ def refile_reference(body: str) -> re.Match[str] | None:
     return REFILE_MARKER.search(body) if body.count(REFILE_PREFIX) == 1 else None
 
 
-def _headings(body: str, tag: str = "h2") -> Iterator[tuple[int, int, str, bool]]:
-    """Yield each top-level section heading as GitHub renders it: its start, where its content
-    starts, its name, and whether it is a heading (of level `tag`) rather than a bold label.
+def _headings(body: str) -> Iterator[tuple[int, int, str, int]]:
+    """Yield each top-level heading and bold label as GitHub renders it: its start, where its content
+    starts, its name, and its heading level (0 for a bold label).
 
     A bold label opens a line of a top-level paragraph, as `**Files:**` or `**Files**:`; the rest of
     that line is the section's content.
@@ -353,8 +442,7 @@ def _headings(body: str, tag: str = "h2") -> Iterator[tuple[int, int, str, bool]
         first, last = token.map
         inline = tokens[index + 1]
         if token.type == "heading_open":
-            if token.tag == tag:
-                yield starts[first], starts[last], inline.content.strip(), True
+            yield starts[first], starts[last], inline.content.strip(), int(token.tag[1])
             continue
         line, children = first, [child for child in inline.children or [] if child.content or
                                   child.type != "text"]
@@ -365,16 +453,16 @@ def _headings(body: str, tag: str = "h2") -> Iterator[tuple[int, int, str, bool]
                   and (at == 0 or children[at - 1].type in ("softbreak", "hardbreak"))
                   and [c.type for c in children[at + 1:at + 3]] == ["text", "strong_close"]
                   and (label := LABEL.match(lines[line]))):
-                yield starts[line], starts[line] + label.end(), children[at + 1].content.strip(), False
+                yield starts[line], starts[line] + label.end(), children[at + 1].content.strip(), 0
 
 
-def _form_headings(body: str) -> list[tuple[int, int, str, bool]]:
+def _form_headings(body: str) -> list[tuple[int, int, str, int]]:
     """The field headings of an issue written in the GitHub form, or none for any other body. The form
     renders every field, in order, so only the next field's own label ends an answer: an answer is free
     Markdown and may hold headings and bold labels itself."""
-    found: list[tuple[int, int, str, bool]] = []
-    for heading in _headings(body, "h3"):
-        if len(found) < len(FORM_FIELDS) and heading[3] and heading[2] == FORM_FIELDS[len(found)]:
+    found: list[tuple[int, int, str, int]] = []
+    for heading in _headings(body):
+        if len(found) < len(FORM_FIELDS) and heading[3] == 3 and heading[2] == FORM_FIELDS[len(found)]:
             found.append(heading)
     return found if len(found) == len(FORM_FIELDS) else []
 
@@ -390,20 +478,69 @@ def _entries(text: str) -> str:
     return "\n".join(lines)
 
 
-def _sections(body: str, preparer_heading: str | None = None) -> tuple[dict[str, str], list[str]]:
-    """Split a body into its prepared sections and the surrounding prose, in order."""
-    # CommonMark line endings, so that block line numbers index these lines.
+#: The rank of a bold label naming a field of the form: below every heading level.
+FIELD_LABEL = 7
+
+
+def _acceptance_end(body: str, headings: Sequence[tuple[int, int, str, int]]) -> int:
+    """Where a Markdown Acceptance section ends, given its own heading and every top-level heading and
+    bold label after it (`_headings`): at the first that ranks at or above it, or at the end of the
+    body. A heading ranks by its level; a bold label naming a form field (`FORM_FIELDS`) ranks below
+    every heading (`FIELD_LABEL`); any other bold label, and anything quoted or listed, never ends
+    it. The one rule for where a Markdown Acceptance ends (`_sections`); a form answer ends at the
+    next field (`_form_headings`)."""
+    def rank(heading: tuple[int, int, str, int]) -> int | None:
+        return heading[3] or (FIELD_LABEL if heading[2].removesuffix(":") in FORM_FIELDS else None)
+
+    own = rank(headings[0]) or FIELD_LABEL
+    return next((heading[0] for heading in headings[1:] if (found := rank(heading)) and found <= own),
+                len(body))
+
+
+def _outline(body: str) -> tuple[str, list[tuple[int, int, str, int]], list[tuple[int, int, str, int]],
+                             list[tuple[int, int, str, int]]]:
+    """The body with CommonMark line endings and no comments, so that block line numbers index its
+    lines; its form fields (`_form_headings`); every top-level heading and bold label (`_headings`);
+    and those that open a section: the form's fields, or each `##` heading, bold label, and
+    Acceptance heading of any level."""
     body = ISSUE_COMMENT.sub("", body.replace("\r\n", "\n").replace("\r", "\n"))
-    headings = _form_headings(body) or list(_headings(body))
+    form = _form_headings(body)
+    every = list(_headings(body))
+    return body, form, every, form or [heading for heading in every if heading[3] in (0, 2)
+                                       or heading[2].removesuffix(":") == "Acceptance"]
+
+
+def _sections(body: str, preparer_heading: str | None = None) -> tuple[dict[str, str], list[str]]:
+    """Split a body into its prepared sections and the surrounding prose, in order. A Markdown section
+    opens at a `##` heading or a bold label, and an Acceptance section at a heading of any level too;
+    each ends where the next opens, but Acceptance, which ends only by `_acceptance_end`: the text
+    between its end and the next section is context. A section named twice keeps its first, but
+    Acceptance, whose sections are all read, joined in order."""
+    body, form, every, headings = _outline(body)
     context = [body[:headings[0][0]] if headings else body]
     prepared: dict[str, str] = {}
-    for index, (start, content, title, is_heading) in enumerate(headings):
-        end = headings[index + 1][0] if index + 1 < len(headings) else len(body)
+    index = 0
+    while index < len(headings):
+        start, content, title, level = headings[index]
+        index += 1
+        end = headings[index][0] if index < len(headings) else len(body)
         name = title.removesuffix(":")
+        if name == "Acceptance" and not form:
+            end = _acceptance_end(body, every[every.index(headings[index - 1]):])
+            while index < len(headings) and headings[index][0] < end:
+                index += 1
+            following = headings[index][0] if index < len(headings) else len(body)
+            if following > end:
+                context.append(body[end:following])
         if name in SECTIONS:
             text = body[content:end].strip()
-            prepared.setdefault(name, "" if text == NO_ANSWER else text)
-        elif preparer_heading and is_heading and name.startswith(preparer_heading):
+            text = "" if text == NO_ANSWER else text
+            if name == "Acceptance":
+                # Every Acceptance section is a reviewer's, in order: a second is never dropped.
+                prepared[name] = "\n\n".join(part for part in (prepared.get(name), text) if part)
+            else:
+                prepared.setdefault(name, text)
+        elif preparer_heading and level == 2 and name.startswith(preparer_heading):
             context.append(body[content:end])
         else:
             context.append(body[start:end])
@@ -513,7 +650,8 @@ def tracker_key(tracker: str) -> str:
 Readiness = Literal["ready", "closed", "unlabelled", "gated", "pull_request"]
 #: Why a claimed item may never be drafted now (`Runner.claim`): its issue is not ready
 #: (`readiness`), its issue now names another target repository than its row (`claim_refusal`),
-#: or its target has no landing route (`landing_route`). Each retires the row with this code.
+#: or its target is not a route a draft may be written for (`draft_route`). Each retires the row
+#: with this code.
 ClaimRefusal = Literal["issue_not_ready", "target_changed", "no_landing_route"]
 
 
@@ -539,13 +677,20 @@ def readiness(issue: Mapping[str, Any], ready_label: str) -> Readiness:
 def landing_route(route: object) -> bool:
     """Whether a runtime route (`host.runtime`) can land a draft: a base and a target branch and a
     landing gate. The draft step refuses a repository without one (`adapters.GitAdapters.route`), and
-    a claim retires an item whose target has none (`no_landing_route`)."""
+    a route a draft may be written for needs one (`draft_route`)."""
     if not isinstance(route, dict):
         return False
     found = cast(dict[str, object], route)
     check: object = found.get("check")
     return (all(isinstance(found.get(key), str) and found[key] for key in ("base", "target"))
             and isinstance(check, list) and len(cast(list[object], check)) > 0)
+
+
+def draft_route(route: object) -> bool:
+    """Whether an item may be drafted for a runtime route: it can land (`landing_route`) and is not
+    `review_only`, whose pull requests are only reviewed. A claim retires any other item
+    (`no_landing_route`)."""
+    return landing_route(route) and not cast(dict[str, object], route).get("review_only")
 
 
 def claim_refusal(issue: Mapping[str, Any], *, target: str, ready_label: str,

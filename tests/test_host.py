@@ -22,10 +22,11 @@ from typing import Any, ClassVar, cast
 import pytest
 import yaml
 from nousergon_lib.github_app import CredentialConfig
+from test_metrics import Alerts
+from test_runner_ledger import issue, waiting
 from test_runner_ledger import ledger as ledger
-from test_runner_ledger import waiting
 
-from praxis import adapters, gate, host, metrics, run
+from praxis import adapters, gate, github, host, metrics, run
 from praxis.adapters import checkout
 from praxis.ledger import Ledger
 from praxis.models import table
@@ -183,6 +184,18 @@ def test_own_receipts_on_a_shared_line_or_off_the_routers_credential_is_refused(
     assert "own_receipts line own must be the spend line of exactly one chat row" in capsys.readouterr().err
 
 
+def test_an_agent_command_given_a_router_key_without_a_router_is_refused(tmp_path: Path) -> None:
+    """The configured router's address decides which key the command gets, so without one every step
+    of such a row would fail on the host."""
+    policy = ["agent", "-c", "shell_environment_policy.inherit=core"]
+    row = {**ROW, "family": "h", "draft_argv": policy, "review_argv": policy,
+           "router_key_env": {"ROUTER_KEY": "FIXTURE"}}
+    host.load(own_receipts_host(tmp_path, {"a": CHAT_ROW, "h": row}))
+    with pytest.raises(ValueError, match=r"router_key_env of model h needs adapters\.router"):
+        host.load(write(tmp_path, {**CONFIG, "runner": {**RUNNER, "models": {
+            **cast(dict[str, Any], RUNNER["models"]), "h": row}}}))
+
+
 def test_config_check_names_every_combination_no_drafter_or_reviewer_covers(
         tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """2026-12-22: nothing showed which items the configured lanes could never carry: an item no
@@ -315,8 +328,10 @@ def gate_item(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
                     "commit", "-q", "--allow-empty", "-m", "draft"], check=True)
     monkeypatch.chdir(worktree)
 
-    def steps(_settings: object, base: str, reproduce: object) -> dict[str, object]:
-        assert reproduce == []
+    def steps(_settings: object, base: str, reproduce: object,
+              regenerated: object = None, _phases: object = None,
+              _declared: object = ()) -> dict[str, object]:
+        assert reproduce == [] and regenerated is None
         calls.append(base)
         return gate.passed(["publication"])
 
@@ -398,7 +413,7 @@ def metrics_item(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) -> list[str]:
     def publish(message: str, **_fields: object) -> None:
         sent.append(message)
 
-    monkeypatch.setattr(host, "alert_transport", lambda: publish)
+    monkeypatch.setattr(host, "alert_transport", lambda: Alerts(publish))
     return sent
 
 
@@ -464,6 +479,8 @@ def condition(**row: object) -> dict[str, object]:
     ("full", {"c": condition(metric="stall_minutes")}),
     ("full", {"c": condition(metric="chain_24h", above=0, match="(")}),
     ("full", {"c": condition(metric="intake.outcome", above=0)}),
+    ("full", {"c": condition(metric="intake.outcome", below=1)}),
+    ("full", {"c": condition(metric="stall_minutes", above=0, below=1)}),
     ("full", {"c": condition(metric="stall_minutes", above=0, supersedes=["never-declared"])}),
     ("full", {"c": condition(metric="stall_minutes", above=0, supersedes=["c"])}),
     ("full", {"a": condition(metric="stall_minutes", above=0, supersedes=["b"]),
@@ -573,8 +590,9 @@ class FakeSlot:
 
 def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
-    """The slot sleeps without polling the ledger, so a tick that admits and sends no wake strands
-    the item until the next boundary; one that admits nothing must not wake it."""
+    """The slot sleeps without polling the ledger, so a pass that admits and sends no wake strands
+    the item; a pass between ticks that admits nothing must not wake it. The idle tick that reaches
+    the ledger wakes every slot: it is a resting slot's one fallback pass."""
     config = host.load(write(tmp_path, CONFIG))
     document: dict[str, Any] = {**host.runtime(config, ["praxis"]), "sweep_day": {}, "draft": ["m"]}
     counts: dict[str, int] = {}
@@ -588,10 +606,43 @@ def test_the_tick_wakes_an_idle_slot_only_when_intake_left_it_work(
     monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     slot = FakeSlot()
-    assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 0
+    assert host.tick(config, document, {0: slot}, {0: "m"}, steps=False)["woken"] == 0
     counts["admitted"] = 1
-    assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 1
+    assert host.tick(config, document, {0: slot}, {0: "m"}, steps=False)["woken"] == 1
     assert slot.signals == [signal.SIGUSR1]
+    counts.clear()
+    assert host.tick(config, document, {0: slot}, {0: "m"})["woken"] == 1
+
+
+def test_an_ending_record_whose_write_failed_is_retried_by_serves_tick_with_no_slot_awake(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """Review of praxis#242: an ending record whose write failed in the last slot's pass stayed
+    unwritten once the queue went quiet: pending endings did not keep serve off rest, and a quiet
+    tick woke no slot to retry. Serve's tick writes them itself, counted in the read it already
+    makes (`Ledger.in_flight`), and does not rest while one is left."""
+    config = host.load(write(tmp_path, CONFIG))
+    document: dict[str, Any] = {**host.runtime(config, ["praxis"]), "sweep_day": {}, "draft": ["m"]}
+    monkeypatch.setenv(host.DSN_ENV, "postgresql://unused")
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    ledger.admit(issue())
+    claim = ledger.claim(8460, item="example/project#1")
+    assert claim is not None
+    ledger.execute("UPDATE praxis.issue_ledger SET lease_until=now()-interval '1 second'")
+    assert ledger.recover() == 1
+    (tmp_path / "blocked").write_text("")  # a destination whose writes fail
+    slot = FakeSlot()
+    failing = cast(Any, {**config, "heartbeat_destination": f"file://{tmp_path}/blocked/"})
+    report = host.tick(failing, document, {0: slot}, {0: "m"}, steps=False)
+    assert report["endings_unpublished"] == 1 and not host.at_rest(report)
+    working = cast(Any, {**config, "heartbeat_destination": f"file://{tmp_path}/beats/"})
+    report = host.tick(working, document, {0: slot}, {0: "m"}, steps=False)
+    assert report["endings_unpublished"] == 0 and report["woken"] == 0 and slot.signals == []
+    (beat,) = (tmp_path / "beats").rglob(f"praxis/{claim.token}/main.json")
+    rec = json.loads(beat.read_text())
+    assert (rec["status"], rec["step"]) == ("ended", "needs_fix")
 
 
 class SimulatedClock:
@@ -625,17 +676,39 @@ class SimulatedStop:
 
 
 def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, clock: SimulatedClock, *,
-                    span: float, slot: Callable[[float], None] | None = None) -> list[tuple[float, bool]]:
+                    span: float, slot: Callable[[float], None] | None = None,
+                    github: Callable[[str, str, dict[str, Any] | None], object] | None = None,
+                    rests: list[tuple[float, bool, frozenset[str], int]] | None = None,
+                    runner: dict[str, object] | None = None) -> list[tuple[float, bool]]:
     """Run the real serve loop and tick over `span` simulated seconds against `ledger`, with intake
-    admitting nothing, and return each pass's simulated time and whether it ran the tick steps. A
-    woken slot runs `slot` at the simulated time it was woken."""
-    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
+    admitting nothing, and return each ledger pass's simulated time and whether it ran the tick
+    steps. A woken slot runs `slot` at the simulated time it was woken. `github` answers serve's
+    own GitHub reads (none answer without it); each pass at rest is added to `rests` with whether
+    it was the idle tick, the tick steps it ran, and the ledger connections it opened."""
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state"), "runner": runner or RUNNER})
     passes: list[tuple[float, bool]] = []
     tick = host.tick
+    opened = [0]
+    cursor = ledger._cursor  # pyright: ignore[reportPrivateUsage]
 
-    def recorded(*args: Any, steps: bool = True) -> dict[str, Any]:
-        passes.append((clock.time(), steps))
-        return tick(*args, steps=steps)
+    def counted() -> Any:
+        opened[0] += 1
+        return cursor()
+
+    monkeypatch.setattr(ledger, "_cursor", counted)
+    # The heartbeat destination takes every write, so each run's ending is published at once.
+    def published(store: Ledger, _destination: str | None, _source: str) -> int:
+        return store.publish_ends(lambda _row: True)
+    monkeypatch.setattr(host, "publish_ends", published)
+
+    def recorded(*args: Any, steps: bool = True, **kwargs: Any) -> dict[str, Any]:
+        before = opened[0]
+        report = tick(*args, steps=steps, **kwargs)
+        if kwargs.get("resting") is None:
+            passes.append((clock.time(), steps))
+        elif rests is not None:
+            rests.append((clock.time(), steps, frozenset(kwargs["resting"]), opened[0] - before))
+        return report
 
     class WokenSlot(FakeSlot):
         def send_signal(self, sig: int, /) -> None:
@@ -653,19 +726,285 @@ def serve_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Led
     monkeypatch.setattr(host, "tick", recorded)
     monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.intake, "intake", lambda *_a, **_k: {})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: github)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "repo_transport", lambda _config, _repo: github)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     monkeypatch.setattr(host.policy, "issue_classifier", lambda _policy: lambda *_args: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     assert host.serve(path, spawn=cast(Callable[[int, str], subprocess.Popen[bytes]], spawn)) == 0
     return passes
+
+
+class DrainingSlot(FakeSlot):
+    """A slot that finishes its item in hand over three polls after SIGTERM; serve's own exit before
+    then is what systemd's `KillMode=mixed` turns into a SIGKILL of the slot."""
+
+    def __init__(self, events: list[str]) -> None:
+        super().__init__()
+        self.events, self.left = events, 3
+
+    def poll(self) -> int | None:
+        if signal.SIGTERM not in self.signals:
+            return None
+        self.left -= 1
+        if self.left > 0:
+            return None
+        if self.left == 0:
+            self.events.append("slot exited")
+        return 0
+
+
+@pytest.mark.parametrize("ends", ["stop", "raise"])
+def test_a_stop_drains_running_slots_before_killing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, ends: str) -> None:
+    """2026-12-24: a deploy's stop of the worker logged "Stopping", then SIGKILL of every slot in the
+    same second, and seven claimed items were orphaned: under `KillMode=mixed` systemd kills what
+    is left the moment serve exits. The deploy relinks `current` before its restart, and serve
+    re-read its configuration through that link each loop, loading the next release's file. Serve
+    now reads only the file it started from, and every exit, a raise included, drains each slot
+    (SIGTERM, then wait) before serve itself exits."""
+    first = tmp_path / "r1"
+    first.mkdir()
+    config_file = write(first, {**CONFIG, "state_root": str(tmp_path / "state")})
+    link = tmp_path / "current"
+    link.symlink_to(first)
+    later = tmp_path / "r2"
+    later.mkdir()
+    (later / "config.yaml").write_text("unknown_key: true\n")  # the next release's file, refused here
+    clock = SimulatedClock(5.0)
+    events: list[str] = []
+    publish, published = host.publish, list[int]()
+
+    def relinking(config: host.HostConfigSpec, path: Path) -> Path:
+        published.append(1)
+        if len(published) == 2:  # the deploy relinks `current` while this serve still runs
+            link.unlink()
+            link.symlink_to(later)
+        if ends == "raise" and len(published) == 3:
+            raise OSError("state root unwritable")
+        return publish(config, path)
+
+    monkeypatch.setattr(host, "time", clock)
+    monkeypatch.setattr(host, "STOP", SimulatedStop(clock, clock.now + 30))
+    monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tick", lambda *_a, **_k: {"outcome": "ok"})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "publish", relinking)
+    slots: list[DrainingSlot] = []
+
+    def spawn(_slot: int, _lane: str) -> DrainingSlot:
+        slots.append(DrainingSlot(events))
+        return slots[-1]
+
+    started = cast(Callable[[int, str], subprocess.Popen[bytes]], spawn)
+    if ends == "raise":
+        with pytest.raises(OSError):
+            host.serve(link / config_file.name, spawn=started)
+    else:
+        assert host.serve(link / config_file.name, spawn=started) == 0
+    events.append("serve exited")
+    assert slots and all(slot.signals == [signal.SIGTERM] for slot in slots)
+    assert events == ["slot exited"] * len(slots) + ["serve exited"]
+    record = json.loads((tmp_path / "state" / "serve.json").read_text())
+    assert record["draining"] is True and record["release"] == str(config_file.resolve())
+
+
+@pytest.mark.parametrize("candidate", ["reloadable", "more slots", "invalid", "restart-only"])
+def test_an_invalid_reloaded_config_keeps_the_old_one(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, candidate: str) -> None:
+    """SIGHUP makes serve judge the file `current` links now, as at startup. A reloadable change is
+    taken at the top of the next loop with no slot stopped, every slot woken to take it at its claim
+    boundary; a file that does not validate, or one that changes a restart-only key, is refused with
+    its reason and serve keeps the file it runs. Either way the decision is in its record. A slot
+    the reload adds is started from the new file and never woken: it may not yet handle SIGUSR1,
+    whose default action ends it."""
+    state = tmp_path / "state"
+    first, later = tmp_path / "r1", tmp_path / "r2"
+    first.mkdir()
+    later.mkdir()
+    config_file = write(first, {**CONFIG, "state_root": str(state)})
+    changed = {"reloadable": {**CONFIG, "state_root": str(state), "cadence": {"in_flight_seconds": 120}},
+               "more slots": {**CONFIG, "state_root": str(state), "runner": {**RUNNER, "slots": {"m": 2}}},
+               "restart-only": {**CONFIG, "state_root": str(tmp_path / "elsewhere")}}
+    if candidate == "invalid":
+        (later / "config.yaml").write_text("unknown_key: true\n")
+    else:
+        _ = write(later, changed[candidate])
+    link = tmp_path / "current"
+    link.symlink_to(first)
+    clock = SimulatedClock(5.0)
+    publish, published = host.publish, list[int]()
+
+    def relinking(config: host.HostConfigSpec, path: Path) -> Path:
+        published.append(1)
+        if len(published) == 2:  # the deploy relinks `current`, then reloads the unit
+            link.unlink()
+            link.symlink_to(later)
+            host.RELOAD.set()
+        return publish(config, path)
+
+    monkeypatch.setattr(host, "time", clock)
+    monkeypatch.setattr(host, "STOP", SimulatedStop(clock, clock.now + 30))
+    monkeypatch.setattr(host, "RELOAD", threading.Event())
+    monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tick", lambda *_a, **_k: {"outcome": "ok"})  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "publish", relinking)
+    slots: list[FakeSlot] = []
+
+    def spawn(_slot: int, _lane: str) -> FakeSlot:
+        slots.append(FakeSlot())
+        return slots[-1]
+
+    started = cast(Callable[[int, str], subprocess.Popen[bytes]], spawn)
+    assert host.serve(link / config_file.name, spawn=started) == 0
+    record = json.loads((state / "serve.json").read_text())
+    decision = record["reload"]
+    taken = candidate in {"reloadable", "more slots"}
+    assert record["release"] == str((later if taken else first).resolve() / "config.yaml")
+    assert decision["outcome"] == ("reloaded" if taken else "refused")
+    assert decision["release"] == str(later.resolve() / "config.yaml")
+    if taken:
+        assert decision["keys"] == (["cadence"] if candidate == "reloadable" else ["runner.slots"])
+    else:
+        why = "invalid" if candidate == "invalid" else "restart-only keys changed"
+        assert decision["reason"].startswith(why)
+    # No slot stopped until serve's own stop; the running one woken to take a reload only when one
+    # was taken, and a slot the reload added never woken.
+    assert slots[0].signals == [signal.SIGUSR1] * taken + [signal.SIGTERM]
+    assert [slot.signals for slot in slots[1:]] == [[signal.SIGTERM]] * (candidate == "more slots")
+
+
+def test_a_reload_never_applies_mid_step(tmp_path: Path) -> None:
+    """A slot takes serve's reloaded file, and the lane serve now gives its index, only at the start
+    of a claim pass: a reload while a step is in hand changes nothing that pass reads, and the next
+    pass runs from the new file, its slot record naming it."""
+    state = tmp_path / "state"
+    config = host.load(write(tmp_path, {**CONFIG, "state_root": str(state)}))
+    old, new = tmp_path / "r1.yaml", tmp_path / "r2.yaml"
+    for path in (old, new):
+        _ = path.write_text(yaml.safe_dump({**CONFIG, "state_root": str(state)}))
+    (state / "workers").mkdir(parents=True)
+
+    def serving(release: Path, lane: str) -> None:
+        host.record(config, {"release": str(release), "workers": [{"slot": 0, "lane": lane}]})
+
+    serving(old, "m")
+    slot = host.Slot(config, 0, os.getpid(), old, "m")
+    ran: list[tuple[Path, str]] = []
+
+    def step(path: Path, lane: str) -> str:
+        ran.append((path, lane))
+        if len(ran) == 1:
+            serving(new, "r")  # serve reloads while this pass's step is in hand
+            assert slot.path == old and slot.lane == "m"
+        return "idle"
+
+    assert slot.claim(step) == "idle"
+    assert slot.claim(step) == "idle"
+    assert ran == [(old, "m"), (new, "r")]
+    written = json.loads((state / "workers/0.json").read_text())
+    assert (written["release"], written["lane"]) == (str(new), "r")
+
+
+def test_a_reload_mid_pass_never_changes_what_an_in_flight_item_reads(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Native adapters reopen the runner's runtime document for every step. When that document was
+    the one shared `runtime.json`, serve republishing it after a reload changed what an item already
+    in flight read: an `ask_label` reloaded while a red-line change was in review was put on its
+    pull request at landing. Each pass runs from its own document, written once at its start and by
+    no other process, so a reload changes only the passes that start after it."""
+    state = tmp_path / "state"
+    old = write(tmp_path, {**CONFIG, "state_root": str(state), "ask_label": "ask-before"})
+    later = tmp_path / "r2"
+    later.mkdir()
+    new = write(later, {**CONFIG, "state_root": str(state), "ask_label": "ask-after"})
+    read: list[dict[str, Any]] = []
+
+    def runner_pass(_bind: object, argv: list[str]) -> int:
+        document = Path(argv[argv.index("--config") + 1])
+        read.append(json.loads(document.read_text()))
+        host.publish(host.load(new), new)  # serve takes the reload while this item is in flight
+        read.append(json.loads(document.read_text()))  # a later step's adapter reopens it
+        Path(argv[argv.index("--result-file") + 1]).write_text(json.dumps(
+            {"kind": "cycle", "lane": "m", "result": "idle", "reason": "none"}))
+        return 0
+
+    monkeypatch.setattr(host, "run_with_landing", runner_pass)
+    assert host.cycle(old, "m") == "idle"
+    labels = [document["native"]["github"].get("ask_label") for document in read]
+    assert labels == ["ask-before", "ask-before"]
+    shared = json.loads((state / "runtime.json").read_text())
+    assert shared["native"]["github"]["ask_label"] == "ask-after"
+
+
+def test_a_slot_refuses_a_reloaded_file_it_cannot_load(tmp_path: Path) -> None:
+    """A slot loads serve's file again before taking it; one that does not validate is never run."""
+    state = tmp_path / "state"
+    config = host.load(write(tmp_path, {**CONFIG, "state_root": str(state)}))
+    bad = tmp_path / "bad.yaml"
+    _ = bad.write_text("unknown_key: true\n")
+    state.mkdir()
+    host.record(config, {"release": str(bad), "workers": [{"slot": 0, "lane": "m"}]})
+    kept = tmp_path / "config.yaml"
+    slot = host.Slot(config, 0, os.getpid(), kept, "m")
+    assert slot.take() is False and slot.path == kept
+
+
+def test_serve_start_requeues_claims_of_a_worker_that_no_longer_runs(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """2026-12-24: seven items claimed by a killed generation's slots kept live leases (8460 s) that no
+    worker served: each would park for a person at lease expiry and meanwhile held its files, so other
+    items read "files busy". Each claim records the process holding it; serve's start releases every
+    claim whose process is gone, uncounted, with a history entry naming why and which process held
+    it. A landing that recorded its intent parks as uncertain, for `resolve_landings` to find by
+    branch. A claim whose process still runs is left alone."""
+    from praxis.ledger import COUNTED, FAILURES, LANDING_UNCERTAIN, RUNNER_FAILED
+    from praxis.process import process_identity
+    machine = process_identity().split(":")[0]
+    assert machine, "this test needs a readable machine and boot id"
+    gone = f"{machine}:an-earlier-boot:4242:1"
+    head = "a" * 40
+    for number in (1, 2, 3):
+        ledger.admit(issue(number))
+    ledger.claim(8460, item="example/project#1", worker=gone)
+    landing = ledger.claim(8460, item="example/project#2", worker=gone)
+    assert landing is not None
+    ledger.advance(landing, "drafted", head=head)
+    ledger.advance(landing, "reviewed", head=head)
+    ledger.intend_landing(landing, head=head, intent={"repo": "example/project", "branch": "work/x",
+                                                      "target": "main"})
+    assert ledger.claim(8460, item="example/project#3") is not None  # this process: still running
+    clock = SimulatedClock(5.0)
+    monkeypatch.setattr(host, "time", clock)
+    monkeypatch.setattr(host, "STOP", SimulatedStop(clock, clock.now))
+    monkeypatch.setattr(host, "dsn", lambda _config: "postgresql://unused")  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "Ledger", lambda *_a, **_k: ledger)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "protection_refusals", lambda _config: [])  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    assert host.serve(write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})) == 0
+    first, second, third = (ledger.get("example/project", n) for n in (1, 2, 3))
+    assert (first["stage"], first["holder"], first["lease_until"]) == ("ready", "", None)
+    entry = first["history"][-1]
+    assert entry["reason"].startswith(f"{RUNNER_FAILED}claimed: worker gone") and entry["worker"] == gone
+    assert ledger.execute("SELECT " + FAILURES + " AS f FROM praxis.issue_ledger WHERE issue=1",
+                          COUNTED)[0]["f"] == []
+    assert (second["stage"], second["history"][-1]["reason_code"]) == ("needs_fix", "reconcile")
+    assert LANDING_UNCERTAIN in second["reason"]
+    assert third["stage"] == "claimed"
+    assert ledger.orphaned_claims() == []
+    # The pull request the gone worker may have opened is found by branch, not left untracked.
+    assert ledger.resolve_landings(lambda _intent: {"state": "opened", "pull": 7})["opened"] == 1
+    assert ledger.get("example/project", 2)["stage"] == "pending_merge"
 
 
 def test_a_red_check_on_an_in_flight_pull_request_is_acted_on_within_two_minutes(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
     """2026-12-22: a pull request's checks went red at 19:03Z, Praxis read it at 19:30Z and
     redrafted at 20:00Z: every step after drafting waited for serve's 30-minute tick. While a pull
-    request awaits GitHub, serve passes every `IN_FLIGHT_SECONDS` and wakes the slots, whose pass
-    reads it (`Runner.reconcile`); the red check is needs_fix, for the next pass to requeue."""
-    waiting(ledger)
+    request awaits GitHub that serve cannot read on GitHub alone (here no GitHub answers), serve
+    passes every `IN_FLIGHT_SECONDS` and wakes a slot, whose pass reads it (`Runner.reconcile`); the
+    red check is needs_fix, for the next pass to requeue."""
+    waiting(ledger, key="tracker")
     clock = SimulatedClock(step=5)  # the serve loop rests five simulated seconds
     red_at = clock.now + 300  # the checks go red five simulated minutes in
     read: list[tuple[float, str]] = []
@@ -681,7 +1020,7 @@ def test_a_red_check_on_an_in_flight_pull_request_is_acted_on_within_two_minutes
     passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=540, slot=slot_pass)
     first_red = next(at for at, state in read if state == "checks_red")
     assert first_red - red_at <= host.IN_FLIGHT_SECONDS + clock.step
-    assert ledger.get("example/project", 1)["stage"] == "needs_fix"
+    assert ledger.get("tracker", 1)["stage"] == "needs_fix"
     between = [at for at, steps in passes if not steps]
     limit = host.IN_FLIGHT_SECONDS + clock.step  # a pass falls due between two rests
     assert between and all(later - earlier <= limit for earlier, later in itertools.pairwise(
@@ -700,6 +1039,264 @@ def test_an_idle_queue_is_not_polled_faster_than_the_idle_tick(
     # The start, then one pass per boundary of the 30-minute grid: never two in one grid period.
     assert 3 <= len(passes) <= 4
     assert len({at // host.TICK_SECONDS for at, _ in passes}) == len(passes)
+
+
+class QuietGitHub:
+    """GitHub as serve's look at rest reads it: the tracker's ready listing and one pull request with
+    its head's checks and merge-queue timeline. A ready issue is listed from `issue_at`; the pull
+    request merges at `merged_at` and is removed from the merge queue at `ejected_at`."""
+
+    def __init__(self, clock: SimulatedClock, *, issue_at: float = float("inf"),
+                 merged_at: float = float("inf"), ejected_at: float = float("inf")) -> None:
+        self.clock, self.issue_at, self.merged_at, self.ejected_at = clock, issue_at, merged_at, ejected_at
+        self.red_at = float("inf")
+
+    def __call__(self, _method: str, path: str, _body: dict[str, Any] | None) -> object:
+        now = self.clock.time()
+        if "/timeline" in path:
+            added = {"event": "added_to_merge_queue", "created_at": "2026-01-01T00:00:00Z"}
+            removed = {"event": "removed_from_merge_queue", "created_at": "2026-01-02T00:00:00Z"}
+            return [added, removed] if now >= self.ejected_at else [added]
+        if "/issues?" in path:
+            return [{"number": 9, "state": "open", "updated_at": "t", "labels": [{"name": "ready"}]}
+                    ] if "page=1" in path and now >= self.issue_at else []
+        if "/rules/branches/" in path:
+            return [{"type": "required_status_checks",
+                     "parameters": {"required_status_checks": [{"context": "tests"}]}}]
+        if "/check-runs" in path:
+            conclusion = "failure" if now >= self.red_at else "success"
+            return {"check_runs": [{"name": "tests", "status": "completed", "conclusion": conclusion}]}
+        if "/statuses" in path:
+            return []
+        merged = now >= self.merged_at
+        return {"state": "closed" if merged else "open", "merged": merged, "mergeable_state": "blocked",
+                "head": {"sha": "a" * 40}, "base": {"ref": "main"}}
+
+
+def test_an_idle_tick_with_no_ready_issue_makes_no_ledger_call(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """2026-12-24: the ledger database suspends after minutes without a query, and every idle tick
+    queried it, so it never slept. After one ledger pass finds nothing to do, serve asks GitHub alone
+    whether a ready issue arrived, every quiet check and on each idle tick, and opens no ledger
+    connection while none has; the idle tick still runs the alert intake, which needs no ledger."""
+    clock = SimulatedClock(step=10)
+    rests: list[tuple[float, bool, frozenset[str], int]] = []
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=3 * host.TICK_SECONDS,
+                             github=QuietGitHub(clock), rests=rests)
+    assert len(passes) == 1 and passes[0][1]  # the first tick after a start always reads the ledger
+    assert rests and all(calls == 0 for *_, calls in rests)
+    assert {steps for _, full, steps, _ in rests if full} == {host.RESTING_STEPS}
+    gaps = [later - earlier for (earlier, *_), (later, *_) in itertools.pairwise(rests)]
+    assert max(gaps) <= host.QUIET_CHECK_SECONDS + clock.step
+    record = json.loads(host.serve_record(host.load(tmp_path / "config.yaml")).read_text())
+    assert record["quiet_since"] is not None
+
+
+def test_a_ready_issue_is_picked_up_by_the_quiet_check_before_the_next_tick(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """A newly labelled issue (an alert's issue, most often) ends the rest at the next quiet check,
+    whose ledger pass runs intake at once rather than on the idle tick's grid."""
+    clock = SimulatedClock(step=10)
+    arrives = clock.now + 600
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=900,
+                             github=QuietGitHub(clock, issue_at=arrives))
+    taken = [at for at, _ in passes if at >= arrives]
+    assert taken and not any(steps for at, steps in passes if at >= arrives)
+    assert taken[0] - arrives <= host.QUIET_CHECK_SECONDS + clock.step
+
+
+def test_a_ready_issue_on_the_tracker_ends_quiet_and_runs_intake(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """A rest never outlives a change to the ready listing, and a GitHub read that fails is a change:
+    unknown runs the ledger pass, never a silent skip."""
+    config = host.load(write(tmp_path, CONFIG))
+    clock = SimulatedClock(step=10)
+    github = QuietGitHub(clock)
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: github)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    watch = host.Watch(listing=(), prints=())
+    assert watch.unchanged(config)
+    github.issue_at = clock.now
+    assert not watch.unchanged(config)
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    assert not host.Watch(listing=(), prints=()).unchanged(config)
+    assert not host.Watch().unchanged(config)  # nothing seen yet is no rest
+
+
+def test_the_first_tick_of_a_sweep_day_measures_even_when_quiet(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """A quiet day still closes: the first idle tick of a new sweep day runs the measurement step,
+    so day rows close and daily alarms can fire, and no other quiet tick does."""
+    clock = SimulatedClock(step=10)
+    boundary = (int(clock.now) // 3600 + 1) % 24  # the hour the second idle tick after the start opens
+    rests: list[tuple[float, bool, frozenset[str], int]] = []
+    serve_simulated(tmp_path, monkeypatch, ledger, clock, span=3 * host.TICK_SECONDS,
+                    github=QuietGitHub(clock), rests=rests,
+                    runner={**RUNNER, "sweep_day": {"timezone_name": "UTC", "start_hour": boundary}})
+    measured = [at for at, full, steps, _ in rests if full and "metrics" in steps]
+    assert len(measured) == 1
+    assert datetime.fromtimestamp(measured[0], UTC).hour == boundary
+
+
+def reading_slot(ledger: Ledger, woken: list[float] | None = None) -> Callable[[float], None]:
+    """A woken slot's settle of the waiting pull requests (`Runner.reconcile`), GitHub answering
+    that they are still open: the ledger records each as answered."""
+    def read(at: float) -> None:
+        if woken is not None:
+            woken.append(at)
+        ledger.settle_merges(lambda _receipt: {"state": "open"}, read_again_seconds=0)
+    return read
+
+
+def test_a_waiting_pull_request_that_did_not_change_makes_no_ledger_call(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """2026-12-24: a pull request held for a person's approval kept serve passing every 90 seconds,
+    each pass reading the ledger and waking slots. Once a slot has read it, serve looks at GitHub
+    alone, backing off toward the idle tick, and opens no ledger connection while it is unchanged."""
+    waiting(ledger, key="tracker")
+    clock = SimulatedClock(step=10)
+    rests: list[tuple[float, bool, frozenset[str], int]] = []
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=3 * host.TICK_SECONDS,
+                             github=QuietGitHub(clock), rests=rests, slot=reading_slot(ledger))
+    assert len(passes) == 2  # the start's pass wakes a slot to read it; the next finds it read
+    assert rests and all(calls == 0 for *_, calls in rests)
+    looks = [at for at, full, *_ in rests if not full]
+    gaps = [later - earlier for earlier, later in itertools.pairwise(looks)]
+    assert len(gaps) >= 2
+    assert all(later >= 2 * earlier - clock.step for earlier, later in itertools.pairwise(gaps))
+
+
+def test_a_merged_waiting_pull_request_wakes_one_slot(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """When GitHub shows the waiting pull request changed, serve's next pass reads the ledger and
+    wakes exactly one of the idle slots, whose pass settles it (`Runner.reconcile`)."""
+    waiting(ledger, key="tracker")
+    clock = SimulatedClock(step=10)
+    merged_at = clock.now + 700
+    woken: list[float] = []
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=1500,
+                             slot=reading_slot(ledger, woken),
+                             github=QuietGitHub(clock, merged_at=merged_at),
+                             runner={**RUNNER, "slots": {"m": 3}})
+    changed = next(at for at, _ in passes if at >= merged_at)
+    assert woken.count(changed) == 1
+    assert woken.count(passes[0][0]) == 3  # the start's idle tick wakes every slot
+
+
+def test_a_pr_ejected_from_the_merge_queue_wakes_a_slot_while_quiet(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """A pull request removed from the merge queue stays open with the same head, mergeability and
+    checks; only the queue timeline a settle grades (`github.pull_state`) shows it. The look at rest
+    reads the same signal, and the change, found on an idle tick here, wakes one slot, not every."""
+    waiting(ledger, key="tracker")
+    clock = SimulatedClock(step=10)
+    ejected_at = clock.now + 1400  # the next look is the idle tick at the grid boundary
+    woken: list[float] = []
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=1900,
+                             slot=reading_slot(ledger, woken),
+                             github=QuietGitHub(clock, ejected_at=ejected_at),
+                             runner={**RUNNER, "slots": {"m": 3}})
+    changed = next(at for at, _ in passes if at >= ejected_at)
+    assert next(steps for at, steps in passes if at == changed)  # found on the idle tick
+    assert woken.count(changed) == 1
+
+
+def test_a_required_check_turning_red_changes_the_quiet_fingerprint() -> None:
+    """2026-12-22's red check, at rest: the look grades checks as the settle does
+    (`github.open_check_state`), so a required check turning red on an unchanged head is a change."""
+    clock = SimulatedClock(step=10)
+    fake = QuietGitHub(clock)
+    green = host.pull_print(fake, "example/project", 7, "a" * 40)
+    fake.red_at = clock.now
+    red = host.pull_print(fake, "example/project", 7, "a" * 40)
+    assert green != red and "checks_red" in red and "open" in green
+
+
+def test_a_wake_whose_reconcile_fails_is_retried_by_the_next_quiet_poll(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    """A wake does not settle a pull request: the woken slot's read can fail (a 502) and leave the
+    row waiting unread. Until the ledger shows it answered, serve does not rest; each later pass
+    wakes a slot again, backing off, and the rest begins once a read is answered."""
+    waiting(ledger, key="tracker")
+    clock = SimulatedClock(step=10)
+    answers_at = clock.now + 300
+    woken: list[float] = []
+
+    def flaky(at: float) -> None:
+        woken.append(at)
+
+        def inspect(_receipt: dict[str, Any]) -> dict[str, Any]:
+            if at < answers_at:
+                raise github.GitHubError("HTTP 502")
+            return {"state": "open"}
+        ledger.settle_merges(inspect, read_again_seconds=0)
+
+    rests: list[tuple[float, bool, frozenset[str], int]] = []
+    passes = serve_simulated(tmp_path, monkeypatch, ledger, clock, span=2500, slot=flaky,
+                             github=QuietGitHub(clock), rests=rests)
+    failed = [at for at in woken if at < answers_at]
+    gaps = [later - earlier for earlier, later in itertools.pairwise(failed)]
+    assert len(failed) >= 3 and gaps == sorted(gaps) and gaps[-1] > gaps[0]
+    assert all(at > answers_at for at, *_ in rests)  # no rest while the wake is unanswered
+    assert rests and len([at for at, _ in passes if at > answers_at]) <= 2
+
+
+@pytest.mark.parametrize("woken_read", ["answers", "fails_once"])
+def test_a_pass_that_read_before_an_ejection_never_acknowledges_the_wake_for_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger, woken_read: str) -> None:
+    """Codex r3 on praxis#230: a slot pass read the pull request just before the merge queue ejected
+    it and was still checking it when serve saw the ejection and woke a slot. The woken pass skipped
+    the row under the 30-second read deduplication, the slower pass then stamped its OPEN answer,
+    and serve took that newer stamp as the answer to its wake and slept, leaving the row at
+    pending_merge. A wake is numbered (`Ledger.request_settle`): the deduplication never skips a row
+    asked for since its last read began, and only a read that began under the wake answers it, so
+    the ejection is settled whether the woken read answers or fails once and serve wakes again."""
+    waiting(ledger, key="tracker")
+    clock = SimulatedClock(step=10)
+    ejected_at = clock.now + 600
+    stale_started, stale_release = threading.Event(), threading.Event()
+    stale: list[threading.Thread] = []
+    in_flight = ledger.in_flight
+
+    def stale_open(_receipt: dict[str, Any]) -> dict[str, Any]:
+        stale_started.set()  # this pass read GitHub before the ejection: still open
+        stale_release.wait(30)
+        return {"state": "open"}
+
+    def flight(tracker_key: str | None = None) -> dict[str, Any]:
+        # The ledger pass that sees the ejection: a slower slot pass has already begun its read.
+        if clock.time() >= ejected_at and not stale:
+            # The last read is past the deduplication window, so the slower pass reads GitHub.
+            ledger.execute("""UPDATE praxis.issue_ledger SET receipt=jsonb_set(receipt,'{inspected}',
+                to_jsonb(now() - make_interval(secs => %s)))""", (run.READ_AGAIN_SECONDS + 1,))
+            stale.append(threading.Thread(target=ledger.settle_merges, args=(stale_open,),
+                                          kwargs={"read_again_seconds": run.READ_AGAIN_SECONDS}))
+            stale[0].start()
+            stale_started.wait(30)  # asserted below: a raise here is only the tick's failed step
+        return in_flight(tracker_key)
+
+    failed: list[float] = []
+
+    def woken(at: float) -> None:
+        def inspect(_receipt: dict[str, Any]) -> dict[str, Any]:
+            if at < ejected_at:
+                return {"state": "open"}
+            if woken_read == "fails_once" and not failed:
+                failed.append(at)
+                raise github.GitHubError("HTTP 502")
+            return {"state": "ejected"}
+        ledger.settle_merges(inspect, read_again_seconds=run.READ_AGAIN_SECONDS)
+        if stale and stale[0].is_alive():  # the slower pass answers OPEN after the woken one
+            stale_release.set()
+            stale[0].join(30)
+
+    monkeypatch.setattr(ledger, "in_flight", flight)
+    serve_simulated(tmp_path, monkeypatch, ledger, clock, span=600 + 2 * host.TICK_SECONDS,
+                    github=QuietGitHub(clock, ejected_at=ejected_at), slot=woken)
+    stale_release.set()
+    assert stale and stale_started.is_set() and not stale[0].is_alive()
+    assert bool(failed) is (woken_read == "fails_once")
+    stage, = ledger.execute("SELECT stage, reason FROM praxis.issue_ledger")
+    assert stage["stage"] == "needs_fix" and "merge queue ejected" in stage["reason"]
 
 
 def test_the_in_flight_cadence_stretches_to_keep_github_calls_within_the_hourly_budget(
@@ -726,10 +1323,30 @@ def test_the_in_flight_cadence_stretches_to_keep_github_calls_within_the_hourly_
         host.load(write(tmp_path, {**CONFIG, "cadence": {"in_flight_seconds": 10}}))
 
 
+def test_passes_back_off_while_only_pull_requests_await(tmp_path: Path) -> None:
+    """2026-12-24: a pull request held for a person's approval sat at pending_merge for hours while
+    serve passed every 90 seconds, each pass waking slots that found nothing to claim. While only
+    pull requests await GitHub each pass doubles the interval, up to the idle tick; anything working,
+    requeued or newly claimable returns to the in-flight cadence at once."""
+    config = host.load(write(tmp_path, CONFIG))
+    only_pulls = {"working": 0, "awaiting_github": 1}
+    seconds: list[float] = []
+    previous: float | None = None
+    for _ in range(7):
+        previous = host.pass_seconds(config, only_pulls, previous)
+        assert previous is not None
+        seconds.append(previous)
+    assert seconds == [90, 180, 360, 720, 1440, host.TICK_SECONDS, host.TICK_SECONDS]
+    for arrived in ({"working": 1}, {"requeued": 1}, {"admitted": 1}, {"refreshed": 2}, {"settling": True}):
+        reset = host.pass_seconds(config, {**only_pulls, **arrived}, host.TICK_SECONDS)
+        assert reset == host.IN_FLIGHT_SECONDS
+    assert host.pass_seconds(config, {"working": 0, "awaiting_github": 0}, host.TICK_SECONDS) is None
+
+
 def test_concurrent_slot_passes_read_a_pending_pull_request_once(ledger: Ledger) -> None:
-    """Serve wakes every idle slot while a pull request awaits GitHub; without a shared read stamp
+    """Serve wakes every slot when work arrives, and each slot's pass reads; without a shared read stamp
     each woken slot read every pending pull request, multiplying GitHub calls by the slot count."""
-    waiting(ledger)
+    waiting(ledger, key="tracker")
     reads: list[int] = []
 
     def inspect(receipt: dict[str, Any]) -> dict[str, Any]:
@@ -743,7 +1360,11 @@ def test_concurrent_slot_passes_read_a_pending_pull_request_once(ledger: Ledger)
         to_jsonb(now() - make_interval(secs => %s)))""", (run.READ_AGAIN_SECONDS + 1,))
     ledger.settle_merges(inspect, read_again_seconds=run.READ_AGAIN_SECONDS)
     assert reads == [7, 7]
-    assert ledger.in_flight() == {"working": 0, "awaiting_github": 1}
+    flight = ledger.in_flight("tracker")
+    (*row, answered), = flight.pop("pulls")
+    # No settle requested; no heartbeat writer here, so the run at pending_merge still owes its ending.
+    assert flight == {"working": 0, "awaiting_github": 1, "endings": 1} and answered == 0
+    assert row == ["tracker", 1, "example/project", 7, "a" * 40]
 
 
 def test_an_idle_slot_rests_until_woken_and_a_failed_pass_does_not_end_it() -> None:
@@ -888,6 +1509,19 @@ def test_a_host_with_no_provisionable_checkout_refuses_to_start(
         host.checkout(host.load(path), path)
 
 
+class FakeStateStore:
+    """The state file's store: each write kept by URL; `failing` raises as an unreachable S3 would."""
+
+    def __init__(self, *, failing: bool = False) -> None:
+        self.written: dict[str, dict[str, Any]] = {}
+        self.failing = failing
+
+    def write(self, url: str, body: bytes) -> None:
+        if self.failing:
+            raise OSError("unreachable")
+        self.written[url] = json.loads(body)
+
+
 class FakeMetrics:
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
@@ -975,7 +1609,7 @@ def test_a_live_host_whose_intake_ticks_all_fail_is_unhealthy_and_sends_no_heart
     written = serve_until(path, monkeypatch, lambda row: row["failed_ticks"] >= host.PROGRESS_TICKS, failing)
     assert written["progress_at"] is None
     config, metrics = host.load(path), FakeMetrics()
-    state = host.beat(config, metrics, now=written["at"])
+    state = host.beat(config, metrics, now=written["at"], write=FakeStateStore().write)
     assert state["live"] and not state["progress"] and not state["healthy"] and not metrics.sent
     assert state["outcome"] == "unhealthy" and host.main(["--config", str(path), "health"]) == 1
 
@@ -1020,7 +1654,7 @@ def test_an_unreadable_red_line_policy_fails_every_intake_tick_and_the_host_goes
     assert written["progress_at"] is None
     assert "Unavailable: red-line policy unreadable (ValidationError)" in written["tick_outcome"]
     metrics = FakeMetrics()
-    state = host.beat(host.load(path), metrics, now=written["at"])
+    state = host.beat(host.load(path), metrics, now=written["at"], write=FakeStateStore().write)
     assert state["live"] and not state["progress"] and not state["healthy"] and not metrics.sent
     assert host.main(["--config", str(path), "health"]) == 1
 
@@ -1030,10 +1664,11 @@ def test_the_heartbeat_needs_a_live_loop_and_a_recent_intake(
     """Each signal alone was once read as healthy: a stuck loop, and a loop whose intake fails."""
     path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state")})
     metrics = FakeMetrics()
-    assert host.beat(host.load(path), metrics)["reason"] == "no readable serve record" and not metrics.sent
+    unread = host.beat(host.load(path), metrics, write=FakeStateStore().write)
+    assert unread["reason"] == "no readable serve record" and not metrics.sent
     _path, config, written = served(tmp_path, monkeypatch, 1)
     run_slot(config, 0, passed=True, now=written["at"])
-    assert host.beat(config, metrics, now=written["at"])["healthy"]
+    assert host.beat(config, metrics, now=written["at"], write=FakeStateStore().write)["healthy"]
     assert metrics.sent == [{"metric": f"{FIXTURE}/Infra/praxis_heartbeat", "value": 1}]
     assert host.health(config, now=written["at"] + host.FRESH_SECONDS + 1)["live"] is False
     assert host.health(config, now=written["progress_at"] + host.PROGRESS_SECONDS + 1)["progress"] is False
@@ -1070,6 +1705,26 @@ def test_ready_passes_on_a_fresh_start_while_progress_health_fails_until_the_fir
     assert host.health(config, now=now)["healthy"]
 
 
+def test_a_slot_a_reload_moved_while_it_finishes_its_item_is_ready_but_owes_its_new_lanes_pass(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reload that changed `runner.slots` moved a slot to another lane while it ran an item; its
+    record keeps the old lane until its next claim. Readiness read that record as no worker, so the
+    deployer rolled back and held a release serve had taken, whenever the item outlasted the health
+    window."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    now = written["at"]
+    pid = next(FakeSlot.pids)
+    FakeSlot.live.add(pid)
+    host.slot_record(config, slot=0, lane="old-lane", serve=os.getpid(), pid=pid, passed=True, now=now)
+    ready = host.health(config, now=now, ready=True)
+    assert ready["healthy"] and ready["slots"][0]["lane_pending"] == "old-lane"
+    progress = host.health(config, now=now)
+    assert not progress["healthy"] and not progress["slots"][0]["passed"]
+    host.slot_record(config, slot=0, lane="old-lane", serve=next(FakeSlot.pids), pid=pid, passed=True,
+                     now=now)
+    assert not host.health(config, now=now, ready=True)["healthy"]  # another generation's is no record
+
+
 def test_restart_churn_of_a_slot_with_no_completed_pass_suppresses_the_heartbeat_after_one_progress_window(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Each replacement worker once opened a fresh grace window, so a slot restarting forever kept
@@ -1084,7 +1739,8 @@ def test_restart_churn_of_a_slot_with_no_completed_pass_suppresses_the_heartbeat
     later = now + 61
     write_serve(config, at=later, progress_at=later)
     assert host.health(config, now=later, ready=True)["healthy"]  # still started, so deployable
-    assert not host.beat(config, metrics, now=later)["healthy"] and not metrics.sent
+    beaten = host.beat(config, metrics, now=later, write=FakeStateStore().write)
+    assert not beaten["healthy"] and not metrics.sent
 
 
 def write_serve(config: Any, *, at: float, progress_at: float, pid: int | None = None) -> None:
@@ -1106,7 +1762,7 @@ def test_serve_restart_churn_suppresses_the_heartbeat(
     FakeSlot.live.add(restarted)
     write_serve(config, at=now, progress_at=now, pid=restarted)
     run_slot(config, 0, passed=False, now=now, serve=restarted)
-    state = host.beat(config, metrics, now=now)
+    state = host.beat(config, metrics, now=now, write=FakeStateStore().write)
     assert state["pid"] == restarted and state["started"] and not state["passed"] and not metrics.sent
 
 
@@ -1127,6 +1783,159 @@ def test_one_stalled_slot_among_passing_ones_or_another_lanes_record_makes_the_h
     host.slot_record(config, slot=1, lane="r", serve=os.getpid(), pid=next(FakeSlot.pids), passed=True,
                      now=now)
     assert not host.health(config, now=now)["slots"][1]["passed"]
+
+
+def test_an_asleep_praxis_is_healthy_without_slot_passes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Asleep, serve wakes no slot (`host.Watch`), so no slot passes while nothing is wrong; health
+    reports the state and owes slot passes only while awake, where a stalled slot still fails."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    now = written["at"]
+    window = host.TICK_SECONDS + config["runner"]["lease_seconds"] + host.FRESH_SECONDS
+    run_slot(config, 0, passed=True, now=now)
+    later = now + 3 * window
+    write_serve(config, at=later, progress_at=later)
+    awake = host.health(config, now=later)
+    assert awake["state"] == "awake" and not awake["healthy"] and "passed false" in awake["reason"]
+    record = json.loads(host.serve_record(config).read_text())
+    host.serve_record(config).write_text(json.dumps({**record, "quiet_since": now + 60}))
+    asleep = host.health(config, now=later)
+    assert asleep["state"] == "asleep" and asleep["healthy"]
+
+
+def test_every_beat_writes_the_state_file_even_when_unhealthy(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The console reads S3, never the ledger: each beat writes whether Praxis is awake or asleep,
+    since when, and whether it is healthy, also when it sends no heartbeat; a failed write still
+    sends the heartbeat."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    now, metrics, store = written["at"], FakeMetrics(), FakeStateStore()
+    url = f"s3://{FIXTURE}/heartbeat/{host.STATE_FILE}"
+    assert not host.beat(config, metrics, now=now, write=store.write)["healthy"] and not metrics.sent
+    assert store.written[url]["state"] == "awake" and store.written[url]["healthy"] is False
+    assert "passed false" in store.written[url]["reason"]
+    record = json.loads(host.serve_record(config).read_text())
+    host.serve_record(config).write_text(json.dumps({**record, "quiet_since": now - 60}))
+    assert host.beat(config, metrics, now=now, write=store.write)["healthy"]
+    asleep = store.written[url]
+    assert asleep["state"] == "asleep" and asleep["healthy"] is True and asleep["reason"] is None
+    assert asleep["since"] == datetime.fromtimestamp(now - 60, UTC).isoformat()
+    assert asleep["release"] == record.get("release")
+    assert asleep["at"] == datetime.fromtimestamp(now, UTC).isoformat()
+    sent = len(metrics.sent)
+    assert host.beat(config, metrics, now=now, write=FakeStateStore(failing=True).write)["healthy"]
+    assert len(metrics.sent) == sent + 1
+
+
+def test_a_stalled_state_upload_never_delays_the_heartbeat_metric(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The beat unit has a deadline; an S3 upload that stalls before the metric would cost the
+    heartbeat. The metric goes first, and the state file's client is bounded by
+    `STATE_WRITE_SECONDS` with a single attempt."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    now, metrics = written["at"], FakeMetrics()
+    run_slot(config, 0, passed=True, now=now)
+    clients: list[tuple[str, float | None]] = []
+
+    class StalledS3:
+        def put_object(self, **_kwargs: object) -> None:
+            assert metrics.sent  # the heartbeat was already sent
+            raise TimeoutError("read timed out")
+
+    def aws(service: str, _region: str, *, timeout: float | None = None) -> object:
+        clients.append((service, timeout))
+        return metrics if service == "cloudwatch" else StalledS3()
+
+    monkeypatch.setattr(host, "aws", aws)
+    assert host.beat(config, now=now)["healthy"] and len(metrics.sent) == 1
+    assert clients == [("cloudwatch", None), ("s3", host.STATE_WRITE_SECONDS)]
+
+
+def test_an_unhealthy_beat_names_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The beat's line once named only which booleans were false, so an operator read the records
+    by hand to learn why the heartbeat stopped. Health carries one `reason`: each failing part this
+    mode judges with its fact, from the serve record, the slot views and the spool alone."""
+    _path, config, written = served(tmp_path, monkeypatch, 2)
+    now = written["at"]
+    window = host.TICK_SECONDS + config["runner"]["lease_seconds"] + host.FRESH_SECONDS
+    for slot in (0, 1):
+        run_slot(config, slot, passed=True, now=now)
+    assert host.health(config, now=now)["reason"] is None
+    run_slot(config, 1, passed=True, now=now - window - 100)
+    spool = Path(config["state_root"]) / host.GATE_RUNS
+    spool.mkdir(parents=True, exist_ok=True)
+    stranded = spool / "run.json"
+    _ = stranded.write_text("{}")
+    os.utime(stranded, (now - window - 600, now - window - 600))
+    later = written["progress_at"] + host.PROGRESS_SECONDS + 1
+    write_serve(config, at=later, progress_at=written["progress_at"])
+    metrics = FakeMetrics()
+    state = host.beat(config, metrics, now=later, write=FakeStateStore().write)
+    assert state["outcome"] == "unhealthy" and not metrics.sent
+    intake_age = later - written["progress_at"]
+    assert state["reason"] == "; ".join([
+        f"progress false: last successful intake tick {intake_age:.0f}s ago (0 failed since)",
+        f"passed false: slot m-0 has no completed pass within {window:.0f}s (last {later - now:.0f}s ago); "
+        f"slot m-1 has no completed pass within {window:.0f}s (last {later - now + window + 100:.0f}s ago)",
+        f"drained false: oldest gate-run spool file {later - now + window + 600:.0f}s old"])
+    # Each mode names only what it judges: readiness ignores passes, progress and the spool.
+    assert host.health(config, now=later, ready=True)["reason"] is None
+    stale = later + host.FRESH_SECONDS + 1
+    assert host.health(config, now=stale, ready=True)["reason"] == (
+        f"live false: serve record written {stale - later:.0f}s ago, older than {host.FRESH_SECONDS:.0f}s")
+    record = json.loads(host.serve_record(config).read_text())
+    record["credential_helpers"] = {"example/app": "gone"}
+    host.serve_record(config).write_text(json.dumps(record))
+    assert host.health(config, now=later, ready=True)["reason"] == "credential_helpers: example/app: gone"
+
+
+def test_a_tick_longer_than_fresh_seconds_still_passes_ready(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-24: a release's first tick ran about 4.5 minutes (the day's `git gc` over five
+    checkouts), and the serve record's `at`, written only before and after a tick, aged past
+    FRESH_SECONDS: `health --ready` was false for the whole window and the deploy rolled back. The
+    record is refreshed by its own timer while a tick runs, so liveness never depends on tick length."""
+    path = write(tmp_path, {**CONFIG, "state_root": str(tmp_path / "state"),
+                            "runner": {**RUNNER, "slots": {}}})
+    monkeypatch.setattr(host, "FRESH_SECONDS", 0.3)
+    release = threading.Event()
+    seen: list[dict[str, Any]] = []
+
+    def slow(*_args: object, **_kwargs: object) -> dict[str, object]:
+        release.wait(10)
+        return {"outcome": "ok", "admitted": 0}
+
+    def judged(row: dict[str, Any]) -> bool:
+        started = row.get("tick_started_at")
+        if not seen and started is not None and time.time() - started > 3 * host.FRESH_SECONDS:
+            seen.append({"row": row, "health": host.health(host.load(path), ready=True)})
+            release.set()
+        return bool(seen)
+
+    serve_until(path, monkeypatch, judged, slow)
+    state = seen[0]["health"]
+    assert state["live"] and state["healthy"] and state["reason"] is None, state
+
+
+def test_a_tick_past_its_deadline_is_not_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The timer that keeps a long tick live would also keep a hung one live: a tick running past
+    TICK_DEADLINE_SECONDS turns `live` false in both modes, naming the tick, however fresh `at` is."""
+    _path, config, written = served(tmp_path, monkeypatch, 1)
+    run_slot(config, 0, passed=True, now=written["at"])
+    now = written["at"]
+    record = json.loads(host.serve_record(config).read_text())
+    assert record["tick_started_at"] is None  # between ticks
+    within = now - host.TICK_DEADLINE_SECONDS + 60
+    host.serve_record(config).write_text(json.dumps({**record, "tick_started_at": within}))
+    assert host.health(config, now=now)["live"] and host.health(config, now=now, ready=True)["healthy"]
+    stuck = now - host.TICK_DEADLINE_SECONDS - 1
+    host.serve_record(config).write_text(json.dumps({**record, "tick_started_at": stuck}))
+    for ready in (False, True):
+        state = host.health(config, now=now, ready=ready)
+        assert not state["live"] and not state["healthy"]
+        assert state["reason"].startswith(
+            f"live false: tick started {now - stuck:.0f}s ago, past its deadline of "
+            f"{host.TICK_DEADLINE_SECONDS:.0f}s")
 
 
 def test_qualify_names_each_missing_interface_and_checkout(
@@ -1196,8 +2005,10 @@ def test_qualify_staged_release_before_first_activation_has_no_current_link(
     def dsn(_config: host.HostConfigSpec) -> str:
         return "unused"
 
+    installed: list[bool] = []
+
     def install(_ledger: host.Ledger) -> None:
-        pass
+        installed.append(True)
 
     monkeypatch.setattr(host, "dsn", dsn)
     monkeypatch.setattr(host.Ledger, "install", install)
@@ -1205,6 +2016,10 @@ def test_qualify_staged_release_before_first_activation_has_no_current_link(
     assert not current.is_symlink()
     assert host.main(["--config", str(path), "qualify"]) == 0
     assert json.loads(capsys.readouterr().out) == {"qualified": True, "missing": []}
+    assert installed == []  # qualify writes nothing outside the host: a rehearsal runs it
+    assert host.main(["--config", str(path), "migrate"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"migrated": True}
+    assert installed == [True]
 
     old_bin = current / "venv" / "bin"
     old_bin.mkdir(parents=True)
@@ -1404,6 +2219,30 @@ def test_startup_refuses_a_route_whose_classic_protection_the_app_cannot_read(
                for reason in host.protection_refusals(host.load(path)))
     with pytest.raises(host.Refusal, match="protection example/app/main"):
         host.serve(path)
+
+
+def test_a_review_only_route_without_required_checks_does_not_stop_startup(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `review_only` route never lands, so a repository with no required status checks must not
+    refuse the whole host (and stop every other route) at startup or in `qualify`."""
+    routes = {**cast(dict[str, object], CONFIG["routes"]),
+              "example/reviewed": {"public": True, "review_only": True, "gate": {"steps": ["publication"]}}}
+    path = write(tmp_path, {**CONFIG, "routes": routes})
+    probed: list[str] = []
+
+    def token(config: host.HostConfigSpec, mode: str, repo: str) -> str:
+        probed.append(repo)
+        return "test-token"
+
+    monkeypatch.setattr(host, "token", token)
+    monkeypatch.setattr(host.github, "http_transport", lambda token, api: None)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+
+    def required_checks(transport: object, repo: str, branch: str) -> list[str]:
+        return [] if repo == "example/reviewed" else ["ci"]
+
+    monkeypatch.setattr(host.github, "required_checks", required_checks)
+    assert host.protection_refusals(host.load(path)) == []
+    assert "example/reviewed" not in probed
 
 
 def release_venv(root: Path, name: str) -> Path:
@@ -1612,6 +2451,50 @@ def test_the_unclaimable_report_counts_rows_a_claim_would_retire_writing_nothing
     assert len(json.dumps(report)) < host.REPORT_CHARS
 
 
+def test_the_unclaimable_report_counts_stopped_and_withdrawn_rows_by_reason_code_writing_nothing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Ledger) -> None:
+    from test_runner_ledger import issue as item
+
+    for number in range(1, 5):
+        ledger.admit(replace(item(number), repo="tracker", target_repo="example/app"))
+    for number, reason in enumerate(("draft checks red: tests", "draft checks red: tests",
+                                     "pull request closed unmerged: https://github.example/pull/7"), 1):
+        claim = ledger.claim(60, complexities=("low",), item=f"tracker#{number}")
+        assert claim is not None and claim.issue == number
+        ledger.advance(claim, "needs_fix", reason=reason)
+    assert ledger.withdraw({("tracker", 4): "issue_required_field: acceptance missing"},
+                           environment="test", now=datetime.now(UTC)) == 1
+
+    def tracker(method: str, path: str, body: object) -> object:
+        assert method == "GET", "the report writes nothing"
+        assert "?" in path, "every stopped issue is already in the ready listing"
+        return [{"number": number, "state": "open", "labels": [{"name": "ready"}],
+                 "body": "Repo: app\n"} for number in range(1, 5)]
+
+    monkeypatch.setattr(host, "dsn", lambda _config: ledger.dsn)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(host, "tracker_transport", lambda _config, _repo=None: tracker)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    path = write(tmp_path, CONFIG)
+    before = ledger.execute("SELECT * FROM praxis.issue_ledger ORDER BY repo,issue")
+    report = host.unclaimable(host.load(path), path)
+    assert ledger.execute("SELECT * FROM praxis.issue_ledger ORDER BY repo,issue") == before
+    assert (report["rows"], report["unclaimable"], report["reasons"]) == (3, 0, {})
+    assert report["stopped"] == {"rows": 4, "reasons": {
+        "checks_red": {"count": 2, "stages": {"needs_fix": 2}, "repos": {"example/app": 2},
+                       "issues": [1, 2], "more": 0},
+        "issue_required_field": {"count": 1, "stages": {"withdrawn": 1}, "repos": {"example/app": 1},
+                                 "issues": [4], "more": 0},
+        "merge_closed": {"count": 1, "stages": {"needs_fix": 1}, "repos": {"example/app": 1},
+                         "issues": [3], "more": 0}}}
+    assert len(json.dumps(report)) < host.REPORT_CHARS
+
+
+def test_a_withdrawn_row_without_a_code_is_counted_as_withdrawn_not_draft_failed() -> None:
+    assert host.stop_reason({"stage": "withdrawn", "reason": "withdrawn: closed",
+                             "code": None}) == "withdrawn"
+    assert host.stop_reason({"stage": "needs_fix", "reason": "pull request closed unmerged: x",
+                             "code": None}) == "merge_closed"
+
+
 @pytest.mark.parametrize("own", [None, "example/alerts"], ids=["host_tracker", "own_tracker"])
 def test_moving_the_work_tracker_never_refiles_every_firing_alert(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: str | None) -> None:
@@ -1640,3 +2523,17 @@ def test_moving_the_work_tracker_never_refiles_every_firing_alert(
     assert listed == [where] and minted == [(host.TRACKER_MODE, where)]
     grants = app_grants(config).model_dump(exclude_none=True)["modes"][host.TRACKER_MODE]["repositories"]
     assert grants == (["tracker", "alerts"] if own else ["tracker"])
+
+
+def test_the_production_alert_transport_can_both_page_and_clear() -> None:
+    """2026-12-24 review of #213: the metrics step was handed `krepis.alerts.publish`, a bare
+    function, so a firing condition's page and its recovery's clear both raised AttributeError
+    and the key stayed open; the stubbed transport in the step tests hid it. The real transport
+    must carry each method `metrics.Publish` calls, with the keywords it passes."""
+    import inspect
+
+    transport = host.alert_transport()
+    page = inspect.signature(transport.publish).parameters
+    clear = inspect.signature(transport.publish_clear).parameters
+    assert {"severity", "source", "alert_class", "dedup_key", "dedup_window_min"} <= set(page)
+    assert {"identity_key", "source", "alert_class"} <= set(clear)

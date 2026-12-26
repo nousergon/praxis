@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from adapter_support import Repository, payload
+from adapter_support import MET, Repository, payload
 from adapter_support import repository as repository
 from adapter_support import stub_client as _stub_client
 from nousergon_lib import review_rubric
@@ -22,6 +22,8 @@ from praxis.adapters import (
     REJECTED,
     Brief,
     GitAdapters,
+    gate_facts,
+    issue_checks,
     locate,
     patch_brief,
     rejected_brief,
@@ -38,8 +40,9 @@ from praxis.records import (
     Location,
     Refused,
     ReviewVerdict,
+    pushed_draft,
 )
-from praxis.run import CommandAdapters, Runner
+from praxis.run import CommandAdapters, Runner, review_result
 
 
 def test_review_uses_exact_diff_and_records_usage(
@@ -49,7 +52,8 @@ def test_review_uses_exact_diff_and_records_usage(
     p = payload()
     p.update(adapter.invoke("draft", p))
     from test_credit import ANSWER, client
-    answer: dict[str, Any] = {"head": None, "verdict": "pass", "reason": "Meets acceptance", "findings": []}
+    answer: dict[str, Any] = {"head": None, "verdict": "pass", "reason": "Meets acceptance", "findings": [],
+                              "acceptance": MET}
     verdict = {**ANSWER, "stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]}
     api, calls, _ = client(verdict)
@@ -60,6 +64,8 @@ def test_review_uses_exact_diff_and_records_usage(
     monkeypatch.setattr(adapter, "client", get_client)
     adapter.config["review"] = {"max_tokens": 1000}
     p["reviewer"] = "claude-api"
+    # A listed file the draft left unchanged reaches the reviewer with the drafter's reason to judge.
+    p["untouched"] = {"keep.txt": "it already holds the new value"}
     result = adapter.invoke("review", p)
     assert result["head"] == p["head"]
     assert result["family"] == "anthropic"
@@ -69,6 +75,10 @@ def test_review_uses_exact_diff_and_records_usage(
     assert body is not None
     prompt = body["messages"][0]["content"]
     assert p["head"] in prompt and "+after" in prompt and "File has the new value" in prompt
+    assert 'unchanged, each with the drafter\'s stated reason' in prompt
+    # Each acceptance line is numbered for the verdict to answer by its number.
+    assert "1. File has the new value\n" in prompt
+    assert '{"keep.txt": "it already holds the new value"}' in prompt
     # The reviewer judges by the fleet's pass/fail rule, read from the installed library, not
     # by a praxis copy of it; the author-only answering instructions stay out.
     assert "**Real trigger:**" in review_rubric.render() and "**Real trigger:**" in prompt
@@ -76,6 +86,37 @@ def test_review_uses_exact_diff_and_records_usage(
     # The verdict is a forced, schema-shaped tool call, never free text to be parsed.
     assert body["tool_choice"] == {"type": "tool", "name": "verdict"}
     assert [tool["name"] for tool in body["tools"]] == ["verdict"]
+
+
+SKIPPED_OR_UNMET: list[tuple[list[dict[str, Any]], str]] = [
+    ([MET[0]], "unanswered_acceptance"),
+    ([MET[0], MET[0]], "unanswered_acceptance"),
+    ([MET[0], {"line": 2, "met": False, "evidence": "old.py is still there"}], "unmet_acceptance"),
+]
+
+
+@pytest.mark.parametrize(("answers", "kind"), SKIPPED_OR_UNMET)
+def test_a_verdict_that_skips_an_acceptance_line_is_a_fail(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, answers: list[dict[str, Any]], kind: str,
+) -> None:
+    """2026-12-25: an item closed as landed while the files its issue asked to change were still
+    there. A pass that skips a numbered acceptance line, or leaves one unmet, is no verdict: never a
+    pass, whatever the model says, at the adapter and again at the runner's boundary."""
+    adapter, _, _ = repository
+    p = payload()
+    p["specification"]["acceptance"] = ["- File has the new value\n- `old.py` is deleted"]
+    p.update(adapter.invoke("draft", p))
+    answer = {"head": None, "verdict": "pass", "reason": "r", "findings": [], "acceptance": answers}
+    with pytest.raises(ValidationError) as refused:
+        ReviewVerdict.model_validate(answer, context={"head": HEAD, "head_bound": True, "acceptance": 2})
+    assert refused.value.errors()[0]["type"] == kind
+    _stub_client(adapter, monkeypatch, lambda _: {
+        "content": [{"type": "tool_use", "name": "verdict", "input": answer}], "usage": {}, "model": "m"})
+    result = adapter.invoke("review", {**p, "reviewer": "claude-api"})
+    assert "verdict" not in result and result["invalid_verdict"]["code"] == kind
+    whole = {**answer, "acceptance": [MET[0], {"line": 2, "met": True, "evidence": "old.py deleted"}]}
+    assert review_result({**whole, "head": p["head"]}, {**p, "head": p["head"]}) is None
+    assert review_result({**answer, "head": p["head"]}, p) is not None
 
 
 @pytest.mark.parametrize("dropped", ["**Pass or fail.**", "## How to answer"])
@@ -363,7 +404,7 @@ def test_a_reviewer_finding_with_locations_is_located_and_its_prose_is_not(
     prose: dict[str, Any] = {"message": "see example.txt:2 and example.txt",
                              "locations": [], "trigger": "t", "wrong_result": "w"}
     answer = {"head": None, "verdict": "findings", "reason": "example.txt:1 is wrong",
-              "findings": [located, prose]}
+              "findings": [located, prose], "acceptance": MET}
     verdict = {**ANSWER, "stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]}
     api, calls, _ = client(verdict)
@@ -415,7 +456,7 @@ def test_a_finding_whose_second_location_is_concrete_counts(
                "wrong_result": "the old value", "locations": [
                    {"path": "build/generated.txt", "startLine": 4, "endLine": 4},
                    {"path": "example.txt", "startLine": 1, "endLine": 1}]}
-    answer = {"head": None, "verdict": "findings", "reason": "r", "findings": [finding]}
+    answer = {"head": None, "verdict": "findings", "reason": "r", "findings": [finding], "acceptance": MET}
     api, _, _ = client({**ANSWER, "stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]})
 
@@ -528,7 +569,7 @@ FAILING_TEST: dict[str, Any] = {
     "wrong_result": "tests/test_example.py::test_value fails",
     "locations": [{"path": "example.txt", "startLine": 1, "endLine": 1},
                   {"path": "tests/test_example.py", "startLine": 4, "endLine": 4}],
-    "reproduce": "tests/test_example.py::test_value"}
+    "reproduce": "tests/test_example.py::test_value", "test": None}
 
 
 def reproducing(tmp_path: Path, failing: list[str], status: int | None = None) -> tuple[list[str], Path]:
@@ -562,7 +603,7 @@ def reviewed(repository: Repository, monkeypatch: pytest.MonkeyPatch, findings: 
     p = {**json.loads(drafted.read_text()), **({"gated_tests": gated} if gated is not None else {})}
     adapter.config["routes"]["example/project"]["check"] = gate
     from test_credit import ANSWER, client
-    answer = {"head": None, "verdict": "findings", "reason": "r", "findings": findings}
+    answer = {"head": None, "verdict": "findings", "reason": "r", "findings": findings, "acceptance": MET}
     api, _, _ = client({**ANSWER, "stop_reason": "tool_use", "content": [
         {"type": "tool_use", "id": "toolu_test", "name": "verdict", "input": answer}]})
 
@@ -587,6 +628,19 @@ def test_a_finding_whose_named_test_passes_is_refuted_and_uses_no_round(
     assert "tests/test_example.py::test_value" in result["invalid_verdict"]["detail"]
     assert [json.loads(line) for line in log.read_text().splitlines()] == [
         ["--reproduce", "tests/test_example.py::test_value"]]
+
+
+def test_a_reviewer_is_told_what_the_gate_already_proved_at_the_head() -> None:
+    """2026-12-24: of the thirteen items that used up their review rounds, five rounds were a reviewer
+    with no tools guessing that the type checker or an older Python would refuse the draft."""
+    assert issue_checks({"specification": {"checks": ["pytest -q", "ruff check src", "make lint"]}}) == [
+        "ruff check src"]
+    assert "passed: ruff check src; every test in tests/test_a.py." in gate_facts(
+        ["tests/test_a.py"], ["ruff check src"])
+    only = gate_facts(["tests/test_a.py"], [])  # a repository with neither ruff nor basedpyright
+    assert "ruff" not in only and "type" not in only
+    assert gate_facts([], []) == ""
+    assert issue_checks({"specification": {"checks": ["ruff check src"]}, "found_done": {}}) == []
 
 
 def test_a_finding_whose_named_test_fails_counts(
@@ -636,6 +690,8 @@ def test_a_reproduction_the_gate_could_not_run_is_the_runners_not_a_refutation(
         gate = [sys.executable, "-c", "import sys; sys.exit(1)"]
     result = reviewed(repository, monkeypatch, [FAILING_TEST], gate)
     assert result["invalid_verdict"]["code"] == "reproduction_could_not_run"
+    # The gate's own reason code rides on the refusal: it decides whether the fault was the host's.
+    assert result["invalid_verdict"]["gate_reason_code"] == ("gate_step_failed" if status else None)
 
 
 def test_a_finding_on_a_test_file_without_a_reproduce_node_is_refused() -> None:
@@ -662,16 +718,20 @@ def test_a_finding_on_a_test_file_without_a_reproduce_node_is_refused() -> None:
 
 def test_a_review_retry_checks_out_the_pushed_draft_without_a_model_call(repository: Repository) -> None:
     """A review step with no valid verdict leaves its pushed draft (`run.ReviewUnavailable.retry`): the
-    next claim's draft step checks out that head again and calls no model. A branch that no longer
-    holds the head is drafted anew."""
+    next claim's draft step checks out that head again and calls no model, carrying every field
+    landing reads (`records.PUSHED_DRAFT`), its rubric and stated untouched files among them. A branch
+    that no longer holds the head is drafted anew, and so is a record written before the rubric
+    existed (Codex on #170): resumed, its landing could only refuse after the push."""
     adapter, _, _ = repository
     first = payload()
     drafted = adapter.invoke("draft", first)
     adapter.invoke("release", {"repo": first["repo"], "claim": first["claim"]})
     adapter.models["codex"]["draft_argv"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
-    retry = {key: drafted[key] for key in ("head", "branch", "base", "target", "family")}
+    retry = {"head": drafted["head"], "family": drafted["family"], **pushed_draft(drafted),
+             "untouched": {"keep.txt": "it already holds the value"}}
     resumed = adapter.invoke("draft", {**payload(), "claim": "retry-claim", "review_retry": retry})
-    assert resumed == {**retry, "gated_tests": []}
-    with pytest.raises(CommandFailed, match="exited 3"):  # The drafter was called.
-        adapter.invoke("draft", {**payload(), "claim": "moved-claim",
-                                 "review_retry": {**retry, "head": "b" * 40}})
+    assert resumed == retry and resumed["rubric"] == drafted["rubric"]
+    old = {key: retry[key] for key in ("head", "branch", "base", "target", "family", "gated_tests")}
+    for claim, record in (("old-claim", old), ("moved-claim", {**retry, "head": "b" * 40})):
+        with pytest.raises(CommandFailed, match="exited 3"):  # The drafter was called.
+            adapter.invoke("draft", {**payload(), "claim": claim, "review_retry": record})

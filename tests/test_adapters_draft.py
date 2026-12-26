@@ -1,7 +1,11 @@
 """The draft step: drafters, their sessions, spend lines and no-change reasons, on real Git repositories."""
 import json
+import re
+import shlex
 import subprocess
 import sys
+import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -10,13 +14,18 @@ from urllib.error import URLError
 import pytest
 from adapter_support import (
     BOX,
+    CHANGED,
     FINISH,
     GREEN,
     GREEN_DOCUMENT,
+    MET,
     RED_GATE,
+    RUBRIC,
     WRITE,
     Repository,
     credit_model,
+    drafting,
+    event_rows,
     events,
     git,
     payload,
@@ -24,20 +33,385 @@ from adapter_support import (
     red_document,
 )
 from adapter_support import no_gate as _no_gate
-from adapter_support import repository as repository
+from adapter_support import repository as _repository
 from adapter_support import stub_client as _stub_client
 from test_runner import MODELS, Adapters
 from test_runner_ledger import READY, issue, later, requeue
-from test_runner_ledger import ledger as ledger
+from test_runner_ledger import ledger as _ledger
 
 from praxis.adapters import (
     GitAdapters,
 )
 from praxis.chat import SpendLineReached
 from praxis.credit_tools import DEADLINE
-from praxis.ledger import SHA, SPEND_LINE_STOP, SPEND_SHARE_WAIT, Ledger, code
+from praxis.ledger import (
+    SETUP_FAILURE,
+    SHA,
+    SPEND_LINE_STOP,
+    SPEND_SHARE_WAIT,
+    THROTTLED_DEADLINE,
+    Ledger,
+    code,
+    finding_test,
+    finding_tests,
+)
 from praxis.process import CommandFailed, Refusal
+from praxis.records import GatePassed
 from praxis.run import Runner
+
+ledger = _ledger
+repository = _repository
+
+
+def test_a_draft_missing_a_named_test_is_red_before_the_landing_gate_runs(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, _, remote = repository
+    p = payload()
+    p["specification"]["acceptance"] = ["Done when test_example_value_is_new passes."]
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests missing: test_example_value_is_new")
+    assert result["pushed"] is False
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+    assert gates == []
+    assert adapter.gate_refusal is None and adapter.gate_reason_code is None
+    assert adapter.gated_tests == []
+
+
+#: A failed review round as the ledger keeps it (`Claim.review_failures`): one finding, its test given.
+NAMED_FINDING: dict[str, Any] = {
+    "message": "an empty input totals one", "trigger": "an empty input", "wrong_result": "total 1, not 0",
+    "locations": [{"path": "example.txt", "startLine": 1, "endLine": 1}],
+    "test": "test_an_empty_input_totals_zero"}
+
+
+def test_a_redraft_without_the_test_named_for_a_review_finding_is_refused(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25: a redraft failed review on the defect the round before had named, until the item's
+    review rounds ran out. Each finding's named test is a required test of the next draft, refused
+    by the named-test check before the landing gate runs."""
+    adapter, _, remote = repository
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests missing: test_an_empty_input_totals_zero")
+    assert result["pushed"] is False and gates == []
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+RULED_FINDING = {**{k: v for k, v in NAMED_FINDING.items() if k != "test"}, "ruleId": "Empty-Input"}
+
+
+@pytest.mark.parametrize(("finding", "name"), [
+    (NAMED_FINDING, "test_an_empty_input_totals_zero"), (RULED_FINDING, finding_test(RULED_FINDING, 1))])
+def test_a_redraft_adds_each_review_finding_test_in_a_test_file_the_issue_does_not_list(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, finding: dict[str, Any], name: str,
+) -> None:
+    """2026-12-25 (PR #254 review): with only a source file listed, a redraft could not add the test
+    its finding required without changing a file outside Files. The drafter is told each required
+    name, the reviewer's own or one derived from the finding, and that it may add test files; a
+    draft that defines it in one reaches the landing gate."""
+    adapter, _, _ = repository
+    p = payload()
+    p["specification"]["files"] = ["example.txt"]
+    p["review_failures"] = [{"verdict": "findings", "findings": [finding]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
+        "Path('example.txt').write_text('after\\n'); Path('tests').mkdir(exist_ok=True); "
+        f"Path('tests/test_example.py').write_text('def {name}(): pass\\n') "
+        f"if {name!r} in prompt and 'any test module' in prompt else None")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result
+    assert gates == [result["head"]]
+
+
+@pytest.mark.parametrize("redraft", [
+    "", "Path('tests/test_other.py').write_text('def test_an_empty_input_totals_zero(): pass\\n')"])
+def test_a_review_finding_test_already_in_the_base_does_not_satisfy_the_redraft(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, redraft: str,
+) -> None:
+    """2026-12-25 (PR #254 review): a finding's test was satisfied by a def the base already had, so a
+    redraft passed the gate without a test for its defect, also when it defined the name again in a
+    new test module. The draft must add a name the whole base tree does not define."""
+    adapter, repo, _ = repository
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_example.py").write_text("def test_an_empty_input_totals_zero():\n    pass\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "an earlier test")
+    git(repo, "push", "origin", "main:stage")
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        f"from pathlib import Path; Path('example.txt').write_text('after\\n'); {redraft}")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests not added by this draft: test_an_empty_input_totals_zero")
+    assert result["pushed"] is False and gates == []
+
+
+def test_a_review_finding_test_in_a_source_module_does_not_satisfy_the_redraft(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25 (PR #254 review): a finding's test defined in a declared source module, which pytest
+    never collects, passed the gate. Only a test module (test_*.py or *_test.py) counts."""
+    adapter, _, _ = repository
+    p = payload()
+    p["specification"]["files"] = ["example.txt", "example.py"]
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
+        "Path('example.py').write_text('def test_an_empty_input_totals_zero(): pass\\n')")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests not added by this draft: test_an_empty_input_totals_zero")
+    assert gates == []
+
+
+#: Text that spells a finding's test without defining it: a string literal and a comment.
+SPELLED = ('TEXT = "def test_an_empty_input_totals_zero(): pass"\n'
+           "# def test_an_empty_input_totals_zero(): pass\n")
+
+
+def test_a_def_in_a_base_string_or_comment_does_not_block_the_redraft(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25 (PR #254 review): a textual match counted `def test_*` in a string literal the base
+    held as a base test, so a finding naming it could never be satisfied and the item stuck. Only a
+    parsed function definition counts: a draft adding the real test reaches the landing gate."""
+    adapter, repo, _ = repository
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_strings.py").write_text(SPELLED)
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "a test module that spells the name")
+    git(repo, "push", "origin", "main:stage")
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
+        "Path('tests/test_example.py').write_text("
+        "'class TestEmpty:\\n    def test_an_empty_input_totals_zero(self): pass\\n')")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result and gates == [result["head"]]
+
+
+def test_a_finding_test_only_in_a_draft_comment_or_string_is_missing(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25 (PR #254 review): a new test module spelling the finding's test only in a comment
+    or a string passed the named-test check, so the gate went green without the regression test."""
+    adapter, _, _ = repository
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
+        f"Path('tests').mkdir(exist_ok=True); Path('tests/test_example.py').write_text({SPELLED!r})")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests missing: test_an_empty_input_totals_zero")
+    assert gates == []
+
+
+def test_a_finding_test_outside_the_gate_test_roots_does_not_satisfy_the_redraft(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-25 (PR #254 review): a test module outside the roots the repository's CI collects
+    (`gate.test_roots`) satisfied a finding's test though no run ever collects it."""
+    adapter, _, _ = repository
+    adapter.config["routes"]["example/project"]["gate"] = {"steps": ["tests"], "test_roots": ["tests/"]}
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [NAMED_FINDING]}]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
+        "Path('test_example.py').write_text('def test_an_empty_input_totals_zero(): pass\\n')")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert result["reason"].startswith(
+        "draft checks red: named tests not added by this draft: test_an_empty_input_totals_zero")
+    assert gates == []
+
+
+def test_two_review_findings_of_one_rule_require_distinct_tests() -> None:
+    """2026-12-25 (PR #254 review): a name derived from `ruleId` alone was shared by two findings of
+    one rule, so the second redraft passed on the first's test. Each derived name carries the item
+    and the finding instance, and is the same in every later round."""
+    other = {**RULED_FINDING, "locations": [{"path": "example.txt", "startLine": 2, "endLine": 2}]}
+    names, unnamed = finding_tests([{"findings": [RULED_FINDING]}, {"findings": [other]}], 1)
+    assert unnamed == 0 and len(names) == 2 and names[0] != names[1]
+    assert all(name.startswith("test_review_empty_input_1_") for name in names)
+    assert finding_test(RULED_FINDING, 2) != names[0]
+    assert finding_test(dict(RULED_FINDING), 1) == names[0]
+
+
+def test_a_review_finding_that_names_no_test_does_not_block_the_redraft(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    """A finding with no test name and no identifier fails open, alone: the draft reaches the landing
+    gate, and the drafter logs how many findings named no test."""
+    adapter, _, _ = repository
+    p = payload()
+    p["review_failures"] = [{"verdict": "findings", "findings": [
+        {k: v for k, v in NAMED_FINDING.items() if k != "test"}]}]
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result and gates == [result["head"]]
+    logged = [json.loads(line) for line in capfd.readouterr().err.splitlines() if line.startswith("{")]
+    assert any(line.get("step") == "review_finding_unnamed" for line in logged)
+
+
+@pytest.mark.parametrize("defined_at", ["draft", "base", "repair"])
+def test_a_draft_that_defines_every_named_test_reaches_the_landing_gate(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, defined_at: str,
+) -> None:
+    adapter, repo, remote = repository
+    p = payload()
+    p["specification"]["acceptance"] = ["Done when test_example_value_is_new passes."]
+    p["specification"]["files"] = ["example.txt", "tests/test_example.py"]
+    definition = "def test_example_value_is_new(): pass\n"
+    if defined_at == "base":
+        (repo / "tests").mkdir()
+        (repo / "tests/test_example.py").write_text(definition)
+        git(repo, "add", ".")
+        git(repo, "commit", "-m", "existing test")
+        git(repo, "push", "origin", "HEAD:stage")
+        adapter.models["codex"]["draft_argv"] = drafting(
+            "from pathlib import Path; Path('example.txt').write_text('after')",
+            leaving({"tests/test_example.py": "the base already defines the named test"}))
+    else:
+        adapter.models["codex"]["draft_argv"] = drafting(
+            "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
+            "Path('example.txt').write_text('after\\n'); Path('tests').mkdir(exist_ok=True); "
+            f"Path('tests/test_example.py').write_text({definition!r}) "
+            f"if {defined_at == 'draft'!r} or 'gate is red on them' in prompt else None")
+    gates: list[str] = []
+
+    def gate(repo: str, route: dict[str, Any], base: str, head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
+        gates.append(head)
+        return _no_gate(repo, route, base, head, tree)
+
+    monkeypatch.setattr(adapter, "gate", gate)
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result
+    assert gates == [result["head"]]
+    assert git(remote, "rev-parse", result["branch"]) == result["head"]
+
+
+def test_a_draft_that_fixes_a_recorded_error_commits_a_smaller_baseline(repository: Repository) -> None:
+    """The repository's CI never rewrites its type checker's baseline and fails on an entry the code
+    no longer produces: a draft with 0 errors and 14 such entries exited 3 there. The baseline the
+    green gate run shrank (`process.REGENERATED`) is committed into the one draft commit before the push,
+    and is no issue file; a file the draft does not track is never added."""
+    adapter, repo, remote = repository
+    baseline = ".basedpyright/baseline.json"
+    recorded = {"files": {"./a.py": [{"code": "reportAssignmentType"}],
+                          "./b.py": [{"code": "reportCallIssue"}]}}
+    (repo / ".basedpyright").mkdir()
+    (repo / baseline).write_text(json.dumps(recorded))
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "baseline")
+    git(repo, "push", "-q", "origin", "HEAD:stage")
+    base = git(repo, "rev-parse", "HEAD")
+    shrunk = json.dumps({"files": {"./b.py": [{"code": "reportCallIssue"}]}})
+    adapter.config["routes"]["example/project"]["check"] = [sys.executable, "-c",
+        "import os; from pathlib import Path; out = Path(os.environ['PRAXIS_REGENERATED']); "
+        f"(out / '.basedpyright').mkdir(); (out / {baseline!r}).write_text({shrunk!r}); "
+        f"(out / 'new.txt').write_text('x'); print({GREEN_DOCUMENT!r})"]
+    result = adapter.invoke("draft", payload())
+    assert "reason" not in result
+    assert git(remote, "show", f"{result['head']}:{baseline}") == shrunk
+    assert git(remote, "show", f"{result['head']}:example.txt") == "after"
+    assert git(remote, "rev-parse", f"{result['head']}^") == base
+    assert git(remote, "diff", "--name-only", base, result["head"]).split() == [baseline, "example.txt"]
+
+
+def test_a_listed_file_left_unchanged_is_sent_back_for_the_drafter_to_finish(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, _, remote = repository
+    p = payload()
+    p["specification"]["files"] = ["example.txt", "second.txt"]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
+        "Path('example.txt').write_text('after\\n'); "
+        "Path('second.txt').write_text('done\\n') if 'untouched_files' in prompt else None")
+
+    monkeypatch.setattr(adapter, "gate", _no_gate)
+    result = adapter.invoke("draft", p)
+    assert "reason" not in result
+    assert git(remote, "rev-parse", result["branch"]) == result["head"]
 
 
 def test_draft_outside_issue_files_is_refused_before_push(repository: Repository) -> None:
@@ -53,10 +427,52 @@ def test_draft_outside_issue_files_is_refused_before_push(repository: Repository
     assert git(remote, "branch", "--list", "praxis/*") == ""
 
 
+def leaving(reasons: dict[str, str]) -> str:
+    """A change answer (`records.ChangeAnswer`) naming each listed file it leaves unchanged, with why."""
+    return json.dumps({"action": "change", "rubric": RUBRIC, "untouched": reasons})
+
+
+def with_old_module(repo: Path) -> dict[str, Any]:
+    (repo / "old.py").write_text("x = 1\n")
+    git(repo, "add", "old.py")
+    git(repo, "commit", "-m", "old module")
+    git(repo, "push", "origin", "HEAD:stage")
+    p = payload()
+    p["specification"]["files"] = ["example.txt", "old.py", "keep.txt"]
+    return p
+
+
+def test_a_draft_leaving_a_listed_file_untouched_without_a_reason_is_refused_before_push(
+    repository: Repository,
+) -> None:
+    """2026-12-24: a draft that deleted none of the listed files changed one other line and landed."""
+    adapter, repo, remote = repository
+    p = with_old_module(repo)
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after')")
+    result = adapter.invoke("draft", p)
+    assert (result["pushed"], result["reason"]) == (False, (
+        "untouched_files: finish every listed file or say why it is untouched: 2 listed file(s) "
+        "unchanged with no stated reason: old.py, keep.txt"))
+    assert code(result["reason"]) == "untouched_files"
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+
+
+def test_a_deletion_counts_and_a_stated_reason_rides_the_draft_to_review(repository: Repository) -> None:
+    adapter, repo, _ = repository
+    p = with_old_module(repo)
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after'); Path('old.py').unlink()",
+        leaving({"keep.txt": "it already holds the new value"}))
+    result = adapter.invoke("draft", p)
+    assert result["untouched"] == {"keep.txt": "it already holds the new value"}
+    assert "old.py" not in git(repo, "ls-tree", "--name-only", result["head"]).split()
+
+
 def test_a_draft_with_no_declared_files_is_bounded_by_the_route_gate_only(repository: Repository) -> None:
     adapter, repo, _ = repository
-    adapter.models["codex"]["draft_argv"] = [
-        sys.executable, "-c", "from pathlib import Path; Path('outside.txt').write_text('fine')"]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('outside.txt').write_text('fine')")
     p = payload()
     p["specification"]["files"] = []
     p.update(adapter.invoke("draft", p))
@@ -111,7 +527,8 @@ def test_credit_draft_gets_codex_review_only(repository: Repository) -> None:
     p = payload()
     p.update(adapter.invoke("draft", p))
     p.update(lane="claude-api", draft_family="anthropic", run_id="test-run", reviewer="codex")
-    text = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked", "findings": []})
+    text = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked", "findings": [],
+                       "acceptance": MET})
     events = [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
               {"type": "turn.completed", "usage": {"input_tokens": 8, "output_tokens": 4}}]
     adapter.models["codex"]["review_argv"] = [sys.executable, "-c", "print(" + repr(
@@ -146,7 +563,7 @@ def test_credit_draft_tools_produce_a_real_isolated_git_commit(
     replies: list[dict[str, Any]] = [
         {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "edit", "name": "write_file",
             "input": {"path": "example.txt", "content": "credit change"}}]},
-        {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]},
+        FINISH,
     ]
     sent: list[str] = []
 
@@ -158,7 +575,7 @@ def test_credit_draft_tools_produce_a_real_isolated_git_commit(
     result = adapter.invoke("draft", p)
     assert result["family"] == "anthropic"
     # The credit drafter gets the same edit surface as every drafter, not a bare specification.
-    assert "Change only these files" in sent[0] and "- example.txt" in sent[0]
+    assert "Change only what this list allows" in sent[0] and "- example.txt" in sent[0]
     assert git(repo, "show", result["head"] + ":example.txt") == "credit change"
     assert (repo / "example.txt").read_text() == "before\n"
 
@@ -176,7 +593,7 @@ def test_api_drafter_can_delete_a_declared_file(
     replies: list[dict[str, Any]] = [
         {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "rm", "name": "delete_file",
             "input": {"path": "example.txt"}}]},
-        {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]},
+        FINISH,
     ]
     _stub_client(adapter, monkeypatch, lambda messages: replies.pop(0))
     result = adapter.invoke("draft", p)
@@ -245,7 +662,7 @@ def test_commands_do_not_inherit_runner_secrets(
     if step == "check":
         adapter.config["routes"]["example/project"]["check"] = argv
     elif step == "draft":
-        adapter.models["codex"]["draft_argv"] = argv
+        adapter.models["codex"]["draft_argv"] = drafting(argv[2])
     else:
         adapter.config[step + "_command"] = argv
     p = payload()
@@ -344,8 +761,8 @@ def test_drafter_is_shown_the_route_gate_itself(
 ) -> None:
     """One source: the prompt names the route's `check` command, never a separate description."""
     adapter, repo, _ = repository
-    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
-        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())")
     adapter.config["routes"]["example/project"]["check"] = ["gate-tool", "--base", "{base}"]
     monkeypatch.setattr(adapter, "gate", _no_gate)
     p = payload()
@@ -414,8 +831,8 @@ def test_a_draft_that_produced_no_commit_is_refused_before_push(
 ) -> None:
     adapter, _, _ = repository
     # The model rewrote a declared file with its current content: changed, but no new commit.
-    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
-        "from pathlib import Path; p = Path('example.txt'); p.write_text(p.read_text())"]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; p = Path('example.txt'); p.write_text(p.read_text())")
     real = adapter.git
 
     def fake_git(tree: Path, *args: str, raw: bool = False) -> str:
@@ -428,12 +845,12 @@ def test_a_draft_that_produced_no_commit_is_refused_before_push(
 
 def test_the_drafter_is_told_which_files_it_may_change(repository: Repository) -> None:
     adapter, repo, _ = repository
-    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
-        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())")
     p = payload()
     p.update(adapter.invoke("draft", p))
     prompt = git(repo, "show", p["head"] + ":example.txt")
-    assert "Change only these files" in prompt and "- example.txt" in prompt
+    assert "Change only what this list allows" in prompt and "- example.txt" in prompt
 
 
 def test_a_failed_command_names_its_program_and_status_but_not_a_model_clis_output() -> None:
@@ -497,9 +914,9 @@ def test_a_draft_push_failing_on_a_missing_credential_helper_is_a_setup_hold_not
     helper.chmod(0o755)
     git(repo, "config", "credential.helper", f"{helper} --mode push")
     git(repo, "config", "remote.origin.pushurl", str(repo.parent / "unreachable.git"))
-    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
+    adapter.models["codex"]["draft_argv"] = drafting(
         "from pathlib import Path; Path('example.txt').write_text('after\\n'); "
-        f"Path({str(helper)!r}).unlink()"]
+        f"Path({str(helper)!r}).unlink()")
     result = adapter.invoke("draft", payload())
     assert result["unclaim"] is True and result["pushed"] is False and result["setup"] == "push"
     assert result["reason"] == ("setup failed at the draft push: credential_helper: "
@@ -878,8 +1295,8 @@ def test_a_no_change_reason_is_masked_and_bounded() -> None:
 
 def test_the_drafter_is_asked_to_say_why_when_it_changes_nothing(repository: Repository) -> None:
     adapter, repo, _ = repository
-    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
-        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())")
     p = payload()
     p.update(adapter.invoke("draft", p))
     assert "NO-CHANGE: <kind>: <evidence>" in git(repo, "show", p["head"] + ":example.txt")
@@ -908,10 +1325,10 @@ def test_a_draft_that_changes_a_path_the_runner_cannot_push_is_refused_before_pu
 
 
 #: A CLI drafter that writes `after`, then `fixed` once its prompt carries a red gate; it counts sessions.
-SEND_BACK_DRAFTER = [sys.executable, "-c",
+SEND_BACK_DRAFTER = drafting(
     "import sys; from pathlib import Path; prompt = sys.stdin.read(); "
     "calls = Path('../calls'); calls.write_text(calls.read_text() + 'x' if calls.exists() else 'x'); "
-    "Path('example.txt').write_text('fixed' if 'gate is red on them' in prompt else 'after\\n')"]
+    "Path('example.txt').write_text('fixed' if 'gate is red on them' in prompt else 'after\\n')")
 
 
 FIXED_GATE = [sys.executable, "-c",
@@ -970,7 +1387,8 @@ def test_drafter_deadline_is_counted_on_every_session(
     tree = Path(adapter.config["worktrees"]) / p["claim"]
     gates: list[str] = []
 
-    def gate(_route: dict[str, Any], _base: str, _head: str, tree: Path,
+    def gate(_repo: str, _route: dict[str, Any], _base: str, _head: str, tree: Path,
+             regenerated: Path | None = None, declared: Sequence[str] = (),
              ) -> tuple[CommandFailed, tuple[str, str]]:
         gates.append((tree / "example.txt").read_text())
         return CommandFailed("gate", 1, "tests red"), ("verdict_missing", "exit 1")
@@ -1006,7 +1424,7 @@ def test_drafter_deadline_is_counted_on_every_session(
 
     result = adapter.invoke("draft", p)
     assert result["drafted"] is False and result["pushed"] is False
-    assert result["reason"] == DEADLINE
+    assert result["reason"].startswith(DEADLINE + " (setup_s=") and result["reason"].endswith(")")
     assert (tree / "example.txt").read_text() == "partial edit before timeout"
     first_edit = "after\n" if lane == "codex" else "credit change"
     assert gates == ([] if session == "first" else [first_edit])
@@ -1046,8 +1464,8 @@ def test_draft_checks_red_with_no_time_left_for_another_session_sends_nothing_ba
 
 def test_the_cli_drafter_is_told_the_runner_hands_back_a_red_gate(repository: Repository) -> None:
     adapter, _, _ = repository
-    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
-        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())")
     p = payload()
     p.update(adapter.invoke("draft", p))
     assert "You have no shell and need none" in git(repository[1], "show", p["head"] + ":example.txt")
@@ -1089,8 +1507,8 @@ def test_a_failed_draft_back_in_the_shared_queue_is_drafted_with_its_failure_not
     """The next drafter is briefed with each earlier counted failure as its code and evidence,
     before the task; a first draft carries no brief."""
     adapter, repo, _ = repository
-    adapter.models["codex"]["draft_argv"] = [sys.executable, "-c",
-        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())"]
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "import sys; from pathlib import Path; Path('example.txt').write_text(sys.stdin.read())")
     monkeypatch.setattr(adapter, "gate", _no_gate)
     p = payload()
     p["failures"] = ["draft refused before push: draft checks red: lint red | failing: Ruff check"]
@@ -1124,7 +1542,7 @@ def test_a_failure_note_carrying_a_private_fact_is_withheld_from_a_public_only_m
         del timeout
         told.append(prompt)
         Path(tree, "example.txt").write_text("after\n")
-        return "", {}
+        return "\n".join(json.dumps(row) for row in event_rows(CHANGED)), {}
 
     monkeypatch.setattr(adapter, "native_call", fake_native_call)
     assert SHA.fullmatch(adapter.invoke("draft", p)["head"])
@@ -1137,3 +1555,138 @@ def test_non_object_budget_result_raises_type_error(repository: Repository) -> N
     adapter.config["budget_command"] = [sys.executable, "-c", "print('[]')"]
     with pytest.raises(TypeError, match="invalid budget result"):
         adapter.budget(["codex"])
+
+
+@pytest.mark.reason("rubric_incomplete")
+@pytest.mark.parametrize("answer", [
+    "done", json.dumps({"action": "change", "rubric": {**RUBRIC, "1d": {"status": "unknown",
+                                                                         "evidence": "not seen firing"}}}),
+    json.dumps({"action": "change", "rubric": {name: line for name, line in RUBRIC.items() if name != "4b"}}),
+])
+def test_a_draft_that_changed_files_without_a_passing_rubric_is_refused_before_push(
+    repository: Repository, ledger: Ledger, answer: str,
+) -> None:
+    """Every pull request Praxis opens carries the fleet review rubric block, which a fleet check
+    requires. A drafter that changed files but omitted the block, or left a line unknown or
+    unanswered, is refused before any push, by its own code, and another model drafts the item."""
+    adapter, _, remote = repository
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after\\n')", answer)
+    result = adapter.invoke("draft", payload())
+    assert result["pushed"] is False and result["reason"].startswith("rubric_incomplete: ")
+    assert git(remote, "branch", "--list", "praxis/*") == ""
+    ledger.admit(issue())
+    assert Runner(ledger, Replay(result), lease_seconds=60, models=MODELS,
+                  admission=READY).once() == "needs_fix"
+    assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == "rubric_incomplete"
+
+
+def test_rubric_evidence_carrying_a_private_fact_never_reaches_a_public_pull_request(
+    repository: Repository,
+) -> None:
+    """The rubric evidence is the drafter's own text, and a public repository's pull request body
+    shows it: evidence that fails the publication check refuses the draft before any push."""
+    adapter, _, remote = repository
+    public_only(adapter)
+    adapter.models["codex"]["visibility"] = ["public", "private"]
+    leaky = {**RUBRIC, "4b": {"status": "met", "evidence": f"reads {BOX}/config.yaml"}}
+    adapter.models["codex"]["draft_argv"] = drafting(
+        "from pathlib import Path; Path('example.txt').write_text('after\\n')",
+        json.dumps({"action": "change", "rubric": leaky}))
+    p = payload()
+    p["specification"] = {**p["specification"], "target_repo": "example/project"}
+    result = adapter.invoke("draft", p)
+    assert result["reason"] == ("rubric_incomplete: the rubric evidence fails the publication check "
+                                "(private: publication check found box path in the prompt)")
+    assert BOX not in result["reason"] and git(remote, "branch", "--list", "praxis/*") == ""
+
+
+def deadline_throttled(repository: Repository, monkeypatch: pytest.MonkeyPatch, share: float | None,
+                       p: dict[str, Any]) -> dict[str, Any]:
+    """A CLI draft that reaches its step deadline while this process's cgroup was CPU-throttled for
+    `share` of the step's wall time so far (None: `cpu.stat` unreadable)."""
+    adapter, _, _ = repository
+    adapter.models["codex"]["draft_argv"] = SEND_BACK_DRAFTER
+    original = adapter.command
+
+    def command(argv: list[str], cwd: Path, text: str = "", **kwargs: Any) -> str:
+        if argv == SEND_BACK_DRAFTER:
+            time.sleep(0.05)
+            raise subprocess.TimeoutExpired(["drafter"], 1.0)
+        return original(argv, cwd, text, **kwargs)
+
+    def throttled() -> int | None:
+        return None if share is None else int((time.monotonic() - adapter.begun) * share * 1_000_000)
+
+    monkeypatch.setattr(adapter, "command", command)
+    monkeypatch.setattr("praxis.adapters.cpu_throttled_usec", throttled)
+    return adapter.invoke("draft", p)
+
+
+def test_a_deadline_under_cpu_throttling_never_spends_the_attempt(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that starved the draft of CPU spent the item's attempt at the step deadline. Throttled
+    for 40 % of the step, the deadline is the runner's: a setup hold, uncounted."""
+    result = deadline_throttled(repository, monkeypatch, 0.4, payload())
+    assert re.search(SETUP_FAILURE, result["reason"]), result["reason"]
+    assert result["reason"] == THROTTLED_DEADLINE
+    assert f"setup failed at the draft: {DEADLINE} under CPU throttling" == THROTTLED_DEADLINE
+    assert (result["unclaim"], result["setup"], result["pushed"]) == (True, "draft", False)
+
+
+def test_a_throttled_deadline_after_one_already_recorded_is_counted(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A draft that burns CPU itself throttles the shared service cgroup: with a throttled deadline
+    already in the item's runner failures, the next is an ordinary counted deadline, not another hold."""
+    p = payload()
+    p["runner_faults"] = [THROTTLED_DEADLINE]
+    result = deadline_throttled(repository, monkeypatch, 0.4, p)
+    assert result["reason"].startswith(DEADLINE + " (setup_s=") and "unclaim" not in result
+    assert code("draft refused before push: " + result["reason"]) == "draft_failed"
+
+
+def test_a_throttled_deadline_reason_groups_as_one_setup_hold_key(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Seconds in the reason made each throttled hold its own `setup_holds_1h` key (grouped by
+    `reason.split(": ", 2)[1]`), so the alert named no stage. The reason is stable; the throttled
+    and wall seconds and the step times go to the draft_step line."""
+    keys: set[str] = set()
+    for n, share in enumerate((0.4, 0.9)):
+        p = payload()
+        p.update(run_id="test-run", tracker_issue=7, claim=f"test-claim-{n}")
+        result = deadline_throttled(repository, monkeypatch, share, p)
+        keys.add(result["reason"].split(": ", 2)[1])
+        lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+        [step] = [line for line in lines if line["step"] == "draft_step"]
+        logged = dict(pair.split("=", 1) for pair in shlex.split(step["outcome"]))
+        assert {"setup_s", "model_s", "throttled_s", "of_s"} <= logged.keys()
+        assert logged["reason"] == THROTTLED_DEADLINE
+    assert keys == {"draft step deadline reached under CPU throttling"}
+
+
+@pytest.mark.parametrize("share", [0.05, None])
+def test_a_deadline_on_an_unthrottled_host_is_still_counted(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, share: float | None,
+) -> None:
+    """A drafter that loops on a healthy host is still counted; so is one whose throttling is
+    unknown (fail closed)."""
+    result = deadline_throttled(repository, monkeypatch, share, payload())
+    assert result["reason"].startswith(DEADLINE + " (setup_s=") and "unclaim" not in result
+    assert code("draft refused before push: " + result["reason"]) == "draft_failed"
+
+
+def test_the_draft_log_line_names_the_issue_and_reason(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A deadline in the journal could not be paired with its item: the draft step's one line
+    carries the tracker issue and the outcome reason."""
+    p = payload()
+    p.update(run_id="test-run", tracker_issue=7)
+    result = deadline_throttled(repository, monkeypatch, 0.05, p)
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    [step] = [line for line in lines if line["step"] == "draft_step"]
+    logged = dict(pair.split("=", 1) for pair in shlex.split(step["outcome"]))
+    assert (logged["issue"], logged["reason"]) == ("7", result["reason"])

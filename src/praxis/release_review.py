@@ -59,7 +59,11 @@ def validate_record(record: dict[str, Any], sha: str, families: Collection[str])
         raise ValueError("unknown author or reviewer family")
     if author == reviewer:
         raise ValueError("same-family verdict")
-    verdict = record["review_verdict"]
+    # A release review answers no acceptance line (`ReviewVerdict.acceptance`), so a record written
+    # before the field existed, which omits it, is read as answering none.
+    verdict: Any = record["review_verdict"]
+    if isinstance(verdict, dict):
+        verdict = dict[str, Any](acceptance=[]) | cast(dict[str, Any], verdict)
     if not SCHEMA.is_valid(verdict):  # pyright: ignore[reportUnknownMemberType]
         raise ValueError("review_verdict does not match the shipped schema")
     if verdict["head"] != exact_sha(sha):

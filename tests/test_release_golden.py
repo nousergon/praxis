@@ -30,7 +30,8 @@ head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 assert re.search(r"^Head: " + head + "$", prompt, re.MULTILINE)
 assert "+after" in prompt and Path("example.txt").read_text() == "after\\n"
 print(json.dumps({"result": json.dumps({
-    "head": head, "verdict": "pass", "reason": "Synthetic change meets acceptance", "findings": []
+    "head": head, "verdict": "pass", "reason": "Synthetic change meets acceptance", "findings": [],
+    "acceptance": [{"line": 1, "met": True, "evidence": "example.txt:1 reads after"}]
 })}))
 """
 GATE = """

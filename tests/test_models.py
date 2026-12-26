@@ -8,11 +8,11 @@ from argparse import Namespace
 from email.message import Message
 from http import HTTPStatus
 from pathlib import Path
-from types import TracebackType
+from types import SimpleNamespace, TracebackType
 from typing import Any, NoReturn, Self
 
 import pytest
-from adapter_support import Repository, payload
+from adapter_support import MET, Repository, payload
 from adapter_support import repository as repository
 from test_runner import MODELS, Adapters
 from test_runner_ledger import READY, issue
@@ -21,8 +21,8 @@ from test_runner_ledger import ledger as ledger
 from praxis.chat import MAX_BODY_BYTES, ChatClient, RequestTooLarge, answer, wire_messages
 from praxis.credit_tools import draft
 from praxis.ledger import Ledger
-from praxis.models import canary, probe, table
-from praxis.process import Refusal
+from praxis.models import canary, check, probe, table
+from praxis.process import Refusal, RouteUnavailable
 from praxis.run import Runner, roles, waiver
 
 ROUTE: dict[str, Any] = {
@@ -45,6 +45,8 @@ def agent(reply: dict[str, Any]) -> list[str]:
     {"visibility": []}, {"prompt": "file"}, {"output": "xml"}, {"review_argv": []},
     {"decline": ["Red Line"]}, {"decline": ["red_line", "red_line"]}, {"decline": "red_line"},
     {"thinking": "low"},  # a cli row has no chat body to carry it
+    {"router_key_env": {"ROUTER_KEY": "/a/path"}}, {"router_key_env": {}},
+    {"meter": "prepaid"},  # only a chat call reads a refusal for payment
     {"reasoning_effort": "low"},  # replaced by `thinking`; never dropped in silence
 ])
 def test_an_incomplete_or_unknown_model_row_refuses_the_whole_table(change: dict[str, object]) -> None:
@@ -54,6 +56,38 @@ def test_an_incomplete_or_unknown_model_row_refuses_the_whole_table(change: dict
         table({})
     with pytest.raises(TypeError, match="not an object"):
         table({"codex": "not-a-dict"})
+
+
+HIDDEN = ["-c", "shell_environment_policy.inherit=core"]
+
+
+@pytest.mark.parametrize(("policy", "refused"), [
+    ([], True),  # Codex's default policy inherits everything
+    (["-c", "shell_environment_policy.inherit=all"], True),
+    (["-c", "shell_environment_policy.ignore_default_excludes=false"], False),  # *KEY* is a default
+    (["--config=shell_environment_policy.inherit=none"], False),
+    (["-cshell_environment_policy.exclude=['router_*']"], False),  # Codex ignores case
+    (["-c", 'shell_environment_policy.filters={ROUTER_KEY="exclude"}'], False),
+    (["-c", "shell_environment_policy.include_only=['PATH']"], False),
+    (["-c", "shell_environment_policy.exclude=['ROUTER']"], True),  # a name, not a substring
+    (["-c", "shell_environment_policy.exclude=['ROUTER[_]KEY']"], True),  # `[` is a literal
+    ([*HIDDEN, "-c", "shell_environment_policy.inherit=all"], True),  # the later override wins
+    ([*HIDDEN, "-c=shell_environment_policy.inherit=all"], True),  # Codex reads `-c=V` as `-c V`
+    ([*HIDDEN, "-c", "shell_environment_policy.set.ROUTER_KEY=x"], True),  # applied after excludes
+    (["-c", "shell_environment_policy={inherit='core'}"], False),
+])
+def test_a_router_key_the_commands_its_model_runs_would_inherit_refuses_the_table(
+        policy: list[str], refused: bool) -> None:
+    for step in ("draft_argv", "review_argv"):
+        row = {**MODELS["codex"], "router_key_env": {"ROUTER_KEY": "MY_CREDENTIAL"},
+               "draft_argv": ["codex", "exec", *HIDDEN, "-"], "review_argv": ["codex", "exec", *HIDDEN, "-"],
+               step: ["codex", "exec", *policy, "-"]}
+        if refused:
+            with pytest.raises(ValueError, match=rf"^model codex: router key ROUTER_KEY reaches the commands "
+                                                 rf"its model runs; {step} sets no shell_environment_policy"):
+                table({**MODELS, "codex": row})
+        else:
+            assert table({**MODELS, "codex": row})["codex"]["router_key_env"] == row["router_key_env"]
 
 
 @pytest.mark.parametrize("window", ["2026-12-17T16:00:00", "next week", 1765987200])
@@ -82,7 +116,8 @@ def test_a_new_agent_model_is_one_config_row(repository: Repository) -> None:
     adapter, _, _ = repository
     p = payload()
     p.update(adapter.invoke("draft", p))
-    verdict = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked", "findings": []})
+    verdict = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked", "findings": [],
+                          "acceptance": MET})
     adapter.models["newcomer"] = table({"newcomer": {
         "family": "another-family", "transport": "cli", "visibility": ["public"], "meter": "pace",
         "prompt": "arg", "output": "result", "review_argv": agent({
@@ -170,16 +205,14 @@ def test_draft_response_hit_the_output_token_limit_on_the_chat_wire(
                  deadline=float("inf")) == "draft response hit the output token limit"
 
 
-def test_a_chat_model_drafts_through_the_shared_tool_loop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    replies: list[dict[str, Any]] = [
-        {"finish_reason": "tool_calls", "message": {"content": None, "tool_calls": [{"id": "w", "function": {
-            "name": "write_file", "arguments": json.dumps({"path": "a.txt", "content": "new"})}}]}},
-        {"finish_reason": "stop", "message": {"content": "done"}},
-    ]
+#: A chat reply: its choice and its usage.
+Reply = tuple[dict[str, Any], dict[str, Any]]
+
+
+def serve(monkeypatch: pytest.MonkeyPatch, replies: list[Reply]) -> list[dict[str, Any]]:
+    """Answer each chat request with the next of `replies` (a choice and its usage); returns the
+    request bodies sent."""
     sent: list[dict[str, Any]] = []
-    events: list[dict[str, Any]] = []
 
     class Response:
         def __init__(self, body: bytes) -> None:
@@ -200,22 +233,38 @@ def test_a_chat_model_drafts_through_the_shared_tool_loop(
             del limit
             return self.body
 
-    def respond(request: urllib.request.Request, timeout: float) -> Response:
-        del timeout
-        assert isinstance(request.data, bytes)
-        sent.append(json.loads(request.data))
-        return Response(json.dumps({"id": "r", "choices": [replies.pop(0)], "usage": {
-            "prompt_tokens": 10, "completion_tokens": 5}}).encode())
-
     class Opener:
         @staticmethod
         def open(request: urllib.request.Request, timeout: float) -> Response:
-            return respond(request, timeout)
+            del timeout
+            assert isinstance(request.data, bytes)
+            sent.append(json.loads(request.data))
+            choice, usage = replies.pop(0)
+            return Response(json.dumps({"id": "r", "choices": [choice], "usage": usage}).encode())
 
     def build_opener(*_args: object) -> Opener:
         return Opener()
 
     monkeypatch.setattr("urllib.request.build_opener", build_opener)
+    return sent
+
+
+def write_call(call_id: str, content: str) -> dict[str, Any]:
+    return {"id": call_id, "function": {
+        "name": "write_file", "arguments": json.dumps({"path": "a.txt", "content": content})}}
+
+
+def test_a_chat_model_drafts_through_the_shared_tool_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    usage: dict[str, Any] = {"prompt_tokens": 10, "completion_tokens": 5}
+    replies: list[Reply] = [
+        ({"finish_reason": "tool_calls",
+          "message": {"content": None, "tool_calls": [write_call("w", "new")]}}, usage),
+        ({"finish_reason": "stop", "message": {"content": "done"}}, usage),
+    ]
+    sent = serve(monkeypatch, replies)
+    events: list[dict[str, Any]] = []
     client = ChatClient(ROUTE, provider="chat-provider", source="praxis-newcomer", family="another-family",
                         max_tokens=100, timeout=5, emit=events.append, left_usd=1.0)
     (tmp_path / "a.txt").write_text("old")
@@ -225,9 +274,44 @@ def test_a_chat_model_drafts_through_the_shared_tool_loop(
     tools = ["read_file", "write_file", "edit_file", "delete_file", "run_checks"]
     assert [t["function"]["name"] for t in sent[0]["tools"]] == tools
     assert sent[1]["messages"][-1] == {"role": "tool", "tool_call_id": "w", "content": "written"}
+    # A model that does not think: its turn goes back with no reasoning field.
+    assert "reasoning_content" not in sent[1]["messages"][1]
     finals = [e for e in events if e["status"] != "started"]
     assert {e["source"] for e in finals} == {"praxis-newcomer"}
     assert finals[0]["cost_usd"] == pytest.approx(2e-5)
+    assert "reasoning_output_tokens" not in finals[0]["usage"]
+
+
+def test_a_thinking_models_reasoning_is_sent_back_on_its_tool_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-26: a thinking model's `reasoning_content` was dropped, so each tool turn went back
+    without it; the provider requires every earlier turn's reasoning in a tool loop, and the model
+    thought from zero each turn (output tokens per turn rose about tenfold). Its thinking tokens are
+    recorded on each call's receipt."""
+    def thinking(reasoning: str, call: dict[str, Any]) -> Reply:
+        return ({"finish_reason": "tool_calls", "message": {
+            "content": None, "reasoning_content": reasoning, "tool_calls": [call]}},
+            {"prompt_tokens": 10, "completion_tokens": 50,
+             "completion_tokens_details": {"reasoning_tokens": 40}})
+    replies: list[Reply] = [thinking("plan one", write_call("w1", "mid")),
+                            thinking("plan two", write_call("w2", "new")),
+                            ({"finish_reason": "stop", "message": {"content": "done"}},
+                             {"prompt_tokens": 10, "completion_tokens": 5})]
+    sent = serve(monkeypatch, replies)
+    events: list[dict[str, Any]] = []
+    client = ChatClient(ROUTE, provider="chat-provider", source="praxis-newcomer", family="another-family",
+                        max_tokens=100, timeout=5, emit=events.append, left_usd=1.0)
+    (tmp_path / "a.txt").write_text("old")
+    assert draft(client, tmp_path, {"run_id": "r1", "specification": {"files": ["a.txt"]}}, "task",
+                 checks=lambda: "", has_changes=lambda: True, deadline=float("inf")) == ""
+    turns = [[m.get("reasoning_content") for m in body["messages"] if m["role"] == "assistant"]
+             for body in sent]
+    assert turns == [[], ["plan one"], ["plan one", "plan two"]]
+    assert sent[2]["messages"][3] == {"role": "assistant", "content": None, "reasoning_content": "plan two",
+                                      "tool_calls": [{**write_call("w2", "new"), "type": "function"}]}
+    finals = [e for e in events if e["status"] != "started"]
+    assert [e["usage"].get("reasoning_output_tokens") for e in finals] == [40, 40, None]
 
 
 def test_probe_refuses_an_agent_command_not_installed(repository: Repository) -> None:
@@ -235,6 +319,26 @@ def test_probe_refuses_an_agent_command_not_installed(repository: Repository) ->
     adapter.models["codex"]["review_argv"] = ["no-such-agent-command"]
     with pytest.raises(Refusal, match=r"^agent command not installed$"):
         adapter.invoke("probe", {"model": "codex", "run_id": "probe-1", "claim": "probe-1"})
+
+
+def test_an_agent_command_gets_the_router_key_and_does_not_start_without_it(
+        repository: Repository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    values = {"ANOTHER": "invented"}
+    monkeypatch.setitem(sys.modules, "krepis.router", SimpleNamespace(resolve_router_credential=values.get))
+    monkeypatch.setitem(sys.modules, "krepis.edge_keys", SimpleNamespace(key_of="sk-{}".format))  # host extra
+    adapter, _, _ = repository
+    started = tmp_path / "started"
+    adapter.models["codex"] = check("codex", {**adapter.models["codex"], "router_key_env": {
+        "ROUTER_KEY": "MY_CREDENTIAL"}, "review_argv": ["codex", *HIDDEN], "draft_argv": [
+        sys.executable, "-c", f"import os; open({str(started)!r}, 'w').write(os.environ['ROUTER_KEY'])",
+        *HIDDEN]})
+    adapter.config["router"] = {"base_url": "http://127.0.0.1:4000", "credential_secret": "ANOTHER"}
+    with pytest.raises(RouteUnavailable, match=r"^no value for the router credential MY_CREDENTIAL$"):
+        adapter.native_call("codex", tmp_path, "task", payload(), "draft")
+    assert not started.exists()
+    values["MY_CREDENTIAL"] = "invented"
+    adapter.native_call("codex", tmp_path, "task", payload(), "draft")
+    assert started.read_text() == "sk-invented"
 
 
 def test_probe_makes_one_verdict_round_trip_only_when_asked(repository: Repository) -> None:

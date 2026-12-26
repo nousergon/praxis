@@ -4,21 +4,104 @@ Real local Git repositories exercise landing, not mocked Git return values."""
 import json
 import subprocess
 import sys
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
+from nousergon_lib.pr_rubric import IDS
 from test_runner import MODELS
 
+from praxis import adapters, chat, credit_tools
 from praxis.adapters import (
+    GateWatch,
     GitAdapters,
 )
 from praxis.credit import CreditClient
 from praxis.github import GitHubError
+from praxis.process import CLOSING_SECONDS, CLOSING_SHARE, TEARDOWN_SECONDS, TEARDOWN_SHARE, reserve
 from praxis.records import GatePassed
 
 Repository = tuple[GitAdapters, Path, Path]
+
+#: A drafter's change answer with every review rubric line answered (`records.ChangeAnswer`).
+RUBRIC: dict[str, dict[str, str]] = {
+    name: {"status": "met", "evidence": f"tests/test_example.py checks line {name}"} for name in IDS}
+CHANGED = json.dumps({"action": "change", "rubric": RUBRIC})
+
+
+#: The stderr line by which a fake landing gate says simulated seconds pass (`StepClock`).
+CLOCK_LINE = "praxis-test: clock +"
+
+
+class StepClock:
+    """The clocks a step reads (`time` in `praxis.adapters`, `praxis.credit_tools` and `praxis.chat`,
+    and the drafter's request timer), on simulated seconds that pass only when the test says so
+    (`skip`) or a fake landing gate does (`passes`). A step's deadline, a gate's own limit and its
+    permit wait then fall at a known point of the step, whatever the machine's load: 2026-12-25, a
+    test that raced a 2.4-second step against real Git and gate processes failed under parallel
+    load (praxis#232). A gate's line is taken in order with its other stderr lines (`GateWatch.seen`),
+    so a phase it says started before the seconds pass is charged them. With `running`, real time
+    passes as well, for a child that only a real timeout ends (a Git hook)."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, running: bool = False) -> None:
+        self.running, self.skipped = running, 0.0
+        self.base_monotonic, self.base_time = time.monotonic(), time.time()
+        for module in (adapters, credit_tools, chat):
+            monkeypatch.setattr(module, "time", self)
+        monkeypatch.setattr(credit_tools, "perf_counter", self.monotonic)
+        seen = GateWatch.seen
+
+        def seen_or_passes(watch: GateWatch, line: bytes) -> bool:
+            text = line.decode(errors="replace").strip()
+            if text.startswith(CLOCK_LINE):
+                self.skip(float(text.removeprefix(CLOCK_LINE)))
+                return True
+            return seen(watch, line)
+
+        monkeypatch.setattr(GateWatch, "seen", seen_or_passes)
+
+    def elapsed(self) -> float:
+        return self.skipped + (time.monotonic() - self.base_monotonic if self.running else 0.0)
+
+    def monotonic(self) -> float:
+        return self.base_monotonic + self.elapsed()
+
+    def time(self) -> float:
+        return self.base_time + self.elapsed()
+
+    def skip(self, seconds: float) -> None:
+        self.skipped += seconds
+
+
+def passes(seconds: float) -> str:
+    """A fake gate's Python statement: `seconds` pass on the test's `StepClock` (its script imports sys)."""
+    return f"sys.stderr.write({CLOCK_LINE + repr(seconds) + chr(10)!r}); sys.stderr.flush(); "
+
+
+#: A fake gate's last statement when it runs on until it is killed; bounded, so a step that never
+#: cuts it fails its test instead of hanging it.
+UNTIL_KILLED = "time.sleep(60)"
+
+
+def past_deadline(step_seconds: float) -> float:
+    """Seconds into a step `step_seconds` long, midway between its deadline and its cutoff: past the
+    deadline, with time left for the step's closing work (`process.reserve`)."""
+    return step_seconds - (reserve(CLOSING_SECONDS, CLOSING_SHARE, step_seconds)
+                           + reserve(TEARDOWN_SECONDS, TEARDOWN_SHARE, step_seconds)) / 2
+
+
+def event_rows(text: str) -> list[dict[str, Any]]:
+    """A completed CLI event stream whose final answer is `text`."""
+    return [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+            {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}]
+
+
+def drafting(code: str, answer: str = CHANGED) -> list[str]:
+    """A CLI drafter that runs `code` in its worktree, then ends its event stream with `answer`."""
+    return [sys.executable, "-c",
+            code + "\nimport json; [print(json.dumps(r)) for r in " + repr(event_rows(answer)) + "]"]
 
 
 class _StubCreditClient(CreditClient):
@@ -42,12 +125,14 @@ class _StubCreditClient(CreditClient):
         step: str,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: dict[str, Any] | None = None,
+        answer_with: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        del run_id, step, tools, tool_choice
+        del run_id, step, tools, tool_choice, answer_with
         return self._handler(messages)
 
 
-def no_gate(_route: dict[str, Any], _base: str, _head: str, _tree: Path) -> GatePassed:
+def no_gate(_repo: str, _route: dict[str, Any], _base: str, _head: str, _tree: Path,
+            regenerated: Path | None = None, declared: Sequence[str] = ()) -> GatePassed:
     return GatePassed(outcome="green", steps=["tests"])
 
 
@@ -229,13 +314,14 @@ def repository(tmp_path: Path) -> Repository:
     git(repo, "push", "origin", "main:stage")
     config: dict[str, Any] = {
         "repositories": {"example/project": str(repo)}, "worktrees": str(tmp_path / "worktrees"),
-        "models": {**MODELS, "codex": {**MODELS["codex"], "draft_argv": [sys.executable, "-c",
-                   "from pathlib import Path; Path('example.txt').write_text('after\\n')"]}},
+        "models": {**MODELS, "codex": {**MODELS["codex"], "draft_argv": drafting(
+                   "from pathlib import Path; Path('example.txt').write_text('after\\n')")}},
         "routes": {"example/project": {"base": "stage", "target": "stage",
                                        "check": [sys.executable, "-c", GREEN]}},
         "budget_command": [sys.executable, "-c", 'print(\'{"allowed": true}\')'],
         "timeout_seconds": 20, "step_seconds": 600,
         "trace_spool": str(tmp_path / "traces"),
+        "gate_runs_spool": str(tmp_path / "gate-runs"),
         "github": {"login": OWN},
         "policy_command": [sys.executable, "-c",
                            "import json,sys; p=json.load(sys.stdin); "
@@ -244,6 +330,10 @@ def repository(tmp_path: Path) -> Repository:
     adapter = GitAdapters(config)
     adapter.github = FakeGitHub()
     return adapter, repo, remote
+
+
+#: A reviewer's answer to `payload`'s one acceptance line, met (`records.ReviewVerdict.acceptance`).
+MET: list[dict[str, Any]] = [{"line": 1, "met": True, "evidence": "example.txt:1 holds the new value"}]
 
 
 def payload() -> dict[str, Any]:
@@ -277,14 +367,12 @@ WRITE: dict[str, Any] = {
 }
 
 
-FINISH: dict[str, Any] = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}
+FINISH: dict[str, Any] = {"stop_reason": "end_turn", "content": [{"type": "text", "text": CHANGED}]}
 
 
 def events(text: str) -> list[str]:
     """A CLI drafter's event stream whose final answer is `text`."""
-    rows = [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
-            {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}]
-    return [sys.executable, "-c", "import json; [print(json.dumps(r)) for r in " + repr(rows) + "]"]
+    return drafting("", text)
 
 
 CLOSE_TOOL = [sys.executable, "-c", "import json, sys; from pathlib import Path; "

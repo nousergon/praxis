@@ -62,6 +62,16 @@ def spend_meter(line: SpendLine, spent_usd: object, observed_at: object, start: 
             "period_start": start.isoformat(), "period_end": end.isoformat(), "observed_at": observed_at}
 
 
+def unpriced_call_usd(meter: Mapping[str, Any]) -> float | None:
+    """What an own call whose receipt has neither cost nor bound counts at (`ledger.OWN_CALLS`'s
+    fallback): the meter's next-call bound, the smallest call its route can make, which the budget
+    adapter sets (`adapters.GitAdapters.budget`). Admission (`Ledger.spend`) and the measurement pass
+    (`metrics.budget_used`, from the figure admission recorded) both read it here. None when the
+    meter carries none: such a call's spend is then unknown."""
+    value: object = meter.get("next_call_usd")
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
 def own_calls_since(meter: Mapping[str, Any]) -> datetime:
     """The settle watermark of a dollar meter's own calls: every own call in the period that had not
     settled by it adds to the reading (`ledger.OWN_CALLS`). A provider's reading (a bill or a rollup)
@@ -154,9 +164,12 @@ def host_meters(inputs: BudgetInputs, store: Store, now: datetime) -> dict[str, 
             return {}
         return cast(Record, doc) if isinstance(doc, dict) else {}
 
-    credit = read(inputs["credit"]["snapshot"])
-    start = credit_start(credit, inputs["credit"])
+    prepaid = inputs.get("credit")
+    credit: Record = read(prepaid["snapshot"]) if prepaid else {}
+    start = credit_start(credit, prepaid) if prepaid else None
     result = meters(read(inputs["plan_usage"]), credit, start, inputs["pacing"])
+    if prepaid is None:
+        del result["review"]
     for name, line in inputs["lines"].items():
         match line["source"]:
             case "provider_billing":

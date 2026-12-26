@@ -22,6 +22,9 @@ from typing import Annotated, Any, ClassVar, Final, Literal, NotRequired, TypeVa
 
 import yaml
 from nousergon_lib.github_app import CredentialConfig
+from nousergon_lib.pr_rubric import IDS as RUBRIC_IDS
+from nousergon_lib.pr_rubric import PASSES as RUBRIC_STATUSES
+from nousergon_lib.pr_rubric import check_rubric
 from pydantic import (
     AfterValidator,
     AwareDatetime,
@@ -163,6 +166,9 @@ RelativePath = Annotated[str, _Pattern(RELATIVE_PATH, "files must be repository-
 #: included (`tests/test_x.py::TestY::test_z[a]`). One line, as pytest's report-log writes it.
 NodeId = Annotated[str, _Pattern(rf"^[^:{BLANKS}][^:\n]*::[^:{BLANKS}][^\n]*{END}",
                                  "a test is cited by its pytest node id, path::name")]
+#: A test function's name, as a draft defines it (`def test_...`) and the landing gate looks it up.
+TEST_NAME = re.compile(r"test_[A-Za-z0-9_]+")
+TestName = Annotated[str, _Pattern(_whole(TEST_NAME), "a test is named test_ then letters, digits or _")]
 #: An integer; an integral JSON float (`1.0`) is that integer, as the published schema allows.
 Whole = Annotated[int, BeforeValidator(_integral)]
 Positive = Annotated[int, Field(ge=1), BeforeValidator(_integral)]
@@ -349,6 +355,14 @@ def is_test_code(path: str) -> bool:
             or (name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))))
 
 
+def is_test_module(path: str) -> bool:
+    """Pure. Whether a repository path is a test module pytest collects by default (`python_files`):
+    a `test_*.py` or `*_test.py` file anywhere; never a `conftest.py`, fixture, data or package file,
+    which is shared test setup rather than a test."""
+    name = path.rsplit("/", 1)[-1]
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
 class Finding(BaseModel):
     """One concrete defect a review found, in SARIF form: where it is, what triggers it and the
     wrong result it gives, with an optional reporting identifier. A point checked and found correct
@@ -366,6 +380,13 @@ class Finding(BaseModel):
     reproduce: NodeId | None = Field(default=None, description=(
         "When the wrong result is a failing test or check, the pytest node id that fails at this "
         "head; required when a location is test code."))
+    #: 2026-12-25: a redraft failed review on the defect the round before had named, until the item's
+    #: review rounds ran out. The next draft must define this test (`ledger.finding_tests`), and the
+    #: landing gate refuses one that does not, before review (`adapters.GitAdapters.draft_checks`).
+    test: TestName | None = Field(default=None, description=(
+        "The name of the regression test the next draft must add: one that fails on this defect, "
+        "named for the failure it prevents (test_...). When the defect repeats one an earlier "
+        "round named, give that name again."))
 
     @property
     def lines(self) -> list[Location]:
@@ -377,23 +398,46 @@ class Finding(BaseModel):
     @staticmethod
     def wire_fields(schema: dict[str, Any]) -> None:
         # Strict structured outputs represent an optional value as required and nullable.
-        for optional in ("ruleId", "reproduce"):
+        for optional in ("ruleId", "reproduce", "test"):
             schema["properties"][optional].pop("default", None)
             schema["required"].append(optional)
 
     model_config: ClassVar[ConfigDict] = {**CONTRACT, "json_schema_extra": wire_fields}
 
 
+class AcceptanceAnswer(BaseModel):
+    """A reviewer's answer to one numbered acceptance line (`issue_spec.acceptance_lines`): whether
+    the change meets it, and the evidence from the diff."""
+    model_config = CONTRACT
+    line: Positive
+    met: bool
+    evidence: Text = Field(description=(
+        "Where the diff shows the line met (a file and line), or what it lacks."))
+
+
 class ReviewVerdict(BaseModel):
     """A reviewer's answer for the head supplied in validation context. Its JSON Schema is
     the credit tool input and the CLI output schema, with every field required (`STRICT`)."""
-    model_config = CONTRACT
     #: The exact head reviewed; a CLI or chat reviewer must name it (`adapters.review`), null when the
     #: transport binds the head itself (the credit tool call).
     head: Sha | None
     verdict: VerdictKind
     reason: Text
     findings: list[Finding]
+    #: 2026-12-25: an item closed as landed while the files its issue asked to change were still
+    #: there. Each acceptance line the context counts (`acceptance`) is answered by its number, and
+    #: only a verdict that meets every one may pass. A context that counts none (a release, proposal
+    #: or requested review) checks no answer.
+    acceptance: list[AcceptanceAnswer] = Field(default=[], description=(
+        "Each numbered acceptance line, answered once by its number."))
+
+    @staticmethod
+    def wire_fields(schema: dict[str, Any]) -> None:
+        # Strict structured outputs list every property as required.
+        schema["properties"]["acceptance"].pop("default", None)
+        schema["required"].append("acceptance")
+
+    model_config: ClassVar[ConfigDict] = {**CONTRACT, "json_schema_extra": wire_fields}
 
     @model_validator(mode="after")
     def _check_verdict(self, info: ValidationInfo) -> ReviewVerdict:
@@ -421,6 +465,17 @@ class ReviewVerdict(BaseModel):
         if expected is None or (self.head != expected and
                                 not (self.head is None and context.get("head_bound") is True)):
             raise PydanticCustomError("wrong_head", "review did not name the exact head")
+        lines = context.get("acceptance")
+        if isinstance(lines, int) and lines and sorted(answer.line for answer in self.acceptance) != list(
+                range(1, lines + 1)):
+            raise PydanticCustomError("unanswered_acceptance",
+                                      "a verdict answers each of the {lines} acceptance lines once, by its "
+                                      "number", {"lines": lines})
+        unmet = [answer.line for answer in self.acceptance if not answer.met]
+        if self.verdict == "pass" and unmet and isinstance(lines, int) and lines:
+            raise PydanticCustomError("unmet_acceptance",
+                                      "a pass verdict cannot leave acceptance line {line} unmet",
+                                      {"line": unmet[0]})
         return self
 
 
@@ -433,20 +488,48 @@ class ReviewVerdict(BaseModel):
 #: does not exist at the head is `refuted`: a refuted finding never turns a verdict into a pass, so
 #: the whole verdict is none and another reviewer decides. A reproduction the landing gate's sandbox
 #: could not run is the runner's (`reproduction_could_not_run`: the item is held uncounted).
-#: The runner counts each (`invalid_verdicts`).
+#: The runner counts each (`invalid_verdicts`), except a reviewer refused for payment
+#: (`credit_closed`, `credit.PaymentRefused`): that is its lane's budget stop, never a fault
+#: (`run.Runner.review`).
 VerdictRefusal = Literal["command_failed", "malformed_envelope", "contract_refused", "wrong_head",
-                         "route_unavailable", "refuted", "reproduction_could_not_run"]
+                         "route_unavailable", "refuted", "reproduction_could_not_run", "credit_closed",
+                         "unanswered_acceptance", "unmet_acceptance"]
+#: The verdict checks recorded under their own code (`verdict.verdict_refusal`); every other broken
+#: contract is `contract_refused`.
+OWN_CODE_REFUSALS: tuple[VerdictRefusal, ...] = ("wrong_head", "unanswered_acceptance", "unmet_acceptance")
 
 
 class Refused(BaseModel):
-    """A reviewer call that yielded no verdict: its reason code and masked detail, and for a
-    `refuted` verdict the findings its tests disproved, whole."""
+    """A reviewer call that yielded no verdict: its reason code and masked detail, for a
+    `refuted` verdict the findings its tests disproved, whole, and for a reproduction that could not
+    run the landing gate's own reason code (`gate_reason_code`), which says whose fault it was
+    (`HOST_FAULT_GATE_CODES`)."""
     model_config = CONTRACT
     code: VerdictRefusal
     detail: str
     refuted: list[Finding] = []
+    gate_reason_code: GateReasonCode | None = None
 
 
+
+
+Seconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
+class GatePhases(BaseModel):
+    """Where a landing gate run's seconds went once it held its host permit (the wait is the run
+    record's `queue_seconds`): the draft's environment (`install_s`, `gate.GateRunner.install`) and
+    each check by name. A phase that did not run is null. The phases are parts of the run, so their
+    sum never exceeds it (2026-12-24: runs doubled under load and no record said which part)."""
+    model_config = CONTRACT
+    install_s: Seconds | None = None
+    ruff_s: Seconds | None = None
+    basedpyright_s: Seconds | None = None
+    pytest_s: Seconds | None = None
+
+
+#: A gate run's phases, in run order: each is `GatePhases.<name>_s`.
+GATE_PHASES = ("install", "ruff", "basedpyright", "pytest")
 
 
 class GateVerdict(BaseModel):
@@ -459,6 +542,7 @@ class GateVerdict(BaseModel):
     detail: str = ""
     locations: list[Location] = []
     properties: dict[str, object] = {}
+    phases: GatePhases = GatePhases()
 
 
 class GatePassed(BaseModel):
@@ -469,7 +553,10 @@ class GatePassed(BaseModel):
     steps: Annotated[list[Text], Field(min_length=1)]
     #: The test modules the `tests` step ran green at this head: every test in them passed there.
     tests: list[RelativePath] = []
+    #: Each static check that step ran green, in words: the repository's own, then the issue's commands.
+    checks: list[Text] = []
     properties: dict[str, object] = {}
+    phases: GatePhases = GatePhases()
 
 
 #: Why a gate's stdout proved no outcome (`adapters.gate_document`): it wrote no document, a document
@@ -481,6 +568,7 @@ GateRefusal = Literal["verdict_missing", "verdict_invalid", "verdict_exit_mismat
 GateReasonCode = Literal[
     GateRefusal,
     "gate_execution_failed",
+    "gate_index_unreachable",
     "gate_out_of_memory",
     "gate_permit_wait_expired",
     "gate_runtime_download",
@@ -488,6 +576,14 @@ GateReasonCode = Literal[
     "spot_worker_unavailable",
 ]
 GATE_REASON_CODES: tuple[GateReasonCode, ...] = get_args(GateReasonCode)
+#: The gate reason codes that are the host's or the network's, never the draft's, wherever the gate
+#: ran (`process.runner_fault`): `gate_index_unreachable`, the operator's package index (or the host
+#: of a pinned source archive the base declares, never one the draft added: `gate.fetch_plan`) timed
+#: out, refused or dropped the connection, or answered 5xx or 429 (`gate.install_failure`,
+#: `gate.unreachable`). Such a failure never stops or counts against an item: it goes back to ready
+#: uncounted and its lane rests (`setup_hold`); only `run.HOST_FAULT_LIMIT` in a row at one head
+#: park it for a person, uncounted.
+HOST_FAULT_GATE_CODES: tuple[GateReasonCode, ...] = ("gate_index_unreachable",)
 
 
 class GateNoVerdict(BaseModel):
@@ -498,6 +594,7 @@ class GateNoVerdict(BaseModel):
     could_not_run: Text
     reason: str
     reason_code: GateReasonCode | None = None
+    phases: GatePhases = GatePhases()
 
 
 #: A landing gate's whole stdout, told apart by its explicit `outcome` tag (a discriminated union,
@@ -734,9 +831,98 @@ class ReplacementRefused(ValueError):
         self.reason: ReplacementRefusal = reason
 
 
-#: A drafter's structured final answer when it changes nothing: a done claim or a proposal, told
-#: apart by `action`. Anything else is not one (a `NO-CHANGE:` line says why it changed nothing).
-DrafterAnswer = Annotated[DoneClaim | Proposal, Field(discriminator="action")]
+#: Leads the refusal of a draft or landing whose review rubric answers are missing or do not pass
+#: the fleet check (`nousergon_lib.pr_rubric`), so the ledger counts it as `rubric_incomplete`.
+RUBRIC_INCOMPLETE: Literal["rubric_incomplete"] = "rubric_incomplete"
+
+
+class RubricAnswer(BaseModel):
+    """One review rubric line's answer. Its ids, statuses and rules live in `nousergon_lib.pr_rubric`,
+    which checks them; the schema names them for the drafter."""
+    model_config = CONTRACT
+    status: Annotated[str, Field(json_schema_extra={
+        "enum": [name for name, passes in RUBRIC_STATUSES.items() if passes]})]
+    evidence: Text
+
+
+def rubric_block(rubric: Mapping[str, RubricAnswer]) -> str:
+    """Pure. The answers as the pull request body's fenced `yaml` rubric block."""
+    answers = {name: answer.model_dump() for name, answer in rubric.items()}
+    dumped = yaml.safe_dump({"rubric": answers}, sort_keys=False, allow_unicode=True, width=1_000_000)
+    return f"```yaml\n{dumped}```"
+
+
+def _rubric_answered(rubric: dict[str, RubricAnswer]) -> dict[str, RubricAnswer]:
+    if problems := check_rubric(rubric_block(rubric)):
+        raise ValueError("; ".join(problems))
+    return rubric
+
+
+#: Every rubric line answered with a passing status and evidence (`nousergon_lib.pr_rubric`).
+Rubric = Annotated[dict[str, RubricAnswer], AfterValidator(_rubric_answered),
+                   Field(json_schema_extra={"propertyNames": {"enum": list(RUBRIC_IDS)}})]
+RUBRIC: TypeAdapter[dict[str, RubricAnswer]] = TypeAdapter(Rubric)
+
+
+class ChangeAnswer(BaseModel):
+    """A drafter's final answer when it changed files: the review rubric answered for its change, and
+    each listed file it left unchanged with its reason, parsed only through `DRAFTER_ANSWER`. The pull
+    request body carries the rubric (`pull_body`)."""
+    model_config = CONTRACT
+    action: Literal["change"]
+    rubric: Rubric
+    #: Each listed file the change leaves unchanged, with why; the reviewer judges each reason
+    #: (`adapters.untouched`). A listed file left unchanged and not named here fails the draft.
+    untouched: dict[RelativePath, Text] = Field(default_factory=dict[str, str])
+
+
+#: The fields of a pushed draft that review and landing read, beyond its head and drafter family. The
+#: runner copies them from the draft step into the item's payload, a review step with no valid verdict
+#: persists exactly these (`run.ReviewUnavailable.retry`), and a resumed draft restores them
+#: (`adapters.GitAdapters.resume`): one list, so no field landing reads is lost on a resume.
+PUSHED_DRAFT: Final = ("branch", "base", "target", "gated_tests", "gated_checks", "rubric", "untouched")
+
+
+#: The `PUSHED_DRAFT` fields a draft states only when it has some.
+OPTIONAL_PUSHED: Final = ("untouched",)
+
+
+def pushed_draft(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Pure. The `PUSHED_DRAFT` fields `record` holds."""
+    return {key: record[key] for key in PUSHED_DRAFT if key in record}
+
+
+def landable(record: Mapping[str, Any]) -> bool:
+    """Pure. Whether a persisted pushed draft holds every `PUSHED_DRAFT` field landing reads, its
+    rubric valid. A record written before a field existed is not one: resuming it would push a draft
+    whose landing must refuse (`pull_body`), so it is drafted anew."""
+    if any(key not in record for key in PUSHED_DRAFT if key not in OPTIONAL_PUSHED):
+        return False
+    try:
+        RUBRIC.validate_python(record["rubric"])
+    except ValidationError:
+        return False
+    return True
+
+
+def pull_body(message: str, rubric: object) -> str:
+    """The pull request body: the draft's commit message, a blank line, then its rubric block, checked
+    whole by `nousergon_lib.pr_rubric` before anything is opened. A missing or failing rubric raises
+    a `ValueError` led by `RUBRIC_INCOMPLETE`; no pull request is opened without one."""
+    try:
+        answers = RUBRIC.validate_python(rubric)
+    except ValidationError as error:
+        raise ValueError(f"{RUBRIC_INCOMPLETE}: {refusal(error)}") from None
+    body = f"{message.rstrip()}\n\n{rubric_block(answers)}"
+    if problems := check_rubric(body):
+        raise ValueError(f"{RUBRIC_INCOMPLETE}: {'; '.join(problems)}")
+    return body
+
+
+#: A drafter's structured final answer: a change's rubric, or, when it changes nothing, a done claim
+#: or a proposal, told apart by `action`. Anything else is not one (a `NO-CHANGE:` line says why it
+#: changed nothing).
+DrafterAnswer = Annotated[ChangeAnswer | DoneClaim | Proposal, Field(discriminator="action")]
 
 
 class ProbeReport(BaseModel):
@@ -828,7 +1014,8 @@ Argv = Annotated[list[Text], Field(min_length=1)]
 #: hook, dispatches it and qualifies it (`tests/test_host.py` holds the two sets equal). A route
 #: step is added to `Route` and to `host.STEPS` in one change, so a host can never configure a step
 #: this package cannot run: until then the closed record refuses it.
-ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer", "policy_file", "authority_inventory"})
+ROUTE_SETTINGS = frozenset({"base", "target", "public", "trailer", "policy_file", "authority_inventory",
+                            "review_only"})
 
 
 #: The steps a route's landing gate runs on this host (`gate.GateRunner`), each one that no CI run can
@@ -877,6 +1064,14 @@ class Route(TypedDict):
     policy_file: NotRequired[RelativePath]
     #: Optional authority export kept alongside the target's own code and read at its base.
     authority_inventory: NotRequired[RelativePath]
+    #: The repository is checked out and its pull requests may be reviewed through the review list,
+    #: but no item targeting it is admitted or drafted (`drafted`).
+    review_only: NotRequired[bool]
+
+
+def drafted(routes: Mapping[str, Route]) -> list[str]:
+    """The routed repositories an item may target: every route but a `review_only` one."""
+    return [repo for repo, route in routes.items() if not route.get("review_only")]
 
 
 @with_config(CLOSED)
@@ -956,8 +1151,8 @@ class BudgetInputs(TypedDict):
     pacing: Pacing
     #: The plan's weekly usage window reading (the `draft` pace meter).
     plan_usage: S3Url
-    #: The review line's credit ledger (the `review` pace meter).
-    credit: CreditLine
+    #: The review line's credit ledger (the `review` pace meter), where a model has the `credit` meter.
+    credit: NotRequired[CreditLine]
     #: Dollar lines by the model row whose meter they are.
     lines: dict[Name, Annotated[SpendLine, AfterValidator(_spend_line)]]
 
@@ -1022,14 +1217,15 @@ class MetricsSpec(TypedDict):
 @with_config(CLOSED)
 class AlertCondition(TypedDict):
     """One declared alert condition over the measurement pass's facts (`metrics.evaluate`): the
-    registered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least` or
-    `equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default
+    registered fact at `metric` (`METRICS`) compared with exactly one of `above`, `at_least`,
+    `below` or `equals`, as its shape allows. A map fact sums its entries whose name matches `match` (default
     every entry), or pages each one (`each`); `rest` takes the matching entries no other condition
     on the same map names. An unmeasured fact pages `<name>-unmeasured` with `unmeasured_action`,
     else a generic restore action: missing data is never quiet."""
     metric: Name
     above: NotRequired[float]
     at_least: NotRequired[float]
+    below: NotRequired[float]
     equals: NotRequired[str | bool | int]
     match: NotRequired[Text]
     each: NotRequired[bool]
@@ -1060,40 +1256,46 @@ METRICS: dict[str, Metric] = {
     "setup_holds_1h": Metric("numbers"), "budget_used_pct": Metric("numbers"),
     "chain_24h": Metric("numbers"), "needs_fix_24h": Metric("numbers"),
     "credential_tick": Metric("numbers"), "lane_unlanded_usd": Metric("numbers"),
-    "lane_spend_stops_24h": Metric("numbers"),
-    "claims_past_lease": Metric("number"), "stall_minutes": Metric("number"),
-    "out_of_work_minutes": Metric("number"), "ready_low_minutes": Metric("number"),
+    "lane_spend_stops_24h": Metric("numbers"), "base_checks_red_24h": Metric("numbers"),
+    "claims_past_lease": Metric("number"), "claims_without_worker": Metric("number"),
+    "run_ends_unpublished": Metric("number"),
+    "stall_minutes": Metric("number"), "completed_prev_day": Metric("number"),
     "budget_least_used_pct": Metric("number"),
     "pending_merge_oldest_minutes": Metric("number"), "specification_failure_pct": Metric("number"),
     "pending_merge_armed_oldest_minutes": Metric("number"), "pending_unread_seconds": Metric("number"),
     "merge_hold_unconfirmed": Metric("number"), "unapproved_merges": Metric("number"),
     "ledger_unbalanced": Metric("number"), "ledger_items_lost": Metric("number"),
+    "waiting_for_person": Metric("number"), "waiting_for_person_oldest_hours": Metric("number"),
     "files_busy": Metric("number"), "files_busy_oldest_minutes": Metric("number"),
+    "review_request_oldest_minutes": Metric("number"),
     "gate_runs_age_minutes": Metric("number"), "gate_runs.quarantined": Metric("number"),
     "runner.unclaimable_agent_jobs": Metric("number"),
-    "retention.state_bytes": Metric("number"),
+    "retention.state_bytes": Metric("number"), "retention.gate_cache.over_bytes": Metric("number"),
     "intake.outcome": Metric("text"), "intake.stale needs_fix": Metric("number"),
-    "intake.undraftable": Metric("numbers"), "intake.stopped": Metric("numbers"),
+    "intake.undraftable": Metric("numbers"), "same_reason_stop_run": Metric("numbers"),
+    "unannounced_stops": Metric("numbers"),
     "alert_intake.status": Metric("text", "alerts"), "alert_intake.window.current": Metric("flag", "alerts"),
     "alert_intake.refused": Metric("numbers", "alerts"),
     "alert_intake.open_per_key_max": Metric("number", "alerts"),
     "alert_intake.legacy_open": Metric("number", "alerts"),
 }
+#: The comparisons a condition makes, exactly one each.
+COMPARISONS = ("above", "at_least", "below", "equals")
 #: The comparisons and map selectors each shape admits.
 _SHAPE_KEYS: dict[MetricShape, frozenset[str]] = {
-    "number": frozenset({"above", "at_least"}),
-    "numbers": frozenset({"above", "at_least", "match", "each", "rest"}),
+    "number": frozenset({"above", "at_least", "below"}),
+    "numbers": frozenset({"above", "at_least", "below", "match", "each", "rest"}),
     "text": frozenset({"equals"}), "flag": frozenset({"equals"})}
 _EQUALS: dict[MetricShape, type] = {"text": str, "flag": bool}
 
 
 def _condition(spec: AlertCondition) -> AlertCondition:
-    if sum(key in spec for key in ("above", "at_least", "equals")) != 1:
-        raise ValueError("a condition compares with exactly one of above, at_least or equals")
+    if sum(key in spec for key in COMPARISONS) != 1:
+        raise ValueError("a condition compares with exactly one of above, at_least, below or equals")
     metric = METRICS.get(spec["metric"])
     if metric is None:
         raise ValueError(f"a condition names {spec['metric']}, which the measurement pass never emits")
-    extra = {"above", "at_least", "equals", "match", "each", "rest"} & set(spec) - _SHAPE_KEYS[metric.shape]
+    extra = {*COMPARISONS, "match", "each", "rest"} & set(spec) - _SHAPE_KEYS[metric.shape]
     if extra or ("equals" in spec and type(spec["equals"]) is not _EQUALS[metric.shape]):
         raise ValueError(f"a condition compares {spec['metric']}, a {metric.shape}, in a way it cannot hold")
     try:
@@ -1220,7 +1422,7 @@ def _capped(unit: str) -> WrapValidator:
     """A unit's cap validator: no key but `high` and `max`, then `high <= max`, the unit's floor and
     the ceiling, all compared as bytes."""
     def check(value: object, handler: ValidatorFunctionWrapHandler) -> UnitCap:
-        _unknown(value, tuple(CAP_DIRECTIVES), f"deploy.caps.{unit}")
+        _unknown(value, tuple(CAP_DIRECTIVES), f"systemd.caps.{unit}")
         cap = cast(UnitCap, handler(value))
         high, top = size_bytes(cap["high"]), size_bytes(cap["max"])
         if high > top:
@@ -1244,15 +1446,15 @@ class UnitCap(TypedDict):
 
 @with_config(CLOSED)
 class UnitCaps(TypedDict):
-    """The memory caps rendered into each unit `praxis deploy` installs; a unit without one renders
-    none."""
+    """The memory caps rendered into each unit `praxis deploy --render` writes; a unit without one
+    renders none."""
     worker: NotRequired[Annotated[UnitCap, _capped("worker")]]
     deploy: NotRequired[Annotated[UnitCap, _capped("deploy")]]
     beat: NotRequired[Annotated[UnitCap, _capped("beat")]]
 
 
 def _units(value: object) -> object:
-    _unknown(value, tuple(UnitCaps.__annotations__), "deploy.caps")
+    _unknown(value, tuple(UnitCaps.__annotations__), "systemd.caps")
     return value
 
 
@@ -1260,68 +1462,22 @@ Caps = Annotated[UnitCaps, BeforeValidator(_units)]
 
 
 @with_config(CLOSED)
-class DeploySource(TypedDict):
-    """The operator's configuration repository: fetched by `praxis deploy`, checked out on the host."""
-    repository: FullRepo
-    branch: NotRequired[Text]
-    checkout: HostPath
-    #: This host configuration file, inside the checkout. The App reads the repository in the
-    #: derived `deploy` mode (`app_grants`).
-    config: RelativePath
-
-
-@with_config(CLOSED)
-class DeployRelease(TypedDict):
-    """The Praxis release a host runs: its version and the SHA-256 of its published host lock
-    (`praxis-host.lock`), which pins every transitive package by hash, the wheel's own included."""
-    version: Annotated[str, _Pattern(r"^[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?$")]
-    lock_sha256: Annotated[str, _Pattern(r"^[0-9a-f]{64}$")]
-
-
-@with_config(CLOSED)
-class Deploy(TypedDict):
-    """How `praxis deploy` installs this host: the one definition of the worker's identity, the
-    release root (`releases/`, `venvs/`, `current`, `previous`, `activation.json`)
-    and the units rendered from them."""
-    user: Name
-    group: Name
-    #: The worker's home and working directory.
-    home: HostPath
-    root: HostPath
-    #: The interpreter each release's virtualenv is built with.
-    python: HostPath
-    release: DeployRelease
-    source: DeploySource
-    #: How long the restarted worker must stay up, on one main process, before a release counts.
-    health_seconds: NotRequired[Annotated[int, Field(ge=0)]]
-    #: Directives added to the worker unit's [Unit] and [Service] sections (dependencies, slice,
-    #: memory and stop bounds). A directive Praxis sets itself is refused (`deploy.SET`), and the
-    #: memory directives a `caps.worker` entry renders are refused beside it (`CAP_DIRECTIVES`).
+class Systemd(TypedDict):
+    """What Praxis adds to the units it renders (`praxis deploy --render`), beside the `deploy`
+    section that `nousergon_lib.host_deploy` owns and validates: directives for the worker unit's
+    [Unit] and [Service] sections (dependencies, slice, CPU and stop bounds) and each unit's memory
+    cap. A directive Praxis sets itself is refused (`deploy.SET`), and the memory directives a
+    `caps.worker` entry renders are refused beside it (`CAP_DIRECTIVES`). `deploy_paths` are
+    further paths the deploy unit may write, each skipped where absent: while a host's cutover from
+    Praxis's own deployer is open, either deployer may run under the other's loaded unit, and that
+    deployer fetched into a checkout outside the release root."""
     unit: NotRequired[dict[SystemdKey, Text]]
     service: NotRequired[dict[SystemdKey, Text]]
     caps: NotRequired[Caps]
+    deploy_paths: NotRequired[list[HostPath]]
 
 
-#: The one part of a fetched host configuration the running deployer reads: its own fields' rules
-#: are strict, every other key is ignored. A newer release may add or require keys this release does
-#: not know; refusing them here would leave no configuration both releases accept, so a pin could
-#: never deploy itself and a revert would deadlock the same way. The candidate release's own
-#: `config check` and `qualify` validate the whole file before it can activate.
-PIN_READ = ConfigDict(extra="ignore", strict=True)
-
-
-@with_config(PIN_READ)
-class PinnedDeploy(TypedDict):
-    release: DeployRelease
-
-
-@with_config(PIN_READ)
-class PinnedConfig(TypedDict):
-    """A host configuration as the running deployer reads it: `deploy.release` and nothing else."""
-    deploy: PinnedDeploy
-
-
-def _deploy(spec: Deploy) -> Deploy:
+def _systemd(spec: Systemd) -> Systemd:
     clash = sorted(set(CAP_DIRECTIVES.values()) & spec.get("service", {}).keys())
     if clash and "worker" in spec.get("caps", {}):
         raise ValueError("caps.worker and service both set " + ", ".join(clash))
@@ -1345,15 +1501,31 @@ class IntakeSettings(TypedDict):
 
 
 @with_config(CLOSED)
+class ReviewRequestSettings(TypedDict):
+    """The review list (`review_request`): the issue at `repo`#`issue` whose comments each ask
+    Praxis to review one pull request it did not write, and how a writer's model family is read
+    from that pull request: `trailers` maps a text found (any case) in a commit's `Co-Authored-By`
+    value to a family, and `branches` maps a head-branch prefix to one. A pull request whose
+    writer maps to no family, or to more than one, is refused unreviewed."""
+    repo: FullRepo
+    issue: Positive
+    trailers: dict[Text, Name]
+    branches: dict[Text, Name]
+
+
+@with_config(CLOSED)
 class Cadence(TypedDict):
     """How soon serve looks again while work is in flight (`host.pass_seconds`, whose constants are
     the defaults). While an item is claimed, drafted, reviewed or waiting at `pending_merge`, or one
     was just requeued, serve passes every `in_flight_seconds`, stretched so those passes' GitHub
-    calls stay under `github_calls_per_hour`; an idle queue keeps the idle tick. The floor is twice
-    the claim pass's read dedup (`run.READ_AGAIN_SECONDS`), so each pass still reads each pull
-    request; the ceiling is the idle tick, which every pass falls back to."""
+    calls stay under `github_calls_per_hour`, and backing off while only pull requests wait. The
+    floor is twice the claim pass's read dedup (`run.READ_AGAIN_SECONDS`), so each pass still reads
+    each pull request; the ceiling is the idle tick, which every pass falls back to. While the
+    ledger rests (`host.Watch`), serve asks GitHub alone every `quiet_check_seconds` whether a ready
+    issue arrived, so new work is taken within that and the ledger database is never woken idle."""
     in_flight_seconds: NotRequired[Annotated[int, Field(ge=60, le=1800), BeforeValidator(_integral)]]
     github_calls_per_hour: NotRequired[Positive]
+    quiet_check_seconds: NotRequired[Annotated[int, Field(ge=30, le=1800), BeforeValidator(_integral)]]
 
 
 @with_config(CLOSED)
@@ -1431,6 +1603,8 @@ class AdapterSettings(TypedDict):
     found_done_gate: NotRequired[bool]
     gate_concurrency: NotRequired[Positive]
     gate_permit_wait_seconds: NotRequired[Positive]
+    #: The most model calls a tool-loop draft step makes (`credit_tools.CALL_BACKSTOP` when absent).
+    draft_call_backstop: NotRequired[Positive]
     router_context: NotRequired[Text]
     router: NotRequired[RouterSettings]
     credit: NotRequired[Settings]
@@ -1442,15 +1616,16 @@ class Retention(TypedDict):
     worktree only while its claim is leased and for the runner's lease after, and the landing gate's
     fetched Pythons and leftover per-run directories, and each agent CLI home's session and log
     files (`retention.CLI_LOGS`), for `max_age_days` (default `retention.MAX_AGE_DAYS`), and the
-    gate's uv cache under `gate_cache_max_bytes`. A CLI home
+    gate's whole cache under `gate_cache_max_bytes`. A CLI home
     is the directory the CLI keeps its state in under the worker's home; only its session and log
     directories are ever read, so its credentials and configuration are never touched. No CLI home
     configured, none is pruned. Each pass also sizes the state root and each `measured_roots`
     directory (the worker's home, say) with its largest top-level entries; a measured root is only
     measured, never pruned."""
     max_age_days: NotRequired[Positive]
-    #: The gate's uv cache ceiling (default `retention.GATE_CACHE_MAX_BYTES`): still over it after a
-    #: day's `uv cache prune`, the cache is reset with `uv cache clean`.
+    #: The bound on the gate's whole cache (default `retention.GATE_CACHE_MAX_BYTES`): over it, the
+    #: pass removes leftover run directories, resets uv's cache, then removes fetched Pythons until
+    #: it is under (`retention.gate_cache`); still over after the pass pages.
     gate_cache_max_bytes: NotRequired[Positive]
     cli_homes: NotRequired[Annotated[list[HostPath], UNIQUE]]
     #: Directories whose size and largest top-level entries each pass reports beside the state
@@ -1486,6 +1661,10 @@ class HostConfigSpec(TypedDict):
     region: Text
     tracker: FullRepo
     github_api: NotRequired[Annotated[str, _Pattern(rf"^https://[^{BLANKS}]+{END}")]]
+    #: The label on the person's list of asks, which Praxis puts once on a pull request it holds
+    #: for a person because its change is on a red line (`github.ask_person`), and never removes.
+    #: Unset, no label is put on.
+    ask_label: NotRequired[Text]
     #: The SSM parameter that holds the ledger DSN: its name, never its value.
     dsn_parameter: Annotated[str, _Pattern(r"^(?:/[A-Za-z0-9_.-]+)+" + END)]
     #: The GitHub App identity. Its grants are derived (`app_grants`), never written.
@@ -1503,20 +1682,24 @@ class HostConfigSpec(TypedDict):
     publication_patterns: NotRequired[dict[Text, Text]]
     runner: RunnerSettings
     adapters: AdapterSettings
+    #: The review list Praxis answers with verdict comments (`review_request`); unset, none is read.
+    review_requests: NotRequired[ReviewRequestSettings]
     retention: NotRequired[Retention]
     #: Inputs of the budget step, alert intake and measurement pass.
     signals: NotRequired[Annotated[Signals, AfterValidator(_signals)]]
-    deploy: NotRequired[Annotated[Deploy, AfterValidator(_deploy)]]
+    #: The shared deployer's section (`nousergon_lib.host_deploy.Deploy`), validated by it, never here.
+    deploy: NotRequired[dict[str, Any]]
+    systemd: NotRequired[Annotated[Systemd, AfterValidator(_systemd)]]
 
 
 def _worker_room(config: HostConfigSpec) -> None:
     """A worker cap leaves room for the serve process and one slot of `runner.slot_memory_mib`:
     below it the first slot is throttled (`high`) or killed (`max`). `high` is held to the room, and
     `max`, never below `high`, holds it too."""
-    cap = config.get("deploy", {}).get("caps", {}).get("worker")
+    cap = config.get("systemd", {}).get("caps", {}).get("worker")
     room = config["runner"]["slot_memory_mib"] * 1024**2 + size_bytes(SERVE_ALLOWANCE)
     if cap is not None and size_bytes(cap["high"]) < room:
-        raise ValueError(f"deploy.caps.worker: high is below runner.slot_memory_mib plus the "
+        raise ValueError(f"systemd.caps.worker: high is below runner.slot_memory_mib plus the "
                          f"{SERVE_ALLOWANCE} serve allowance")
 
 
@@ -1536,20 +1719,31 @@ def _own_receipts(config: HostConfigSpec) -> None:
                              "on the router's credential")
 
 
+def _router_keys(config: HostConfigSpec) -> None:
+    """A row's `router_key_env` holds the key that the configured router takes, so it needs one."""
+    for name, row in config["runner"]["models"].items():
+        if "router_key_env" in row and "router" not in config["adapters"]:
+            raise ValueError(f"router_key_env of model {name} needs adapters.router")
+
+
 def _host(config: HostConfigSpec) -> HostConfigSpec:
     _worker_room(config)
     _own_receipts(config)
+    _router_keys(config)
     names = [repo.split("/")[1] for repo in config["routes"]]
     if len(names) != len(set(names)):
         raise ValueError("two routed repositories share a checkout name")
-    source = [config["deploy"]["source"]["repository"]] if "deploy" in config else []
-    owners = {repo.split("/")[0] for repo in [*config["routes"], config["tracker"], *source]}
+    owners = {repo.split("/")[0] for repo in [*config["routes"], config["tracker"], *review_list(config)]}
     if owners != {config["github_app"]["owner"]}:
-        raise ValueError("every routed repository, the tracker and the deploy source must belong to "
-                         "the GitHub App owner")
+        raise ValueError("every routed repository and the tracker must belong to the GitHub App owner")
     app_grants(config)
     if config["routes"].keys() & config.get("excluded", {}).keys():
         raise ValueError("an excluded repository has a route")
+    if (requests := config.get("review_requests")) is not None:
+        families = {str(row.get("family")) for row in config["runner"]["models"].values()}
+        if unknown := sorted({*requests["trailers"].values(), *requests["branches"].values()} - families):
+            raise ValueError("review_requests maps a writer to a family no model row has: "
+                             + ", ".join(unknown))
     for name, pattern in config.get("publication_patterns", {}).items():
         try:
             re.compile(pattern)
@@ -1559,13 +1753,61 @@ def _host(config: HostConfigSpec) -> HostConfigSpec:
 
 
 HostConfig = Annotated[HostConfigSpec, AfterValidator(_host)]
+#: How a running worker takes a change to each host configuration key, the one classification
+#: (`config_changes`), as nginx and PostgreSQL split reloadable settings from restart-only ones.
+#: `reload`: read again between claims, so a reload (SIGHUP, `systemctl reload`) applies it at the
+#: next claim boundary: slots and the drafting and review orders, limits and backstops, pacing,
+#: intake policy and the signals' thresholds and alert conditions. `restart`: fixed for a process's
+#: life (where state, credentials, routes, units and paths live, the release, and every model row
+#: or adapter that names an argv or interpreter), so a change to one restarts the worker. A nested
+#: mapping classifies a section's own keys. `test_every_host_config_key_is_classified` holds every
+#: key of `HostConfigSpec` here, so a new key must choose.
+APPLY: Final[Mapping[str, str | Mapping[str, str]]] = MappingProxyType({
+    "state_root": "restart", "region": "restart", "tracker": "restart", "github_api": "restart",
+    "ask_label": "reload", "dsn_parameter": "restart",
+    "github_app": "restart", "commit_identity": "restart", "heartbeat_destination": "restart",
+    "heartbeat_metric": "restart", "intake": "reload", "cadence": "reload", "interfaces": "restart",
+    "routes": "restart", "excluded": "reload", "publication_patterns": "reload",
+    "runner": MappingProxyType({
+        "command_timeout_seconds": "reload", "lease_seconds": "reload", "sweep_day": "reload",
+        "models": "restart", "draft": "reload", "review": "reload", "slots": "reload",
+        "slot_memory_mib": "reload", "drain_grace_seconds": "reload", "draft_until": "reload",
+        "agent_lanes": "reload", "canary": "reload", "review_waiver": "reload",
+        "review_round_limit": "reload", "issue_spec": "reload", "work_policy": "reload"}),
+    "adapters": MappingProxyType({
+        "timeout_seconds": "reload", "step_seconds": "reload", "found_done_gate": "reload",
+        "gate_concurrency": "reload", "gate_permit_wait_seconds": "reload", "draft_call_backstop": "reload",
+        "router_context": "restart", "router": "restart", "credit": "restart"}),
+    "review_requests": "reload", "retention": "reload", "signals": "reload", "deploy": "restart",
+    "systemd": "restart"})
+
+
+def config_changes(old: Mapping[str, Any], new: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Pure. The keys whose value differs between two validated host configurations, as dotted
+    names split by `APPLY`: (reloadable, restart-only). A key `APPLY` does not name is restart-only:
+    unknown is never reloadable."""
+    reloadable: list[str] = []
+    restart: list[str] = []
+
+    def compare(left: Mapping[str, Any], right: Mapping[str, Any], table: Mapping[str, Any],
+                prefix: str) -> None:
+        for key in sorted(left.keys() | right.keys()):
+            if left.get(key) == right.get(key):
+                continue
+            how = table.get(key, "restart")
+            if isinstance(how, Mapping):
+                compare(left.get(key) or {}, right.get(key) or {}, cast(Mapping[str, Any], how),
+                        f"{prefix}{key}.")
+            else:
+                (reloadable if how == "reload" else restart).append(prefix + key)
+    compare(old, new, APPLY, "")
+    return reloadable, restart
 #: The GitHub App modes a host uses, and the exact permissions each grants.
-PUSH_MODE, TRACKER_MODE, DEPLOY_MODE = "push", "tracker", "deploy"
+PUSH_MODE, TRACKER_MODE = "push", "tracker"
 PUSH_PERMISSIONS = {
     "contents": "write", "workflows": "write", "pull_requests": "write", "checks": "read", "statuses": "read",
 }
 TRACKER_PERMISSIONS = {"issues": "write"}
-DEPLOY_PERMISSIONS = {"contents": "read"}
 
 
 def alert_tracker(config: HostConfigSpec) -> str:
@@ -1573,19 +1815,22 @@ def alert_tracker(config: HostConfigSpec) -> str:
     return config.get("signals", {}).get("alerts", {}).get("tracker") or config["tracker"]
 
 
+def review_list(config: HostConfigSpec) -> list[str]:
+    """The review list's repository (`review_requests.repo`), or none when no list is configured."""
+    requests = config.get("review_requests")
+    return [requests["repo"]] if requests is not None else []
+
+
 def app_grants(config: HostConfigSpec) -> CredentialConfig:
     """The App credential configuration, derived once from the validated host: the push mode may
-    mint only for the routed repositories, the tracker mode only for the tracker, and the deploy
-    mode only to read the deploy source."""
+    mint only for the routed repositories and the tracker mode only for the tracker."""
     app = config["github_app"]
     modes = {PUSH_MODE: {"permissions": PUSH_PERMISSIONS,
                          "repositories": [repo.split("/")[1] for repo in config["routes"]]},
              TRACKER_MODE: {"permissions": TRACKER_PERMISSIONS,
                             "repositories": list(dict.fromkeys(
-                                repo.split("/")[1] for repo in (config["tracker"], alert_tracker(config))))}}
-    if "deploy" in config:
-        source = config["deploy"]["source"]["repository"]
-        modes[DEPLOY_MODE] = {"permissions": DEPLOY_PERMISSIONS, "repositories": [source.split("/")[1]]}
+                                repo.split("/")[1] for repo in (config["tracker"], alert_tracker(config),
+                                                                *review_list(config))))}}
     return CredentialConfig.model_validate({"region": config["region"], **app, "modes": modes})
 
 
@@ -1608,7 +1853,7 @@ class GateHost(BaseModel):
 
 
 ISSUE: TypeAdapter[Issue] = TypeAdapter(Annotated[Issue, AfterValidator(_issue)])
-DRAFTER_ANSWER: TypeAdapter[DoneClaim | Proposal] = TypeAdapter(DrafterAnswer)
+DRAFTER_ANSWER: TypeAdapter[ChangeAnswer | DoneClaim | Proposal] = TypeAdapter(DrafterAnswer)
 REJECTED_DRAFT: TypeAdapter[RejectedDraft] = TypeAdapter(RejectedDraftRecord)
 REJECTED_DRAFTS: TypeAdapter[list[RejectedDraft]] = TypeAdapter(list[RejectedDraftRecord])
 #: A history entry's count of reviewer calls that yielded no verdict, by reason code.
@@ -1627,7 +1872,6 @@ REVIEW_VERDICT: TypeAdapter[ReviewVerdict] = TypeAdapter(ReviewVerdict)
 GATE_DOCUMENT: TypeAdapter[GateVerdict | GatePassed | GateNoVerdict] = TypeAdapter(GateDocument)
 RUN_REPORT: TypeAdapter[ProbeReport | CanaryReport | CycleReport] = TypeAdapter(RunReport)
 HOST_CONFIG: TypeAdapter[HostConfigSpec] = TypeAdapter(HostConfig)
-PINNED_CONFIG: TypeAdapter[PinnedConfig] = TypeAdapter(PinnedConfig)
 SIGNALS: TypeAdapter[Signals] = TypeAdapter(Signals)
 
 

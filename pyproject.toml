@@ -12,7 +12,7 @@ license = { text = "Apache-2.0" }
 dependencies = [
     "psycopg2-binary>=2.9",
     # The host lock requires a hashable download for the exact library commit.
-    "nousergon-lib[github-app] @ https://github.com/nousergon/nousergon-lib/archive/be2b1ba33873a67d32f192e58922489ede2a4c9b.tar.gz#sha256=c142c1d9dd72e856c163bc816120f92fa675b8c146668b1c15e952dd5ea9b07f",
+    "nousergon-lib[github-app,pr-body] @ https://github.com/nousergon/nousergon-lib/archive/173fdadfafc7cd902865fbe3c1560e85671bc062.tar.gz#sha256=91a0620e30f2c7e2dea4abd3414f472a47f671d2bf7a8954f6fb57c80406f873",
     "pydantic>=2.11,<3", "markdown-it-py>=4,<5", "PyYAML>=6,<7", "packaging>=24",
 ]
 
@@ -24,7 +24,7 @@ praxis-run = "praxis.run:main"
 praxis = "praxis.host:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6", "basedpyright>=1.40,<2", "jsonschema>=4.18", "types-PyYAML>=6,<7", "uv==0.11.32"]
+dev = ["pytest>=8", "pytest-xdist>=3.6", "ruff>=0.6", "basedpyright>=1.40,<2", "jsonschema>=4.18", "types-PyYAML>=6,<7", "uv==0.11.32"]
 postgres = ["psycopg2-binary>=2.9"]
 # What a host runs beside the worker: the router, the metric client, the measure tools and the gate's uv at the
 # fleet's CI pins. CI compiles it, with every transitive pin hashed, into the release's host lock.

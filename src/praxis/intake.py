@@ -20,7 +20,7 @@ from pydantic import ValidationError
 
 from praxis import github, issue_spec
 from praxis.credit_tools import over_cap
-from praxis.ledger import RELABEL_STOPS, AdmissionReason, Ledger, reviews_text
+from praxis.ledger import ISSUE_STOPS, RELABEL_STOPS, AdmissionReason, Ledger, ReasonCode, reviews_text
 from praxis.ledger import retry_spent as retry_spent
 from praxis.models import takes
 from praxis.process import Refusal, locked, masked, quoted_reason
@@ -49,14 +49,18 @@ DEFAULT_MAX_ISSUE_SIZE = 10
 #: Counts each item no configured drafter may ever claim, by `<item> <reason> <complexity>
 #: marks=<marks>`, so the `undraftable` condition pages each with what keeps every lane from it.
 UNDRAFTABLE = "undraftable"
-#: Each stop announced this pass on its tracker issue, or still to announce, by `<item> <code>`, so the
-#: `item-stopped` condition pages each once with why (`notify_stops`).
+#: Each stop announced this pass on its tracker issue, or still to announce, by `<item> <code>`, for
+#: the intake log line (`notify_stops`). One stop pages no one: its issue carries the notice, and a
+#: run of stops with one code pages as a class (`praxis-same-reason-stops`).
 STOPPED = "stopped"
+#: Each park announced this pass on its tracker issue, label taken off, by `<item> <code>`, for the
+#: intake log line; it pages no one either.
+PARKED = "parked"
 #: Each issue this pass did not admit, by `<tracker key>#<number> <code>`, so the intake log line names it.
 REFUSED = "refused"
 #: Ready items waiting behind an item in flight over their files, each with its hold (`Ledger.hold_busy`).
 FILES_BUSY_COUNT = "files busy"
-#: Stop comments, label removals and pages that failed this pass; retried on the next.
+#: Stop comments and label removals that failed this pass; retried on the next.
 STOP_NOTICE_FAILED = "stop notice failed"
 #: What a person does next depends on whether the stop exhausted its attempts or refused its text.
 STOP_ACTION = {
@@ -65,6 +69,30 @@ STOP_ACTION = {
     "withdrawn": "Praxis stopped on this item. Edit the issue so it meets the issue contract; "
                  "Praxis takes it again on its next pass.",
 }
+#: A park waits on a person, not on the issue text, so its notice never asks for a rewrite: it names
+#: the one thing to check or fix first, then the relabel that re-arms the item (`PARK_RELABEL`). One
+#: entry for each code in `ledger.PERSON_PARKS` that is not an issue stop; a test holds them equal.
+PARK_ACTION: dict[ReasonCode, str] = {
+    "credential_refused": "The GitHub App credential helper refused the token: fix the App's grants or "
+                          "the route configuration.",
+    "adopt_stopped": "Fix the adopted pull request yourself, or close it.",
+    "adopt_conflicted": "Resolve the adopted pull request's conflict with its base.",
+    "reconcile": "Its run ended without a recorded outcome (for a lease expiry: the worker stopped "
+                 "mid-run). Check whether a pull request or branch from the run exists, and whether "
+                 "the run closed or filed an issue; finish or close what it left, so a new attempt "
+                 "does not repeat it.",
+    "claimed_done_gate_red": "A drafter claimed the work is already done, but the landing gate is red "
+                             "at the unchanged base: fix the base, or close the issue if it is done.",
+    "no_cross_family_reviewer": "No reviewer of another model family may review this item: configure "
+                                "one for its visibility.",
+    "review_unavailable": "No reviewer gave a valid verdict; nothing judged the draft and nothing was "
+                          "counted against it. Fix the reviewers named below.",
+    "merge_closed": "Its pull request was closed unmerged: read why, and close the issue if the work "
+                    "is not wanted.",
+}
+#: What every park notice ends with: the label is off, and adding it back re-arms the item.
+PARK_RELABEL = ("Praxis took off the `{ready_label}` label. Once that is done, add the label again: that "
+                "starts a new attempt with a fresh review budget.")
 #: Every base ref names an `origin` remote-tracking branch, so intake can fetch it.
 ORIGIN_REFS = "refs/remotes/origin/"
 BASE_FETCH_SECONDS = 120
@@ -106,6 +134,9 @@ class Config:
     priority_labels: tuple[str, ...]
     unpushable: tuple[str, ...] = ()
     excluded_targets: frozenset[str] = frozenset()
+    #: Routed repositories whose pull requests are only reviewed (`records.Route.review_only`): an
+    #: issue targeting one is refused, never admitted.
+    review_only_targets: frozenset[str] = frozenset()
     first_issues: frozenset[int] = frozenset()
     frozen_list: Path | None = None
     frozen_adoption_note: str = ""
@@ -126,9 +157,6 @@ class Config:
     #: Repositories besides an item's target whose code every writer can read
     #: (`issue_spec.foreign_repository`).
     readable_repos: frozenset[str] = field(default=frozenset(), kw_only=True)
-    #: Pages each new stop at once, by `<item> <code>` (`notify_stops`; `host.tick` wires the
-    #: `item-stopped` condition). None: no alert transport, so no stop is recorded as paged.
-    page: Callable[[Mapping[str, int]], object] | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.max_issue_size) is not int or self.max_issue_size < 1:
@@ -137,13 +165,14 @@ class Config:
             raise ValueError("base_refs may only name configured checkouts")
         if any(not ref.startswith(ORIGIN_REFS) or ref == ORIGIN_REFS for ref in self.base_refs.values()):
             raise ValueError("base_refs must name origin remote-tracking branches")
-        targets = set(self.checkouts) | self.excluded_targets
+        targets = set(self.checkouts) | self.excluded_targets | self.review_only_targets
         if (not REPO.fullmatch(self.tracker) or "/" not in self.tracker
                 or not REPO.fullmatch(self.tracker_key)):
             raise ValueError("intake requires a valid tracker repository and ledger key")
         if (any(not REPO.fullmatch(name) or "/" not in name for name in targets)
                 or len(targets) != len({name.rsplit("/", 1)[-1] for name in targets})
-                or self.checkouts.keys() & self.excluded_targets):
+                or len(targets) != len(self.checkouts) + len(self.excluded_targets)
+                + len(self.review_only_targets)):
             raise ValueError("intake requires unique repository names")
         paths = cast(tuple[object, ...], self.unpushable)
         if any(not isinstance(path, str) or not path.strip() for path in paths):
@@ -294,17 +323,22 @@ def validate_contract(
 def reachable(body: str, repo: str, config: Config, own: Callable[[], Collection[str]]) -> None:
     """Refuse an issue whose work its writer cannot reach from the pull request: one that names a
     repository the writer cannot read (`issue_spec.foreign_repository`: neither the target nor a
-    configured readable repository), or whose acceptance needs a result outside the pull request
-    (`issue_spec.acceptance_outside_pull_request`). `own` reads the target's
+    configured readable repository), whose acceptance needs a result outside the pull request
+    (`issue_spec.acceptance_outside_pull_request`), or whose Acceptance section has text but no line
+    a reviewer could answer (`issue_spec.acceptance_without_lines`): review would check none, and a
+    review-free item would land unchecked. `own` reads the target's
     files at its base. Both are read from the issue text by fixed rules, before any writer starts
     (2026-12-23: two items ended spec_blocked from both writers within minutes: one was told to port a
     module from another repository, one needed a reader that lives in another)."""
-    known = {*config.checkouts, *config.excluded_targets, config.tracker}
+    known = {*config.checkouts, *config.excluded_targets, *config.review_only_targets, config.tracker}
     if named := issue_spec.foreign_repository(body, target=repo, readable=config.readable_repos,
                                               repo_org=config.repo_org, known=known, own=own):
         raise ContractRefused("issue_foreign_repository", f"{named[0]}: {named[1]}")
     if line := issue_spec.acceptance_outside_pull_request(body):
         raise ContractRefused("issue_acceptance_outside_pull_request", line)
+    if issue_spec.acceptance_without_lines(body):
+        raise ContractRefused("issue_acceptance_without_lines",
+                              "write each acceptance line as a list item or paragraph under Acceptance")
 
 
 def base_ref(config: Config, repo: str) -> str:
@@ -377,6 +411,8 @@ def intake_row(
     if repo is None:
         if name in {excluded.rsplit("/", 1)[-1] for excluded in config.excluded_targets}:
             return f"Repo excluded: {name}"
+        if name in {reviewed.rsplit("/", 1)[-1] for reviewed in config.review_only_targets}:
+            return f"Repo review only: {name}"
         if name in {configured.rsplit("/", 1)[-1] for configured in config.checkouts}:
             return f"Repo checkout missing: {name}"
         return f"Repo not targetable: {name}"
@@ -669,16 +705,43 @@ def intake(
         before=now - config.stale_after, environment=environment, now=now, tracker_key=config.tracker_key,
     )
     counts[FILES_BUSY_COUNT] = ledger.hold_busy()
-    stopped, failed = notify_stops(config, ledger, transport)
+    stopped, parked, failed = notify_stops(config, ledger, transport)
     if failed:
         counts[STOP_NOTICE_FAILED] = failed
-    return {**counts, UNDRAFTABLE: undraftable, STOPPED: stopped, REFUSED: refusals}
+    return {**counts, UNDRAFTABLE: undraftable, STOPPED: stopped, PARKED: parked, REFUSED: refusals}
+
+
+def failed_reviewers(history: object) -> str:
+    """Pure. Each reviewer's reason a `review_unavailable` park recorded (`run.chain_error`), masked,
+    as a list; "" for none."""
+    entries = cast(list[object], history) if isinstance(history, list) else []
+    last = cast(dict[str, object], entries[-1]) if entries and isinstance(entries[-1], dict) else {}
+    evidence = cast(dict[str, object], last["evidence"]) if isinstance(last.get("evidence"), dict) else {}
+    failures = evidence.get("failed_reviewers")
+    reasons = cast(list[object], failures) if isinstance(failures, list) else []
+    return "\n".join("- " + quoted_reason(str(reason)).replace("\n", " ") for reason in reasons)
+
+
+def park_comment(row: Mapping[str, Any], ready_label: str) -> str:
+    """The one comment a park posts on its tracker issue (`notify_stops`): its code, its reason, for a
+    `review_unavailable` park each reviewer's reason, then the one action (`PARK_ACTION`) and the
+    relabel that re-arms it, and the marker naming the park so a retry finds it posted."""
+    reviewers = failed_reviewers(row["history"]) if row["code"] == "review_unavailable" else ""
+    return (f"Praxis parked this item for a person: `{row['code']}`.\n\n> "
+            + quoted_reason(str(row["reason"])).replace("\n", "\n> ")
+            + "\n\n" + PARK_ACTION[row["code"]]
+            + (f"\n\nThe reviewers' reasons:\n\n{reviewers}" if reviewers else "")
+            + "\n\n" + PARK_RELABEL.format(ready_label=masked(ready_label))
+            + f"\n\n<!-- praxis-stop:{row['marker']} -->")
 
 
 def stop_comment(row: Mapping[str, Any], ready_label: str) -> str:
     """The one comment a stop posts on its tracker issue (`notify_stops`): its code, its reason and,
     for a review, each failed round's whole findings (`ledger.reviews_text`), masked, then what a
-    person does next, and a marker naming the stop so a retry finds it posted."""
+    person does next, and a marker naming the stop so a retry finds it posted. A park that is not an
+    issue stop says what to fix instead (`park_comment`): the fault is not the issue's."""
+    if row["code"] not in ISSUE_STOPS:
+        return park_comment(row, ready_label)
     reason = quoted_reason(str(row["reason"]).removeprefix("withdrawn: "))
     review = reviews_text(row["history"]) if row["code"] != "issue_foreign_repository" else ""
     return (f"Praxis stopped on this item: `{row['code']}`.\n\n> " + reason.replace("\n", "\n> ")
@@ -687,26 +750,26 @@ def stop_comment(row: Mapping[str, Any], ready_label: str) -> str:
             + f"\n\n<!-- praxis-stop:{row['marker']} -->")
 
 
-def notify_stops(config: Config, ledger: Ledger, transport: github.Transport) -> tuple[dict[str, int], int]:
+def notify_stops(config: Config, ledger: Ledger,
+                 transport: github.Transport) -> tuple[dict[str, int], dict[str, int], int]:
     """Say once on each tracker issue why Praxis stopped on it (`Ledger.stops`: an intake refusal of
-    its text, or a needs_fix with no retry left), through the tracker transport, and page it at once
-    through `config.page` (the `item-stopped` condition), recording each apart (`Ledger.noticed`), so
-    each is sent once per stop and a failure of either is retried alone on the next pass. Returns each
-    stop whose comment or page was due, by `<item> <code>`, and how many sends failed."""
+    its text, a needs_fix with no retry left, or a park that waits on a person), through the tracker
+    transport, and take the ready label off a needs_fix one (`RELABEL_STOPS`) so a relabel re-arms it,
+    recording each (`Ledger.noticed`), so each is said once per stop and a failure is retried on the
+    next pass. No stop pages: the measurement pass pages a run of them (`praxis-same-reason-stops`).
+    Returns each issue stop whose comment was due and each park announced this pass, by
+    `<item> <code>`, and how many sends failed."""
     stopped: dict[str, int] = {}
-    unpaged: dict[str, dict[str, Any]] = {}
+    parked: dict[str, int] = {}
     failed = 0
     for row in ledger.stops(config.tracker_key):
         item = f"{row['repo']}#{row['issue']} {row['code']}"
-        stopped[item] = 1
-        if not row["paged"]:
-            unpaged[item] = row
-        if row["commented"]:
-            continue
+        if row["code"] in ISSUE_STOPS:
+            stopped[item] = 1
         try:
             github.comment_once(transport, config.tracker, int(row["issue"]),
                                 stop_comment(row, config.ready_label))
-        except Exception as exc:  # noqa: BLE001 - the next pass retries; the alert pages meanwhile.
+        except Exception as exc:  # noqa: BLE001 - the next pass retries.
             failed += 1
             log(f"{row['repo']}#{row['issue']}", "stop_notice", f"retry:{type(exc).__name__}",
                 "praxis-intake")
@@ -721,16 +784,9 @@ def notify_stops(config: Config, ledger: Ledger, transport: github.Transport) ->
                     "praxis-intake")
                 continue
         ledger.noticed(row["repo"], int(row["issue"]), str(row["marker"]), unlabelled=unlabelled)
-    if unpaged and config.page is not None:
-        try:
-            config.page(dict.fromkeys(unpaged, 1))
-        except Exception as exc:  # noqa: BLE001 - the next pass pages again; the comment stands.
-            failed += 1
-            log(config.tracker_key, "stop_page", f"retry:{type(exc).__name__}", "praxis-intake")
-        else:
-            for row in unpaged.values():
-                ledger.noticed(row["repo"], int(row["issue"]), str(row["marker"]), paged=True)
-    return stopped, failed
+        if row["code"] not in ISSUE_STOPS:
+            parked[item] = 1
+    return stopped, parked, failed
 
 
 def infra_retry_class(reason: str, classes: Mapping[str, re.Pattern[str]]) -> str | None:

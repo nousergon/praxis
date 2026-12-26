@@ -6,6 +6,7 @@ import base64
 import binascii
 import http.client
 import json
+import logging
 import re
 import time
 import urllib.error
@@ -19,7 +20,6 @@ from nousergon_lib.review_policy import COMPLEXITY_LABEL_PREFIX, complexity_of
 from praxis import issue_spec
 from praxis.records import (
     COMPLEXITIES,
-    REPO,
     SHA,
     Complexity,
     FiledIssue,
@@ -31,9 +31,10 @@ from praxis.records import (
 #: The public GitHub REST endpoint. A private deployment may name another one in its config.
 API = "https://api.github.com"
 #: A pull request's merge state as the ledger acts on it. `open` is still waiting; `checks_red` (a
-#: required check failed) and `unknown` are refusals, never a landing; `conflicted` was marked
+#: required check failed), `base_red` (every red required check failed outside the change:
+#: `outside_change`) and `unknown` are refusals, never a landing; `conflicted` was marked
 #: superseded, its auto-merge off, because it could not take its base.
-PullState = Literal["merged", "closed", "ejected", "checks_red", "conflicted", "open", "unknown",
+PullState = Literal["merged", "closed", "ejected", "checks_red", "base_red", "conflicted", "open", "unknown",
                     "unapproved_merge"]
 #: The comment on a pull request which conflicts with its base: Praxis turned its auto-merge off and
 #: drafts the item again; posted once, so a retried pass does not repeat it.
@@ -173,6 +174,25 @@ def label_pull(transport: Transport, repo: str, number: int, complexity: object)
         names = _label_names(transport("POST", path, {"labels": [label]}))
     if [name for name in names if name.startswith(COMPLEXITY_LABEL_PREFIX)] != [label]:
         raise GitHubError("pull request complexity label is missing or ambiguous")
+
+
+def ask_person(transport: Transport, repo: str, number: int, label: str | None) -> str:
+    """Put the operator's ask label (`github.ask_label`) on a pull request Praxis holds for a person,
+    so it appears on that person's list of asks; no label configured, nothing is called. Adding a
+    label never removes one, and nothing here ever takes it off. Never raises: a failure is logged
+    with its reason and returned, and never changes the hold. Returns "" once attached."""
+    if not label:
+        return ""
+    try:
+        names = _label_names(transport("POST", f"/repos/{repo}/issues/{number}/labels",
+                                       {"labels": [label]}))
+        reason = "" if label in names else "GitHub did not attach it"
+    except GitHubError as exc:
+        reason = f"{exc} ({exc.status})" if exc.status else str(exc)
+    if reason:
+        logging.getLogger(__name__).warning("ask_label repo=%s pull=%s outcome=failed reason=%s",
+                                            repo, number, reason)
+    return reason
 
 
 def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, title: str,
@@ -427,6 +447,13 @@ def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
 
 #: A check run conclusion GitHub accepts for a required check; any other completed conclusion is red.
 PASSING = frozenset({"success", "neutral", "skipped"})
+#: The App whose check runs are GitHub Actions jobs: a run's id is its job's id.
+ACTIONS_APP = "github-actions"
+#: The steps GitHub Actions itself runs before any of a job's own (`Set up job`: the runner and its
+#: actions; `Initialize containers`: the job's container images). A job that failed in one never ran
+#: the change's code. `startup_failure` is the conclusion of a run that never started at all.
+RUNNER_SETUP_STEPS = frozenset({"Set up job", "Initialize containers"})
+NEVER_STARTED = "startup_failure"
 
 
 class RequiredCheck(NamedTuple):
@@ -455,7 +482,7 @@ def _pages(transport: Transport, path: str, *, key: str | None = None) -> Iterab
         answer = transport("GET", f"{path}{separator}per_page=100&page={page}", None)
         rows = answer.get(key) if key is not None and _is_dict(answer) else answer
         if not _is_list(rows):
-            raise GitHubError("GitHub did not return a page of branch rules or check results")
+            raise GitHubError("GitHub did not return a page of results")
         yield from rows
         if len(rows) < 100:
             return
@@ -488,13 +515,19 @@ def required_checks(transport: Transport, *, repo: str, branch: str) -> set[Requ
     return _required([{"context": name} for name in listed], "app_id")
 
 
+def _by_context(required: Collection[RequiredCheck]) -> dict[str, set[int | None]]:
+    """Pure. Each required context with the App ids that may produce it (None: any)."""
+    by_context: dict[str, set[int | None]] = {}
+    for context, app_id in required:
+        by_context.setdefault(context, set()).add(app_id)
+    return by_context
+
+
 def red_checks(transport: Transport, *, repo: str, sha: str,
                required: Collection[RequiredCheck],
                reported: set[RequiredCheck] | None = None) -> list[str]:
     """Terminal failures on either result surface; optionally collect requirements that reported."""
-    by_context: dict[str, set[int | None]] = {}
-    for context, app_id in required:
-        by_context.setdefault(context, set()).add(app_id)
+    by_context = _by_context(required)
     red: set[str] = set()
     path = f"/repos/{repo}/commits/{sha}"
     for run in _pages(transport, f"{path}/check-runs?filter=latest", key="check_runs"):
@@ -507,8 +540,7 @@ def red_checks(transport: Transport, *, repo: str, sha: str,
         if reported is not None:
             reported.update(RequiredCheck(name, source) for source in sources
                             if source is None or source == app_id)
-        if (None in sources or app_id in sources) and run.get("status") == "completed" \
-                and run.get("conclusion") not in PASSING:
+        if _red_required(run, sources):
             red.add(name)
     seen: set[tuple[str, str]] = set()
     app_ids: dict[str, int] = {}
@@ -549,9 +581,64 @@ def red_checks(transport: Transport, *, repo: str, sha: str,
     return sorted(red)
 
 
+def _red_required(run: dict[str, Any], sources: Collection[int | None]) -> bool:
+    """Pure. Whether a check run is a terminal failure of a required check with these `sources`."""
+    app = run.get("app")
+    app_id = app.get("id") if _is_dict(app) else None
+    return ((None in sources or app_id in sources) and run.get("status") == "completed"
+            and run.get("conclusion") not in PASSING)
+
+
+def _never_ran_the_change(transport: Transport, repo: str, run: dict[str, Any]) -> bool:
+    """Whether a red check run failed before any of its own steps: it never started
+    (`NEVER_STARTED`), or it is a GitHub Actions job whose first unsuccessful step is one of
+    `RUNNER_SETUP_STEPS`. An unreadable job raises."""
+    if run.get("conclusion") == NEVER_STARTED:
+        return True
+    app = run.get("app")
+    if not _is_dict(app) or app.get("slug") != ACTIONS_APP or type(run.get("id")) is not int:
+        return False
+    job = transport("GET", f"/repos/{repo}/actions/jobs/{run['id']}", None)
+    steps = job.get("steps") if _is_dict(job) else None
+    if not _is_list(steps):
+        raise GitHubError("a check run's job steps are unreadable")
+    failed = [step for step in steps if _is_dict(step) and step.get("status") == "completed"
+              and step.get("conclusion") not in PASSING]
+    return bool(failed) and failed[0].get("name") in RUNNER_SETUP_STEPS
+
+
+def outside_change(transport: Transport, *, repo: str, head: str, base: str, red: Collection[str],
+                   required: Collection[RequiredCheck]) -> list[str]:
+    """Each of `red` (required checks red on `head`) annotated with why it failed outside the change:
+    red on `base` too (the pull request's base commit, as GitHub reports it), or failed before
+    running the change's code (`_never_ran_the_change`). Empty unless every one is outside: one red
+    check of the change's own is the change's. An unreadable read raises, so the caller counts."""
+    on_base = set(red_checks(transport, repo=repo, sha=base, required=required))
+    rest = set(red) - on_base
+    infra: set[str] = set()
+    if rest:
+        by_context = _by_context(required)
+        runs: dict[str, list[dict[str, Any]]] = {}
+        for run in _pages(transport, f"/repos/{repo}/commits/{head}/check-runs?filter=latest",
+                          key="check_runs"):
+            if not _is_dict(run) or not isinstance(run.get("name"), str):
+                raise GitHubError("a check run is unreadable")
+            if run["name"] in rest and _red_required(run, by_context.get(run["name"], set())):
+                runs.setdefault(run["name"], []).append(run)
+        # A name red only as a commit status has no run to read: it stays the change's.
+        infra = {name for name, found in runs.items()
+                 if all(_never_ran_the_change(transport, repo, run) for run in found)}
+    if rest - infra:
+        return []
+    return sorted([f"{name} (red on the base)" for name in on_base & set(red)]
+                  + [f"{name} (failed before running the change)" for name in infra])
+
+
 def open_check_state(transport: Transport, *, repo: str, sha: str,
                      pull: dict[str, Any]) -> tuple[PullState, str]:
-    """Assess an open, reviewed pull request against its actual base branch's required checks."""
+    """Assess an open, reviewed pull request against its actual base branch's required checks.
+    Red required checks that all failed outside the change (`outside_change`, against the pull
+    request's base sha) are `base_red`; when that cannot be read, they are `checks_red` as ever."""
     base = pull.get("base")
     branch = base.get("ref") if _is_dict(base) else None
     try:
@@ -560,11 +647,22 @@ def open_check_state(transport: Transport, *, repo: str, sha: str,
             required = required_checks(transport, repo=repo, branch=branch)
         if not required:
             return "unknown", f"its base branch requires no status check: {branch}"
-        if red := red_checks(transport, repo=repo, sha=sha, required=required):
-            return "checks_red", "required checks red: " + ", ".join(red)
+        red = red_checks(transport, repo=repo, sha=sha, required=required)
     except GitHubError as exc:
         return "unknown", f"required checks unreadable: {exc}"
-    return "open", ""
+    if not red:
+        return "open", ""
+    base_sha = base.get("sha") if _is_dict(base) else None
+    if isinstance(base_sha, str) and SHA.fullmatch(base_sha) and base_sha != sha:
+        try:
+            outside = outside_change(transport, repo=repo, head=sha, base=base_sha, red=red,
+                                     required=required)
+        except GitHubError:
+            outside = []
+        if outside:
+            return "base_red", (f"required checks red outside the change at base {base_sha}: "
+                                + ", ".join(outside))
+    return "checks_red", "required checks red: " + ", ".join(red)
 
 
 def _marked_issues(transport: Transport, path: str, since: str,
@@ -594,29 +692,6 @@ def _marked_issues(transport: Transport, path: str, since: str,
         if len(rows) < 100:
             return found
         page += 1
-
-
-def open_redesign_issue(transport: Transport, *, repo: str, original: int, epoch: int) -> dict[str, int]:
-    """Open one tracker issue for this review budget, reusing a receipt after an interrupted run."""
-    if not REPO.fullmatch(repo) or "/" not in repo:
-        raise ValueError("redesign requires a full tracker repository name")
-    path = f"/repos/{repo}/issues"
-    source = transport("GET", f"{path}/{original}", None)
-    if not _is_dict(source) or not isinstance(source.get("created_at"), str):
-        raise GitHubError("the original issue has no creation time")
-    marker = f"<!-- praxis-review-redesign:{original}:{epoch} -->"
-    found = _marked_issues(transport, path, source["created_at"], [marker]).get(marker, {})
-    if type(found.get("number")) is int and found["number"] > 0:
-        return {"issue": found["number"]}
-    created = transport("POST", path, {
-        "title": f"Redesign #{original} after failed review rounds",
-        "body": (f"Redesign the change for #{original}. Review its recorded findings, address the underlying "
-                 "problem, and define the regression check before another implementation round."
-                 f"\n\n{marker}"),
-    })
-    if not _is_dict(created) or type(created.get("number")) is not int or created["number"] < 1:
-        raise GitHubError("the redesign receipt carried no issue number")
-    return {"issue": created["number"]}
 
 
 #: `pull_state`'s marker for "the caller did not read the pull request": GitHub may answer null.
@@ -783,7 +858,7 @@ def update_branch(transport: Transport, *, repo: str, number: int, head: str) ->
 
 
 def update_behind(transport: Transport, *, repo: str, number: int, pull: dict[str, Any],
-                  head: str) -> bool:
+                  head: str, updated: bool = False) -> bool:
     """Update a Praxis pull request that waits `behind` its base (2026-12-22: one sat armed for
     auto-merge for hours behind a base that requires up-to-date branches, its required check red
     for a cause since fixed on the base; GitHub's auto-merge never updates a branch, and with no
@@ -795,23 +870,35 @@ def update_behind(transport: Transport, *, repo: str, number: int, pull: dict[st
     no terminal decision from the old head's checks, and the next pass reads the new head. False
     when nothing was asked, or GitHub refused and the head did not move: a real conflict reads
     `dirty` and `supersede_conflict` owns it, while a stale `behind` read also answers 422, so the
-    caller grades the head as it is."""
+    caller grades the head as it is.
+
+    A required check already red on `head` is never updated past, so the caller grades it
+    `checks_red` and the item goes back at once: on a `blocked` head always, and on a `behind` one
+    once `updated` (the head is itself GitHub's update merge, followed). Only a head never updated
+    is updated past a red check, once, since its failure may be the base's own, since fixed (the
+    2026-12-22 case). 2026-12-24: on a base that moves faster than the checks finish, each pass
+    found the head `behind` again and updated it, so a red required check waited two hours as
+    "awaiting GitHub" and was never graded."""
     source = pull.get("head")
     if (pull.get("state") != "open" or pull.get("draft") is not False
             or pull.get("mergeable_state") not in ("behind", "blocked")
             or not _is_dict(source) or source.get("sha") != head):
         return False
+    base = pull.get("base")
+    branch = base.get("ref") if _is_dict(base) else None
+    if updated and pull.get("mergeable_state") == "behind" and isinstance(branch, str) and branch \
+            and red_checks(transport, repo=repo, sha=head,
+                           required=required_checks(transport, repo=repo, branch=branch)):
+        return False
     if pull.get("mergeable_state") == "blocked":
-        base = pull.get("base")
-        branch = base.get("ref") if _is_dict(base) else None
         base_sha = base.get("sha") if _is_dict(base) else None
         if (not isinstance(branch, str) or not branch
                 or not isinstance(base_sha, str) or not SHA.fullmatch(base_sha)):
             return False
         required = required_checks(transport, repo=repo, branch=branch)
         reported: set[RequiredCheck] = set()
-        red_checks(transport, repo=repo, sha=head, required=required, reported=reported)
-        if not required - reported:
+        if red_checks(transport, repo=repo, sha=head, required=required, reported=reported) \
+                or not required - reported:
             return False
         compared = transport("GET", f"/repos/{repo}/compare/{base_sha}...{head}", None)
         behind = compared.get("behind_by") if _is_dict(compared) else None
@@ -900,6 +987,26 @@ def read_issue(transport: Transport, tracker: str, number: int) -> dict[str, Any
     if not _is_dict(issue):
         raise GitHubError("the issue was not returned")
     return issue
+
+
+def read_pull(transport: Transport, repo: str, number: int) -> dict[str, Any]:
+    """Read one pull request from GitHub."""
+    pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
+    if not _is_dict(pull):
+        raise GitHubError("the pull request was not returned")
+    return pull
+
+
+def commit_messages(transport: Transport, repo: str, number: int) -> list[str]:
+    """Every commit message of a pull request (GitHub lists at most 250), oldest first."""
+    rows = list(_pages(transport, f"/repos/{repo}/pulls/{number}/commits"))
+    return [str(cast(dict[str, Any], row.get("commit") or {}).get("message") or "")
+            for row in rows if _is_dict(row)]
+
+
+def issue_comments(transport: Transport, repo: str, number: int) -> list[dict[str, Any]]:
+    """Every comment on an issue, oldest first, as GitHub pages them."""
+    return [row for row in _pages(transport, f"/repos/{repo}/issues/{number}/comments") if _is_dict(row)]
 
 
 def issues_with_label(
@@ -1011,6 +1118,143 @@ def close_landed(transport: Transport, tracker: str, *, repo: str, pull: int, it
     if not closed:
         log(f"{repo}#{pull}", "tracker_close", f"retry:{error}", "praxis-tracker")
     return closed
+
+
+#: A tracker answer that the issue is not there: deleted (410), or gone from the tracker (404).
+ISSUE_GONE = (404, 410)
+#: The head-branch prefix of every pull request Praxis opens (`adapters.GitAdapters`).
+BRANCH_PREFIX = "praxis/"
+#: The title of every pull request Praxis opens leads with this, then the item (`draft_title`).
+DRAFT_TITLE = "Implement "
+
+
+def item_ref(tracker: str, issue: int) -> str:
+    """Pure. How a draft names its tracker item, `<tracker name>-I<issue>`, in its title and trailer."""
+    return f"{tracker.split('/')[-1]}-I{issue}"
+
+
+def issue_references(tracker: str, text: str) -> set[int]:
+    """Pure. The issues of `tracker` that `text` names: a link to one (`<tracker>/issues/N`),
+    `<tracker>#N`, the tracker's own `<name>-IN` form (`item_ref`), or a bare `#N`. Another
+    repository's issue is not the tracker's, so it is not named."""
+    name = re.escape(tracker.split("/")[-1])
+    whole = re.escape(tracker)
+    pattern = rf"(?:{whole}/issues/|{whole}#|(?<![\w/.-]){name}-I|(?<![\w/])#)([1-9][0-9]*)\b"
+    return {int(number) for number in re.findall(pattern, text)}
+
+
+def draft_title(tracker: str, issue: int) -> str:
+    """Pure. The title of the pull request Praxis opens for tracker item `issue`."""
+    return DRAFT_TITLE + item_ref(tracker, issue)
+
+
+def _last_comment(transport: Transport, path: str, count: object) -> str:
+    """The body of the issue's last comment, from its last page of `count` comments, or ""."""
+    if type(count) is not int or count < 1:
+        return ""
+    page = (count - 1) // COMMENT_PAGE + 1
+    listed = transport("GET", f"{path}/comments?per_page={COMMENT_PAGE}&page={page}", None)
+    if not _is_list(listed):
+        raise GitHubError("the comment listing was not returned")
+    last = listed[-1] if listed else None
+    return str(last.get("body") or "") if _is_dict(last) else ""
+
+
+def tracker_closed(transport: Transport, tracker: str, *, item_tracker: str, issue: int) -> str | None:
+    """Why a pending pull request's tracker issue no longer stands, or None while it is open: it is
+    closed (or gone, `ISSUE_GONE`), named with the replacement issues its last comment names, so its
+    row stops holding its files (system-ops#464: an open draft of a replaced issue held the
+    replacement itself for hours). An item of another tracker is never judged (None). A read that
+    fails is logged and answers None: the pull request's own state stands and the next pass reads
+    again."""
+    from nousergon_lib.agent_heartbeat import log
+
+    number = _tracker_issue(tracker, item_tracker, issue)
+    if number is None:
+        return None
+    path = f"/repos/{tracker}/issues/{number}"
+    try:
+        read = read_issue(transport, tracker, number)
+        if read.get("state") != "closed":
+            return None
+        last = _last_comment(transport, path, read.get("comments"))
+        named = sorted(issue_references(tracker, last) - {number})
+    except Exception as exc:  # noqa: BLE001 - an unread issue leaves the pull request's own state.
+        if isinstance(exc, GitHubError) and exc.status in ISSUE_GONE:
+            return f"tracker issue {tracker}#{number} is gone (HTTP {exc.status})"
+        log(f"{tracker}#{number}", "tracker_closed_read", f"retry:{type(exc).__name__}", "praxis-tracker")
+        return None
+    replaced = f"; replaced by {', '.join(f'{tracker}#{n}' for n in named)}" if named else ""
+    return f"tracker issue {tracker}#{number} is closed{replaced}"
+
+
+def unarmed_open(transport: Transport, *, repo: str, number: int) -> bool:
+    """Whether GitHub reports pull request `number` open, unmerged, with auto-merge off and not in
+    its branch's merge queue, by anyone, a person's arming above all: the GitHub half of whether a
+    held pull request's row may be withdrawn `tracker_closed` (one Praxis hands is never withdrawn,
+    `policy.hands_merge`); an armed or queued one will still land, so its landing must still be
+    settled and recorded. A read that fails, or an answer that does
+    not say, is logged and answers False: the row keeps waiting and the next pass reads again."""
+    from nousergon_lib.agent_heartbeat import log
+
+    try:
+        read = transport("GET", f"/repos/{repo}/pulls/{number}", None)
+        if (not _is_dict(read) or read.get("state") != "open" or read.get("merged") is not False
+                or read.get("merged_at") or "auto_merge" not in read or read["auto_merge"] is not None):
+            return False
+        return _merge_queue_entry(transport, repo, number)[0] != "queued"
+    except Exception as exc:  # noqa: BLE001 - an unread pull request is never withdrawn.
+        log(f"{repo}#{number}", "unarmed_open_read", f"retry:{type(exc).__name__}", "praxis-tracker")
+        return False
+
+
+def notify_withdrawn(transport: Transport, *, repo: str, pull: int, reason: str) -> bool:
+    """Comment once on the open pull request of a row withdrawn because its tracker issue closed
+    (`tracker_closed`): what was closed, and that a person decides whether to close the pull request.
+    Praxis never closes it, since no merged pull request supersedes it. False, with one log line,
+    leaves the comment due for the next pass; the row stays withdrawn whatever this answers."""
+    from nousergon_lib.agent_heartbeat import log
+
+    body = (f"Praxis withdrew this pull request's item: {reason}. It no longer holds the item's files. "
+            "A person decides whether to close this pull request.")
+    try:
+        comment_once(transport, repo, pull, body)
+    except Exception as exc:  # noqa: BLE001 - a failed comment is retried; it never moves the row.
+        log(f"{repo}#{pull}", "withdrawn_notice", f"retry:{type(exc).__name__}", "praxis-tracker")
+        return False
+    return True
+
+
+def close_earlier_drafts(transport: Transport, *, repo: str, pull: int, item_tracker: str,
+                         issue: int) -> bool:
+    """Close every other open pull request in `repo` that Praxis opened for the same tracker item
+    (head branch under `BRANCH_PREFIX`, title `draft_title`) once pull request `pull` merged, each
+    with one comment naming the merged one: an item drafted more than once left its earlier drafts
+    open. False, with one log line, leaves the cleanup due for the next pass; the landing stands
+    whatever this answers."""
+    from nousergon_lib.agent_heartbeat import log
+
+    title = draft_title(item_tracker, issue)
+    body = (f"Closed by Praxis: https://github.com/{repo}/pull/{pull} merged for "
+            f"{item_ref(item_tracker, issue)}.")
+    try:
+        # Every page is listed before anything is closed: a close shifts later pages, which would
+        # skip a draft read page by page.
+        drafts: list[int] = []
+        for row in list(_pages(transport, f"/repos/{repo}/pulls?state=open")):
+            head = row.get("head") if _is_dict(row) else None
+            number = row.get("number") if _is_dict(row) else None
+            ref = head.get("ref") if _is_dict(head) else None
+            if (_is_dict(row) and type(number) is int and number != pull and row.get("title") == title
+                    and isinstance(ref, str) and ref.startswith(BRANCH_PREFIX)):
+                drafts.append(number)
+        for number in drafts:
+            comment_once(transport, repo, number, body)
+            transport("PATCH", f"/repos/{repo}/pulls/{number}", {"state": "closed"})
+    except Exception as exc:  # noqa: BLE001 - a failed close is retried; it never moves the row.
+        log(f"{repo}#{pull}", "earlier_drafts_close", f"retry:{type(exc).__name__}", "praxis-tracker")
+        return False
+    return True
 
 
 def file_issues(transport: Transport, tracker: str, number: int,

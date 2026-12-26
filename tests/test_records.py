@@ -116,6 +116,18 @@ def test_the_wire_schema_is_the_shape_and_the_record_keeps_every_value_constrain
             ReviewVerdict.model_validate_json(json.dumps(bad), context={"head": HEAD})
 
 
+def test_a_review_whose_context_counts_no_acceptance_line_checks_no_answer() -> None:
+    """Review of strategy#62: a release review validates with no acceptance count, and a pass that
+    volunteered an unmet answer was refused unmet_acceptance instead of checking none."""
+    from praxis.records import ReviewVerdict
+    volunteered: dict[str, Any] = {"head": HEAD, "verdict": "pass", "reason": "r", "findings": [],
+                                   "acceptance": [{"line": 1, "met": False, "evidence": "e"}]}
+    for context in ({"head": HEAD}, {"head": HEAD, "acceptance": 0}):
+        ReviewVerdict.model_validate(volunteered, context=context)
+    with pytest.raises(ValidationError, match="unmet"):
+        ReviewVerdict.model_validate(volunteered, context={"head": HEAD, "acceptance": 1})
+
+
 def test_a_valid_item_and_policy_pass() -> None:
     item(adopt={"pull": 1, "branch": "work/x", "head": HEAD, "author_family": "one"}).validate()
     policy = {"lanes": [{"lane": "a", "draft": ["low"], "visibility": ["public"]}],
@@ -200,20 +212,22 @@ VALID: dict[str, dict[str, Any]] = {
     "review_verdict.schema.json": {
         "head": HEAD, "verdict": "findings", "reason": "r",
         "findings": [{"ruleId": "one_home", "message": "m", "trigger": "t", "wrong_result": "w",
-                      "reproduce": "tests/test_a.py::test_b[x y]",
-                      "locations": [{"path": "docs/a b.md", "startLine": 2, "endLine": 3}]}]},
+                      "reproduce": "tests/test_a.py::test_b[x y]", "test": "test_b_is_one_home",
+                      "locations": [{"path": "docs/a b.md", "startLine": 2, "endLine": 3}]}],
+        "acceptance": [{"line": 1, "met": True, "evidence": "docs/a b.md:2"}]},
     "run_report.schema.json": {
         "kind": "canary", "canary": "landed", "ok": True,
         "probe": {"kind": "probe", "model": "m", "family": "f", "route": "resolved", "stop": "allowed",
                   "sent": True, "ok": True}},
     "gate_document.schema.json": {
         "outcome": "red", "failed_step": "lint", "failing": ["t"], "detail": "d",
-        "locations": [{"path": "src/a.py", "startLine": 1, "endLine": 1}], "properties": {"k": "v"}},
+        "locations": [{"path": "src/a.py", "startLine": 1, "endLine": 1}], "properties": {"k": "v"},
+        "phases": {"install_s": 1.5, "ruff_s": 0.2, "basedpyright_s": 3.0, "pytest_s": 4.25}},
 }
 #: The other members of a tagged union whose VALID record is one member: each is mutated too.
 MEMBERS: dict[str, list[dict[str, Any]]] = {
     "gate_document.schema.json": [
-        {"outcome": "green", "steps": ["lint", "suite"], "properties": {"k": "v"}},
+        {"outcome": "green", "steps": ["lint", "suite"], "checks": ["ruff check"], "properties": {"k": "v"}},
         {"outcome": "could_not_run", "could_not_run": "suite", "reason": "image build failed"}],
 }
 #: Values every field is set to in turn: blanks under each regex dialect's idea of whitespace,
@@ -295,7 +309,9 @@ def _disagreements(name: str, valid: dict[str, Any] | None = None) -> list[str]:
     for path, value in _mutations(valid):
         record = _set(valid, path, value)
         runtime, refused = _runtime_errors(name, record), _schema_refuses(name, record)
-        if (SCHEMAS[name].answer and path in (("findings", 0, "ruleId"), ("findings", 0, "reproduce"))
+        if (SCHEMAS[name].answer and path in (
+                ("findings", 0, "ruleId"), ("findings", 0, "reproduce"), ("findings", 0, "test"),
+                ("acceptance",))
                 and value is _DELETE):
             # The wire uses nullable required fields; the runtime also accepts them omitted.
             assert refused and not runtime
@@ -390,3 +406,29 @@ def test_no_published_pattern_ends_a_value_with_dollar(name: str) -> None:
     ECMA-262's does not, so a published pattern ends a value at `records.END` instead."""
     text = files("praxis").joinpath(name).read_text()
     assert all("$" not in pattern for pattern in re.findall(r'"pattern": "((?:[^"\\]|\\.)*)"', text))
+
+
+def test_every_host_config_key_is_classified() -> None:
+    """A key a running worker would read differently after a reload than at its start must say so:
+    every key of the host configuration, and of each section `APPLY` classifies key by key, is
+    either reloadable or restart-only, so a new key fails here until it chooses."""
+    from typing import get_type_hints
+
+    from praxis.records import APPLY, HostConfigSpec
+
+    hints = get_type_hints(HostConfigSpec)
+    assert set(APPLY) == set(hints)
+    for key, how in APPLY.items():
+        if isinstance(how, str):
+            assert how in {"reload", "restart"}, key
+        else:
+            assert set(how) == set(get_type_hints(hints[key])), key
+            assert set(how.values()) <= {"reload", "restart"}, key
+
+
+def test_a_change_to_a_key_no_class_names_is_restart_only() -> None:
+    """Unknown is never reloadable: a key outside `APPLY` is a restart."""
+    from praxis.records import config_changes
+
+    assert config_changes({"runner": {"slots": {"m": 1}}, "x": 1},
+                          {"runner": {"slots": {"m": 2}}, "x": 2}) == (["runner.slots"], ["x"])

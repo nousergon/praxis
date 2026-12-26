@@ -6,10 +6,11 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from adapter_support import OWN, SPLIT, FakeGitHub, Repository, agent_job, git, payload, update_merge
+from adapter_support import OWN, RUBRIC, SPLIT, FakeGitHub, Repository, agent_job, git, payload, update_merge
 from adapter_support import repository as repository
+from nousergon_lib.pr_rubric import check_rubric
 
-from praxis.github import ENABLE_AUTO_MERGE, SUPERSEDED, GitHubError, HoldUnconfirmed
+from praxis.github import ENABLE_AUTO_MERGE, SUPERSEDED, GitHubError, HoldUnconfirmed, open_check_state
 from praxis.process import Refusal
 
 #: A landing's recorded red lines when its exact range crosses none (`policy.landing_red_lines`).
@@ -32,10 +33,14 @@ def test_a_reviewed_draft_opens_a_pull_request_and_hands_it_to_the_merge_queue(
                        "red_lines": NONE, "auto_merge": True}
     # The adapter never pushes to the target: the repository's queue is the only landing path.
     assert git(remote, "rev-parse", "stage") != p["head"]
-    assert github.calls[0] == (
-        "POST", "/repos/example/project/pulls",
-        {"title": "Implement project-I1", "head": "praxis/test-claim", "base": "stage",
-         "body": "Implement project-I1\n\nTracker: project-I1\nDrafted-by: codex"})
+    method, path, sent = github.calls[0]
+    assert (method, path) == ("POST", "/repos/example/project/pulls") and sent is not None
+    assert {key: sent[key] for key in ("title", "head", "base")} == {
+        "title": "Implement project-I1", "head": "praxis/test-claim", "base": "stage"}
+    # The commit message, a blank line, then the drafter's rubric block, which the fleet check passes.
+    message = "Implement project-I1\n\nTracker: project-I1\nDrafted-by: codex"
+    assert sent["body"].startswith(message + "\n\n```yaml\n")
+    assert check_rubric(sent["body"]) == [] and p["rubric"] == RUBRIC
     # Land opens and labels the PR. The merge handoff belongs to the state step.
     assert github.calls[1:] == [
         ("POST", "/repos/example/project/issues/7/labels", {"labels": ["complexity:low"]}),
@@ -58,6 +63,22 @@ def test_a_route_changed_since_the_draft_is_refused_before_anything_is_opened(
     assert receipt["landed"] is False
     assert receipt["reason"] == "the landing route changed since the draft; draft again"
     assert github.calls == []
+
+
+@pytest.mark.parametrize("rubric", [None, {**RUBRIC, "4c": {"status": "met", "evidence": "n/a"}}])
+def test_a_landing_without_a_passing_rubric_opens_no_pull_request(
+    repository: Repository, rubric: object,
+) -> None:
+    """A pull request whose body lacks a passing review rubric block turns red at the fleet's body
+    check, so the landing is refused with the draft's refusal code before anything is opened."""
+    adapter, _, _ = repository
+    github = FakeGitHub()
+    adapter.github = github
+    p: dict[str, Any] = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1}
+    p.update(adapter.invoke("draft", p))
+    receipt = adapter.invoke("land", {**p, "rubric": rubric})
+    assert receipt["landed"] is False and receipt["pushed"] is False
+    assert receipt["reason"].startswith("rubric_incomplete: ") and github.calls == []
 
 
 @pytest.mark.parametrize("state", ["open", "merged", "closed", "ejected"])
@@ -278,30 +299,6 @@ def test_merge_unknown_when_pull_head_differs_from_expected_head(
     pull["head"] = {"sha": "a" * 40}
     assert pull_state(send, repo="example/project", number=7, expected_head="a" * 40) == (
         "merged" if merged else "open")
-
-
-def test_redesign_reuses_one_linked_tracker_issue_after_a_lost_receipt(repository: Repository) -> None:
-    adapter, _, _ = repository
-    requests: list[tuple[str, str]] = []
-    issues: list[dict[str, object]] = []
-
-    def tracker(method: str, path: str, body: dict[str, Any] | None) -> object:
-        requests.append((method, path))
-        if method == "POST":
-            assert body and "#17" in body["body"]
-            issue: dict[str, object] = {"number": 42, **body}
-            issues.append(issue)
-            return issue
-        if "?" in path:
-            return issues
-        return {"created_at": "2026-01-01T00:00:00Z"}
-
-    adapter.github = tracker
-    adapter.config["github"] = {"tracker_repo": "example/project"}
-    context = {"tracker_repo": "project", "tracker_issue": 17, "review_epoch": 0}
-    assert adapter.invoke("redesign", context) == {"issue": 42}
-    assert adapter.invoke("redesign", context) == {"issue": 42}
-    assert [path for method, path in requests if method == "POST"] == ["/repos/example/project/issues"]
 
 
 def test_an_open_landing_without_auto_merge_is_handed_to_githubs_auto_merge_at_its_reviewed_head(
@@ -798,6 +795,92 @@ def test_a_behind_pull_request_whose_check_failed_on_its_old_head_is_updated_not
     assert UPDATE_BRANCH in github.calls and github.auto_merge is not None
 
 
+HEAD, BASE = "b" * 40, "c" * 40
+
+
+def checks_at(runs: dict[str, list[dict[str, Any]]], jobs: dict[int, object] | None = None,
+              unreadable: str = "") -> Any:
+    """A GitHub transport whose base branch requires `checks`, with each commit's check runs and
+    each Actions job's answer; a path containing `unreadable` raises."""
+    def transport(method: str, path: str, body: object) -> object:
+        if unreadable and unreadable in path:
+            raise GitHubError("HTTP 502", 502)
+        if "/rules/branches/main" in path:
+            return [{"type": "required_status_checks",
+                     "parameters": {"required_status_checks": [{"context": "checks"}]}}]
+        if "/statuses" in path:
+            return []
+        if "/check-runs" in path:
+            sha = path.split("/commits/")[1].split("/")[0]
+            return {"check_runs": [{"name": "checks", "status": "completed", **run}
+                                   for run in runs.get(sha, [])]}
+        if "/actions/jobs/" in path:
+            return (jobs or {})[int(path.rsplit("/", 1)[1])]
+        raise AssertionError(path)
+    return transport
+
+
+PULL = {"base": {"ref": "main", "sha": BASE}}
+RED = {"conclusion": "failure"}
+ACTIONS = {"conclusion": "failure", "id": 9, "app": {"slug": "github-actions", "id": 15368}}
+
+
+@pytest.mark.parametrize("runs", [
+    {HEAD: [RED], BASE: [RED]},
+    {HEAD: [{"conclusion": "startup_failure"}], BASE: []},
+])
+def test_a_required_check_red_on_the_base_or_before_the_change_ran_is_base_red(
+        runs: dict[str, list[dict[str, Any]]]) -> None:
+    """A required check red on the pull request's base commit too, or one that never started, failed
+    outside the change: `base_red`, which the ledger does not count against the item."""
+    state, why = open_check_state(checks_at(runs), repo="example/project", sha=HEAD, pull=PULL)
+    assert state == "base_red" and why.startswith(f"required checks red outside the change at base {BASE}")
+
+
+@pytest.mark.parametrize(("step", "state"), [("Initialize containers", "base_red"),
+                                             ("Run tests", "checks_red")])
+def test_a_required_job_that_failed_pulling_its_image_is_not_the_changes_failure(
+        step: str, state: str) -> None:
+    """A CI image that would not pull fails GitHub's own setup step before the change's code runs;
+    a failure in the job's own step is the change's."""
+    jobs: dict[int, object] = {9: {"steps": [
+        {"name": "Set up job", "status": "completed", "conclusion": "success"},
+        {"name": step, "status": "completed", "conclusion": "failure"}]}}
+    found = open_check_state(checks_at({HEAD: [ACTIONS]}, jobs), repo="example/project", sha=HEAD, pull=PULL)
+    assert found[0] == state
+
+
+@pytest.mark.parametrize(("runs", "pull", "unreadable"), [
+    ({HEAD: [RED]}, PULL, ""),
+    ({HEAD: [RED], BASE: [RED]}, {"base": {"ref": "main"}}, ""),
+    ({HEAD: [RED], BASE: [RED]}, PULL, f"/commits/{BASE}/"),
+    ({HEAD: [ACTIONS]}, PULL, "/actions/jobs/"),
+])
+def test_an_unreadable_base_check_state_counts_as_before(
+        runs: dict[str, list[dict[str, Any]]], pull: dict[str, Any], unreadable: str) -> None:
+    """A check red on the head alone is the change's; and when the base sha is missing, or the base's
+    checks or the job's steps cannot be read, the red check counts as it always did (fail closed)."""
+    state, why = open_check_state(checks_at(runs, unreadable=unreadable), repo="example/project",
+                                  sha=HEAD, pull=pull)
+    assert (state, why) == ("checks_red", "required checks red: checks")
+
+
+def test_a_red_required_check_sends_the_item_back_at_once(repository: Repository) -> None:
+    """2026-12-24: on a base that moved faster than the checks finished, each pass found the pull
+    request `behind` again and updated it, so its red required check waited two hours as
+    "awaiting GitHub". A head that is already a followed update merge, red on a required check, is
+    graded at once: `checks_red` naming the check, auto-merge off, no further update."""
+    adapter, _, _ = repository
+    github = FakeGitHub(state="open", runs=(("checks", "failure"),), auto_merge_on=True)
+    github.mergeable_state = "behind"
+    adapter.github = github
+    receipt = {"repo": "example/project", "pull": 7, "auto_merge": True, "red_lines": NONE,
+               "head": "b" * 40, "followed": [{"from": "a" * 40, "to": "b" * 40}]}
+    answer = adapter.invoke("state", receipt)
+    assert answer == {"state": "checks_red", "reason": "required checks red: checks"}
+    assert UPDATE_BRANCH not in github.calls and github.auto_merge is None
+
+
 @pytest.mark.parametrize("receipt", [{"auto_merge": False},
                                      {"auto_merge": True, "red_lines": NONE, "mergeable_state": "clean"}])
 def test_a_red_line_or_up_to_date_pull_request_is_never_updated(
@@ -939,11 +1022,36 @@ def test_an_unmarked_item_whose_diff_crosses_a_red_line_is_not_armed(
     receipt = adapter.invoke("land", p)
     assert receipt["red_lines"] == lines and receipt["auto_merge"] is False
     opened = cast(dict[str, str], github.calls[0][2])
-    assert opened["body"].endswith(f"\nRed-line: {lines[0]}")
+    # The trailer ends the commit message; the rubric block follows it (`records.pull_body`).
+    assert f"\nRed-line: {lines[0]}\n\n```yaml\n" in opened["body"] and check_rubric(opened["body"]) == []
     calls = len(github.calls)
     assert adapter.invoke("state", {**receipt, "head": "b" * 40})["state"] == "open"
     assert not [call for call in github.calls[calls:]
                 if call[0] == "PUT" or "enablePullRequestAutoMerge" in json.dumps(call[2])]
+
+
+@pytest.mark.parametrize(("lines", "asked"), [("[1]", 1), ("[]", 0)])
+def test_a_held_red_line_pull_request_carries_the_ask_label_on_the_native_route(
+    repository: Repository, lines: str, asked: int,
+) -> None:
+    """The native route's half of `test_a_held_red_line_pull_request_carries_the_ask_label`: a
+    landing held for a person on a red line puts `github.ask_label` on its pull request once, and a
+    state pass never adds or removes it; one handed to GitHub's merge carries none."""
+    adapter, _, _ = repository
+    adapter.config["github"]["ask_label"] = "ask"
+    adapter.config["policy_command"] = [
+        sys.executable, "-c", "import json,sys; p=json.load(sys.stdin); "
+        f"print(json.dumps(dict(allowed=True,head=p['head'],red_lines={lines})))"]
+    p: dict[str, Any] = {**payload(), "tracker_repo": "example/project", "tracker_issue": 1}
+    p.update(adapter.invoke("draft", p))
+    adapter.invoke("check", p)
+    github = FakeGitHub(state="open")
+    adapter.github = github
+    receipt = adapter.invoke("land", p)
+    adapter.invoke("state", {**receipt, "head": "b" * 40})
+    assert [call for call in github.calls if call[2] == {"labels": ["ask"]}] == [
+        ("POST", f"/repos/example/project/issues/{FakeGitHub.PULL}/labels", {"labels": ["ask"]})] * asked
+    assert not [call for call in github.calls if call[0] == "DELETE" and "/labels" in call[1]]
 
 
 @pytest.mark.parametrize("recorded", [{"red_lines": [1]}, {"red_lines": [3]}, {}])

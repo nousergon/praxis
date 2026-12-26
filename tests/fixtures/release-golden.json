@@ -16,10 +16,69 @@
         "base": "<base>",
         "branch": "praxis/<claim>",
         "family": "openai",
+        "gated_checks": [],
         "gated_tests": [],
         "head": "<head>",
         "seconds": "<duration>",
-        "target": "stage"
+        "target": "stage",
+        "rubric": {
+          "1a": {
+            "status": "met",
+            "evidence": "tests/test_example.py checks line 1a"
+          },
+          "1b": {
+            "status": "met",
+            "evidence": "tests/test_example.py checks line 1b"
+          },
+          "1c": {
+            "status": "met",
+            "evidence": "tests/test_example.py checks line 1c"
+          },
+          "1d": {
+            "status": "met",
+            "evidence": "tests/test_example.py checks line 1d"
+          },
+          "1e": {
+            "status": "met",
+            "evidence": "tests/test_example.py checks line 1e"
+          },
+          "2a": {
+            "status": "met",
+            "evidence": "tests/test_example.py checks line 2a"
+          },
+          "2b": {
+            "status": "met",
+            "evidence": "tests/test_example.py checks line 2b"
+          },
+          "2c": {
+            "status": "met",
+            "evidence": "tests/test_example.py checks line 2c"
+          },
+          "2d": {
+            "status": "met",
+            "evidence": "tests/test_example.py checks line 2d"
+          },
+          "3a": {
+            "status": "met",
+            "evidence": "tests/test_example.py checks line 3a"
+          },
+          "3b": {
+            "status": "met",
+            "evidence": "tests/test_example.py checks line 3b"
+          },
+          "4a": {
+            "status": "met",
+            "evidence": "tests/test_example.py checks line 4a"
+          },
+          "4b": {
+            "status": "met",
+            "evidence": "tests/test_example.py checks line 4b"
+          },
+          "4c": {
+            "status": "met",
+            "evidence": "tests/test_example.py checks line 4c"
+          }
+        }
       },
       "reason": "",
       "run": "<claim>",
@@ -28,6 +87,13 @@
     {
       "at": "<time>",
       "evidence": {
+        "acceptance": [
+          {
+            "evidence": "example.txt:1 reads after",
+            "line": 1,
+            "met": true
+          }
+        ],
         "dropped": {},
         "failed_reviewers": [],
         "family": "anthropic",
@@ -81,11 +147,13 @@
   ],
   "receipt": {
     "answered": "<time>",
+    "answered_wake": 0,
     "auto_merge": true,
     "head": "<head>",
     "inspected": "<time>",
     "pending_merge": true,
     "pull": 7,
+    "read_wake": 0,
     "red_lines": [],
     "repo": "example/project",
     "target": "stage",

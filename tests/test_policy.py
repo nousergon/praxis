@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from adapter_support import update_merge
+from adapter_support import RUBRIC, update_merge
+from nousergon_lib.pr_rubric import check_rubric
 
 from praxis import policy
 from praxis.github import SUPERSEDED, GitHubError, HoldUnconfirmed
@@ -125,6 +126,9 @@ class FakeGitHub:
         self.dequeues, self.dequeue_refused = 0, False
         #: Whether the merge queue lands the pull request while the dequeue is being asked.
         self.merges_on_dequeue = False
+        #: Ask-label requests received, and whether GitHub refuses them.
+        self.asked: list[object] = []
+        self.label_refused = False
 
     def __call__(self, method: str, path: str, body: object) -> Any:
         if method == "PUT" and path == f"/repos/{REPO}/pulls/7/update-branch":
@@ -145,8 +149,12 @@ class FakeGitHub:
             self.body = str(cast(dict[str, object], body)["body"])
             return {"number": 7, "html_url": "https://x/7"}
         if method == "POST" and path == f"/repos/{REPO}/issues/7/labels":
-            assert body == {"labels": ["complexity:low"]}
-            return [{"name": "complexity:low"}]
+            if body == {"labels": ["complexity:low"]}:
+                return [{"name": "complexity:low"}]
+            self.asked.append(body)
+            if self.label_refused:
+                raise GitHubError("label refused", 403)
+            return [{"name": "complexity:low"}, *({"name": n} for n in cast(Any, body)["labels"])]
         if path == f"/repos/{REPO}/pulls/7":
             return {"number": 7, "node_id": "N", "state": "closed" if self.merged else "open",
                     "merged": self.merged, "head": {"sha": self.head},
@@ -195,7 +203,7 @@ def queued(actor: str | None) -> dict[str, object]:
 
 def payload(base: str, head: str, marks: list[str] | None = None) -> dict[str, Any]:
     return {"repo": REPO, "base": base, "head": head, "target": "main", "branch": "praxis/c",
-            "specification": {"marks": marks or [], "complexity": "low"}}
+            "specification": {"marks": marks or [], "complexity": "low"}, "rubric": RUBRIC}
 
 
 @pytest.mark.parametrize(("message", "marks"), [("plain", []), ("declared\n\nRed-line: 1", []),
@@ -217,6 +225,7 @@ def test_a_red_line_pull_request_is_never_handed_to_github_on_any_route(
     assert receipt["red_lines"] == lines and receipt["auto_merge"] is not red and gh.armed is not red
     assert (f"Red-line: {lines[0]}" in gh.body) if red else "Red-line" not in gh.body
     assert gh.arm_calls == (0 if red else 1)
+    assert gh.body.startswith("Tracker: t") and check_rubric(gh.body) == []
     item = {**payload(base, head, marks), **receipt}
     assert policy.state(gh, item, root=root, own=OWN) == {"state": "open"}
     assert gh.armed is not red
@@ -225,6 +234,73 @@ def test_a_red_line_pull_request_is_never_handed_to_github_on_any_route(
         "state": "ejected", "reason": (
             "pull request no longer matches the recorded head" if red else
             "the head moved by a commit that is not GitHub's update merge of its base")}
+
+
+@pytest.mark.parametrize(("receipt", "handed"), [
+    ({"auto_merge": True, "red_lines": []}, True),
+    ({"auto_merge": True, "red_lines": [1]}, False),
+    ({"auto_merge": True, "red_lines": [3]}, False),
+    ({"auto_merge": True, "red_lines": [1, 2]}, False),
+    ({"auto_merge": False, "red_lines": []}, False),
+    ({"auto_merge": None, "red_lines": []}, False),
+    ({"auto_merge": True}, False),
+    ({"auto_merge": True, "red_lines": None}, False),
+    ({"red_lines": []}, False),
+    ({"auto_merge": True, "red_lines": "1"}, False),
+    ({"auto_merge": True, "reviewed_red_line": True}, False),
+    ({}, False),
+])
+def test_the_queue_route_and_the_native_route_agree_on_a_handed_merge(
+        setup: tuple[Path, Path, str], receipt: dict[str, object], handed: bool) -> None:
+    """The queue state step reads a receipt handed to GitHub's merge through `policy.hands_merge`,
+    the rule `landing_step` and the native state step use, instead of re-deriving it: the same
+    receipt gives the same answer through both. A handed one is kept armed and waiting; any other
+    is held as on the native route (`landing_red_lines` names a red line, or the receipt records
+    none, as a recovered or older landing), so the two rule copies cannot drift apart."""
+    _, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    item = {**payload(base, head), "pull": 7, **receipt}
+    assert policy.hands_merge(item) is handed
+    gh = FakeGitHub(head)
+    gh.armed = True
+    assert policy.state(gh, item, root=root, own=OWN) == {"state": "open"}
+    # Praxis's own auto-merge survives exactly when the shared rule hands the pull request.
+    assert gh.armed is handed
+    if not handed:
+        assert gh.arm_calls == 0
+
+
+@pytest.mark.parametrize(("marks", "label"), [(["red_line"], "ask"), ([], "ask"), (["red_line"], None)])
+def test_a_held_red_line_pull_request_carries_the_ask_label(
+        setup: tuple[Path, Path, str], marks: list[str], label: str | None) -> None:
+    """A pull request Praxis holds for a person because its change is on a red line is labelled
+    with the operator's ask label once, so it is on the person's list of asks; one handed to
+    GitHub's merge is not, no label configured puts none on, and no state pass adds or removes it."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    receipt = policy.land(local_policy(redline), gh, payload(base, head, marks), root=root,
+                          message="Implement x\n\nTracker: t", own=OWN, ask_label=label)
+    assert gh.asked == ([{"labels": [label]}] if marks and label else [])
+    item = {**payload(base, head, marks), **receipt}
+    assert policy.state(gh, item, root=root, own=OWN) == {"state": "open"}
+    assert len(gh.asked) == (1 if marks and label else 0)
+
+
+def test_a_label_failure_never_changes_the_hold(
+        setup: tuple[Path, Path, str], caplog: pytest.LogCaptureFixture) -> None:
+    """GitHub refusing the ask label is logged with its reason; the pull request is still held:
+    opened with its trailer, never armed, recorded `auto_merge: false`."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    gh.label_refused = True
+    with caplog.at_level("WARNING", logger="praxis.github"):
+        receipt = policy.land(local_policy(redline), gh, payload(base, head, ["red_line"]), root=root,
+                              message="Implement x\n\nTracker: t", own=OWN, ask_label="ask")
+    assert receipt["red_lines"] == [3] and receipt["auto_merge"] is False and not gh.armed
+    assert gh.arm_calls == 0 and "Red-line: 3" in gh.body
+    assert "outcome=failed reason=label refused (403)" in caplog.text
 
 
 @pytest.mark.parametrize("recorded", [{"red_lines": [1]}, {"reviewed_red_line": True}, {}])
@@ -572,3 +648,17 @@ def test_only_an_undeclared_and_absent_policy_uses_the_release_default() -> None
     assert policy.target_rules(absent, REPO, base) == policy.DEFAULT_POLICY
     with pytest.raises(policy.Unavailable, match="red-line policy unreadable"):
         policy.target_rules(absent, REPO, base, policy_file=policy.DEFAULT_FILE)
+
+
+@pytest.mark.parametrize("rubric", [None, {**RUBRIC, "1d": {"status": "unknown", "evidence": "not seen"}}])
+def test_a_queue_landing_without_a_passing_rubric_opens_no_pull_request(
+        setup: tuple[Path, Path, str], rubric: object) -> None:
+    """The fleet's rubric check turns a pull request red when its body lacks a passing block, so a
+    queue landing opens none without one: the same refusal code a draft records."""
+    redline, root, base = setup
+    head = commit(root, "app.py", "x = 1\n", "plain")
+    gh = FakeGitHub(head)
+    receipt = policy.land(local_policy(redline), gh, {**payload(base, head), "rubric": rubric},
+                          root=root, message="Implement x", own=OWN)
+    assert receipt["landed"] is False and receipt["pushed"] is False
+    assert receipt["reason"].startswith("rubric_incomplete: ") and gh.body == ""

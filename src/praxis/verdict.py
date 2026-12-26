@@ -9,7 +9,14 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from praxis.models import Transport
 from praxis.process import failure_tail
-from praxis.records import REVIEW_VERDICT_SCHEMA, Refused, json_lines, refusal
+from praxis.records import (
+    OWN_CODE_REFUSALS,
+    REVIEW_VERDICT_SCHEMA,
+    Refused,
+    VerdictRefusal,
+    json_lines,
+    refusal,
+)
 
 OutputForm = Literal["events", "result"]
 #: A Messages-wire reviewer answers through this forced tool, so its verdict arrives as
@@ -87,7 +94,8 @@ class _Reply(BaseModel):
 def verdict_refusal(error: ValidationError) -> Refused:
     """Report the model's validation error by code, with masked detail."""
     kind = error.errors(include_input=False)[0]["type"]
-    code = "wrong_head" if kind == "wrong_head" else "contract_refused"
+    own: list[VerdictRefusal] = [code for code in OWN_CODE_REFUSALS if code == kind]
+    code: VerdictRefusal = own[0] if own else "contract_refused"
     return Refused(code=code, detail=failure_tail("review verdict refused: " + refusal(error)))
 
 
@@ -113,10 +121,19 @@ def cli_text(output: str, form: OutputForm) -> str:
             assert_never(form)
 
 
+def verdict_call(calls: list[_Block]) -> str:
+    """The input of the one verdict call. The client hands it decoded; it is read back as the JSON it
+    came as."""
+    inputs = [call.input for call in calls if call.name == VERDICT_TOOL["name"]]
+    if len(inputs) != 1 or inputs[0] is None:
+        raise ValueError("review returned no single verdict call")
+    return json.dumps(inputs[0])
+
+
 def envelope(transport: Transport, reply: object, form: OutputForm) -> str:
     """A reviewer reply's answer text, read from its transport's envelope: a CLI's final message, a
-    chat reply's text, or the one forced verdict call's input as JSON. A malformed envelope is a
-    ValueError."""
+    chat reply's forced verdict call or else its text, or the one forced verdict call's input as JSON.
+    A malformed envelope is a ValueError."""
     match transport:
         case "cli":
             if not isinstance(reply, str):
@@ -124,16 +141,13 @@ def envelope(transport: Transport, reply: object, form: OutputForm) -> str:
             return cli_text(reply, form)
         case "chat":
             blocks = _Reply.model_validate(reply).content
+            if calls := [b for b in blocks if b.type == "tool_use"]:
+                return verdict_call(calls)
             texts = [b.text for b in blocks if b.type == "text"]
             if None in texts:
                 raise ValueError("text block without text")
             return "".join(t for t in texts if t is not None)
         case "credit":
-            calls = [b.input for b in _Reply.model_validate(reply).content
-                     if b.type == "tool_use" and b.name == VERDICT_TOOL["name"]]
-            if len(calls) != 1 or calls[0] is None:
-                raise ValueError("review returned no single verdict call")
-            # The client hands the tool input decoded; it is read back as the JSON it came as.
-            return json.dumps(calls[0])
+            return verdict_call([b for b in _Reply.model_validate(reply).content if b.type == "tool_use"])
         case _:
             assert_never(transport)
