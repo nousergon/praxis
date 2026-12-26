@@ -19,20 +19,13 @@ from typing import Any, TypeGuard
 from nousergon_lib.agent_heartbeat import log
 
 from praxis.credit import PaymentRefused, loopback, read
+from praxis.guards import is_dict, is_list
 from praxis.process import RouteUnavailable, provider_unavailable
 from praxis.telemetry import receipt
 
 
-def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
-    return isinstance(value, dict)
-
-
-def _is_list(value: object) -> TypeGuard[list[object]]:
-    return isinstance(value, list)
-
-
 def _is_dict_list(value: object) -> TypeGuard[list[dict[str, Any]]]:
-    return _is_list(value) and all(isinstance(item, dict) for item in value)
+    return is_list(value) and all(isinstance(item, dict) for item in value)
 
 
 def _is_number(value: object) -> TypeGuard[int | float]:
@@ -54,10 +47,10 @@ def thinking_fields(route: dict[str, Any], level: str | None) -> dict[str, Any]:
     chose another) is refused, so a row's thinking cap is never dropped in silence.
     """
     chosen = route.get("thinking")
-    params = chosen.get("params") if _is_dict(chosen) else None
+    params = chosen.get("params") if is_dict(chosen) else None
     if level is None:
-        return dict(params) if _is_dict(params) else {}
-    if not _is_dict(chosen) or not _is_dict(params) or chosen.get("level") != level:
+        return dict(params) if is_dict(params) else {}
+    if not is_dict(chosen) or not is_dict(params) or chosen.get("level") != level:
         raise ValueError(f"router did not apply thinking level {level!r}")
     return dict(params)
 
@@ -130,7 +123,7 @@ def route_config(route: dict[str, Any], provider: str, thinking: str | None = No
     else:
         raise RouteUnavailable("router resolved neither a loopback egress route nor a routed target")
     raw_pricing = route.get("cache_pricing")
-    pricing: dict[str, Any] = raw_pricing if _is_dict(raw_pricing) else {}
+    pricing: dict[str, Any] = raw_pricing if is_dict(raw_pricing) else {}
     rates: dict[str, Decimal] = {}
     for name, key in (("input", "cost_per_1m_input"), ("output", "cost_per_1m_output"),
                       ("cache_read", "cost_per_1m_cache_read")):
@@ -147,7 +140,7 @@ def route_config(route: dict[str, Any], provider: str, thinking: str | None = No
         # asked without a price for the write: the call would be paid for and its answer dropped.
         fields["cache_control"] = {"type": "ephemeral"}
     raw_capabilities = route.get("capabilities")
-    capabilities: dict[str, Any] = raw_capabilities if _is_dict(raw_capabilities) else {}
+    capabilities: dict[str, Any] = raw_capabilities if is_dict(raw_capabilities) else {}
     return {"model": route["deployment_id"], "rates": rates, "fields": fields,
             "forces_tools": capabilities.get("tool_choice") is True, "routed": kind == ROUTED,
             "url": base + "/chat/completions", "headers": headers}
@@ -187,7 +180,7 @@ def answer(choice: dict[str, Any]) -> dict[str, Any]:
     provider may require them on the next turn (2026-12-08: one provider's thought signature, in
     `extra_content`). A call with no id gets its position, so its result still names it."""
     raw_message = choice.get("message")
-    message: dict[str, Any] = raw_message if _is_dict(raw_message) else {}
+    message: dict[str, Any] = raw_message if is_dict(raw_message) else {}
     raw_reason = choice.get("finish_reason")
     stop = STOPS.get(raw_reason) if isinstance(raw_reason, str) else None
     content: list[dict[str, Any]] = [{"type": "text", "text": message["content"]}] if isinstance(
@@ -222,13 +215,13 @@ def credit_spent(refused: urllib.error.HTTPError) -> bool:
         body = json.loads(refused.read(64 * 1024))
     except (OSError, ValueError):
         return False
-    raw_error = body.get("error") if _is_dict(body) else None
-    error: dict[str, Any] = raw_error if _is_dict(raw_error) else {}
+    raw_error = body.get("error") if is_dict(body) else None
+    error: dict[str, Any] = raw_error if is_dict(raw_error) else {}
     if refused.code == HTTPStatus.BAD_REQUEST:
         message = str(error.get("message")).lower()
         return any(text in message for text in CREDIT_EXHAUSTED_TEXT)
     fields = error.get("provider_specific_fields")
-    return _is_dict(fields) and fields.get("code") in CREDIT_EXHAUSTED
+    return is_dict(fields) and fields.get("code") in CREDIT_EXHAUSTED
 
 
 class SpendLineReached(ValueError):
@@ -293,7 +286,7 @@ class ChatClient:
         if type(total) is int and total - prompt > out:
             out = total - prompt  # thinking tokens are billed as output
         raw_details = usage.get("prompt_tokens_details")
-        details: dict[str, Any] = raw_details if _is_dict(raw_details) else {}
+        details: dict[str, Any] = raw_details if is_dict(raw_details) else {}
         cached = details.get("cached_tokens", 0)
         if not isinstance(cached, int) or type(cached) is not int or not 0 <= cached <= prompt:
             raise ValueError("unknown cached usage")
@@ -365,13 +358,13 @@ class ChatClient:
                         raise RouteUnavailable(f"model route unavailable: HTTP {exc.code}") from None
                     raise
                 raw_usage = result.get("usage")
-                usage: dict[str, Any] = raw_usage if _is_dict(raw_usage) else {}
+                usage: dict[str, Any] = raw_usage if is_dict(raw_usage) else {}
                 cost = self.cost(usage)
                 self.known = (body, len(data), usage["prompt_tokens"])
                 raw_details = usage.get("prompt_tokens_details")
-                details_map: dict[str, Any] = raw_details if _is_dict(raw_details) else {}
+                details_map: dict[str, Any] = raw_details if is_dict(raw_details) else {}
                 raw_output = usage.get("completion_tokens_details")
-                thought = raw_output.get("reasoning_tokens") if _is_dict(raw_output) else None
+                thought = raw_output.get("reasoning_tokens") if is_dict(raw_output) else None
                 event.update(usage={"input_tokens": usage["prompt_tokens"],
                                     "output_tokens": usage["completion_tokens"],
                                     "cache_read_input_tokens": details_map.get("cached_tokens", 0),

@@ -350,7 +350,7 @@ def base_ref(config: Config, repo: str) -> str:
 def fetch_base(config: Config, repo: str) -> None:
     """Bring the configured base ref up to the remote branch it tracks, under the parent-repository
     lock the adapters' Git commands take, with the credential helper the checkout's own config names
-    (`adapters.checkout`). A checkout is otherwise fetched only when a draft runs on it, so a repo with
+    (`checkout.checkout`). A checkout is otherwise fetched only when a draft runs on it, so a repo with
     no recent draft read files added since its last fetch as missing (2026-12-22)."""
     ref = base_ref(config, repo)
     root = config.checkouts[repo]

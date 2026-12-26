@@ -246,7 +246,7 @@ class CommandFailed(RuntimeError):
 
 class GateCouldNotRun(CommandFailed):
     """The route's landing gate proved neither green (exit 0 with a green document) nor red (exit 1):
-    it could not judge the draft, a chain error (`adapters.gate_document`). Its detail leads with why
+    it could not judge the draft, a chain error (`brief.gate_document`). Its detail leads with why
     (a reason code, or its could_not_run document), then the gate's own stderr report; a failure
     summary forwards it, masked and bounded, so the chain-error record names the cause, never only
     the class, program and exit status. A refusal code rides as `gate_refusal`, not in the text."""
@@ -262,7 +262,7 @@ GATE_NOT_STARTED = 75
 #: A started gate's progress on stderr, beside GATE_STARTED: `praxis-gate: phase <name> started` as a
 #: phase (`records.GATE_PHASES`) starts and `praxis-gate: phase <name> <seconds>` as it ends, written
 #: as each happens. The gate's document and its `gate_run` line come only once its checks return, so
-#: a gate killed at the step's deadline left no phase at all; its watcher (`adapters.GateWatch`)
+#: a gate killed at the step's deadline left no phase at all; its watcher (`adapter_process.GateWatch`)
 #: reads these instead (2026-12-24: a draft reported gate time with zero phase seconds).
 GATE_PHASE = re.compile(
     r"praxis-gate: phase ({}) (started|[0-9]+(?:\.[0-9]+)?)".format("|".join(GATE_PHASES)))
@@ -273,7 +273,7 @@ GATE_PHASE = re.compile(
 STEP_END = "PRAXIS_STEP_END"
 #: The environment variable that carries a draft step's grace to its adapter: seconds past STEP_END
 #: at which the runner's kill falls, granted back to the draft only for time its landing gate spent
-#: waiting for a host permit (`adapters.GitAdapters.extend`). A queued gate is not the drafter's
+#: waiting for a host permit (`adapter_process.AdapterProcess.extend`). A queued gate is not the drafter's
 #: time (2026-12-24: four drafts ran the whole step and the journal could not say how much of it
 #: went to the model, the permit queue or the gate). Absent, there is none.
 STEP_GRACE = "PRAXIS_STEP_GRACE"
@@ -315,7 +315,7 @@ class GateNotStarted(RuntimeError):
         self.reason_code: GateReasonCode | None = reason_code
 
 
-#: The steps whose native adapter calls the GitHub API (`adapters.GitAdapters.github_transport`),
+#: The steps whose native adapter calls the GitHub API (`adapter_process.AdapterProcess.github_transport`),
 #: and so the only steps the runner hands the configured GitHub token: a model step never gets it.
 #: tests/test_runner.py checks this set against the adapter's own source.
 GITHUB_STEPS = frozenset({"land", "state", "file"})

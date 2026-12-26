@@ -26,7 +26,7 @@ from test_runner_ledger import issue, waiting
 from test_runner_ledger import ledger as ledger
 
 from praxis import adapters, gate, github, host, metrics, run
-from praxis.adapters import checkout
+from praxis.checkout import checkout, helper_refusal, verify_checkout
 from praxis.ledger import Ledger
 from praxis.models import table
 from praxis.process import CREDENTIAL_PROGRAM, PAUSES, Refusal, memory_room, work
@@ -1529,7 +1529,7 @@ def test_a_host_with_no_provisionable_checkout_refuses_to_start(
     def fail(url: str, root: Path, **_options: object) -> Path:
         raise Refusal("configured checkout has a different origin")
 
-    monkeypatch.setattr(host.adapters, "checkout", fail)
+    monkeypatch.setattr(host.repo_checkout, "checkout", fail)
     with pytest.raises(Refusal, match="no routed repository could be provisioned"):
         host.checkout(host.load(path), path)
 
@@ -2145,12 +2145,12 @@ def test_a_checkout_qualifies_only_as_the_routes_own_repository_by_gits_answer(t
     (file / ".git").write_text("not a gitdir pointer\n")
     (empty / ".git").mkdir(parents=True)
     (good / "sub").mkdir()
-    adapters.verify_checkout(good, url)
+    verify_checkout(good, url)
     for root, reason in ((file, "not a readable repository"), (empty, "not a readable repository"),
                          (tmp_path / "absent", "not a readable repository"),
                          (good / "sub", "not a repository root"), (other, "has a different origin")):
         with pytest.raises(Refusal, match=reason):
-            adapters.verify_checkout(root, url)
+            verify_checkout(root, url)
 
 
 @pytest.mark.parametrize(("field", "stale"), [("name", "Stale name"), ("email", "stale@example.test")])
@@ -2370,14 +2370,14 @@ def test_a_pruned_release_venv_never_breaks_a_checkouts_credential_helper(
     subprocess.run(["git", "-C", str(checkout), "config", "credential.helper", f"{stale} --mode push"],
                    check=True)
     shutil.rmtree(stale.parent.parent)  # the provisioning release is pruned
-    assert adapters.helper_refusal(checkout).endswith(str(stale))  # the incident, before the rewrite
+    assert helper_refusal(checkout).endswith(str(stale))  # the incident, before the rewrite
     assert host.heal_helpers(config) == {}
     assert helper_values(checkout) == ["", host.credential_helper(config)]
     assert not host.credential_helper(config).startswith("/")
     release_venv(deploy_root, "b")  # two more releases, and the one that provisioned it pruned
     link_current(deploy_root, "b")
     shutil.rmtree(deploy_root / "venvs" / "a")
-    assert adapters.helper_refusal(checkout) == "" and host.heal_helpers(config) == {}
+    assert helper_refusal(checkout) == "" and host.heal_helpers(config) == {}
 
 
 def test_a_stale_absolute_credential_helper_is_rewritten_before_serves_first_record(

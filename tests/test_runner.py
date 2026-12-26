@@ -1758,7 +1758,7 @@ FOUND: dict[str, Any] = {
     "locations": ["src/example.py:3"], "excerpts": ["src/example.py:3: return expected"],
     "commits": ["abc1234def56 Return it"], "pulls": [], "tests": [CITED], "since": SINCE,
 }
-#: A green gate's check of FOUND: its range, and the cited test ran and passed (`adapters.ran`).
+#: A green gate's check of FOUND: its range, and the cited test ran and passed (`brief.ran`).
 PROVED: dict[str, Any] = {"head": BASE, "passed": True, "since": SINCE, "changed": True, "selected": 3,
                           "tests": {CITED: "passed"}}
 

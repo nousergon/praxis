@@ -309,7 +309,7 @@ def _issue(item: Issue) -> Issue:
 LINE_MAX = 2**31 - 1
 #: A line of a location; 0 stands for the whole file.
 Line = Annotated[int, Field(ge=0, le=LINE_MAX), BeforeValidator(_integral)]
-#: Why a structured location a gate or reviewer gave was not recorded (`adapters.locate`):
+#: Why a structured location a gate or reviewer gave was not recorded (`brief.locate`):
 #: `not_changed` names a path the draft did not change, `over_cap` is past the cap of locations one
 #: refusal records, `invalid_verdict` is a red gate whose document did not prove red (`GateDocument`; its
 #: locations are all lost, and the refusal records why).
@@ -546,7 +546,7 @@ class GateVerdict(BaseModel):
 
 class GatePassed(BaseModel):
     """A green landing gate's document (exit 0): the steps it ran, at least one. Only this document
-    with exit 0 is green (`adapters.gate_document`); `properties` is the SARIF property bag."""
+    with exit 0 is green (`brief.gate_document`); `properties` is the SARIF property bag."""
     model_config = CONTRACT
     outcome: Literal["green"]
     steps: Annotated[list[Text], Field(min_length=1)]
@@ -558,7 +558,7 @@ class GatePassed(BaseModel):
     phases: GatePhases = GatePhases()
 
 
-#: Why a gate's stdout proved no outcome (`adapters.gate_document`): it wrote no document, a document
+#: Why a gate's stdout proved no outcome (`brief.gate_document`): it wrote no document, a document
 #: that failed `GateDocument`, or one whose `outcome` disagrees with its exit status. The needs_fix
 #: entry it causes carries it as `evidence.gate_refusal`, and the daily record counts it from there.
 GateRefusal = Literal["verdict_missing", "verdict_invalid", "verdict_exit_mismatch"]
@@ -642,7 +642,7 @@ class StepFailure(BaseModel):
 
 class DoneClaim(BaseModel):
     """A drafter's claim that the base already meets the issue's acceptance: its whole final answer,
-    parsed only through `DRAFTER_ANSWER` (`adapters.drafter_answer`). `evidence` is for people;
+    parsed only through `DRAFTER_ANSWER` (`brief.drafter_answer`). `evidence` is for people;
     `locations` (a test is the lines of its function), `commits` and `pulls` are what the runner
     checks at the base (`adapters.done_evidence`), and `tests` the tests that prove it, each of which
     the landing gate must run and pass before the item closes (`run.unproven`)."""
@@ -711,7 +711,7 @@ class Acceptance(BaseModel):
 
 class ProposedIssue(BaseModel):
     """One replacement issue an agent job proposes: its title, each file to change with its
-    instruction, the base files it reads, and its acceptance (`adapters.proposal_issue`)."""
+    instruction, the base files it reads, and its acceptance (`brief.proposal_issue`)."""
     model_config = CONTRACT
     title: str
     changes: dict[str, str]
@@ -871,7 +871,7 @@ class ChangeAnswer(BaseModel):
     action: Literal["change"]
     rubric: Rubric
     #: Each listed file the change leaves unchanged, with why; the reviewer judges each reason
-    #: (`adapters.untouched`). A listed file left unchanged and not named here fails the draft.
+    #: (`brief.untouched`). A listed file left unchanged and not named here fails the draft.
     untouched: dict[RelativePath, Text] = Field(default_factory=dict[str, str])
 
 

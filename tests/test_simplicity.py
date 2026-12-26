@@ -30,6 +30,15 @@ def test_every_module_has_one_row_in_the_architecture_map() -> None:
     assert rows == {p.name for p in SOURCES}
 
 
+def test_no_source_file_exceeds_the_draft_file_cap() -> None:
+    """The tool loop refuses a declared file over its cap (`credit_tools.FILE_CAP_BYTES`), so an issue
+    that lists a larger file can never be drafted. 2026-12-25: adapters.py at 164,885 B failed four
+    items this way, and ledger.py at 181,563 B failed one on 2026-12-26."""
+    from praxis.credit_tools import FILE_CAP_BYTES
+    files = [p for p in (ROOT / "src" / "praxis").rglob("*") if p.is_file() and "__pycache__" not in p.parts]
+    assert [p.name for p in files if p.stat().st_size > FILE_CAP_BYTES] == []
+
+
 def label(node: ast.AST) -> str:
     if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant):
         return str(node.slice.value)
