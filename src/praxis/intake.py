@@ -23,7 +23,7 @@ from praxis.credit_tools import over_cap
 from praxis.ledger import Ledger
 from praxis.models import takes
 from praxis.process import Refusal, locked, masked, quoted_reason
-from praxis.reasons import ISSUE_STOPS, RELABEL_STOPS, AdmissionReason, ReasonCode
+from praxis.reasons import ANNOUNCED, ISSUE_STOPS, RELABEL_STOPS, AdmissionReason, ReasonCode
 from praxis.reasons import retry_spent as retry_spent
 from praxis.records import (
     COMPLEXITIES,
@@ -70,6 +70,13 @@ STOP_ACTION = {
                  "the issue, then add the label again: that starts a new attempt with a fresh review budget.",
     "withdrawn": "Praxis stopped on this item. Edit the issue so it meets the issue contract; "
                  "Praxis takes it again on its next pass.",
+}
+#: What follows a counted needs_fix that is neither an issue stop nor a park (`Ledger.stops`'s `next`).
+DRAFT_NEXT = {
+    "retry": "Praxis drafts it again, with another drafter where one may take it.",
+    "agent": "An agent job takes it next: `{action}`.",
+    "person": "No configured drafter or agent lane may take it next, so it now waits for a person: "
+              "fix what the reason names, or the drafter configuration.",
 }
 #: A park waits on a person, not on the issue text, so its notice never asks for a rewrite: it names
 #: the one thing to check or fix first, then the relabel that re-arms the item (`PARK_RELABEL`). One
@@ -153,6 +160,10 @@ class Config:
     #: it either, else `no_reviewer`. No default: with none configured, every item is refused.
     claimable: tuple[Mapping[str, Sequence[str]], ...] = field(kw_only=True)
     drafters: tuple[Mapping[str, Sequence[str]], ...] = field(kw_only=True)
+    #: Every agent-job filter a configured agent lane may claim with (`run.agent_lanes`): a stopped
+    #: draft whose agent job none may take waits for a person, and its notice says so (`notify_stops`).
+    #: No default: with none configured, every agent job waits for a person.
+    agent_lanes: tuple[Mapping[str, Sequence[str]], ...] = field(kw_only=True)
     #: Repository-relative path patterns of generated files, each with the note a drafter reads
     #: instead of editing one (`issue_spec.generated`), beside the files Git marks linguist-generated.
     generated_files: Mapping[str, str] = field(default_factory=dict[str, str], kw_only=True)
@@ -765,11 +776,31 @@ def park_comment(row: Mapping[str, Any], ready_label: str) -> str:
             + f"\n\n<!-- praxis-stop:{row['marker']} -->")
 
 
+def draft_stop_comment(row: Mapping[str, Any]) -> str:
+    """The one comment a counted needs_fix that is neither an issue stop nor a park posts on its
+    tracker issue (`notify_stops`): the drafter lane whose run stopped, its code, its reason
+    (`quoted_reason`) and, for a review, each failed round's whole findings, masked, then its next
+    step (`DRAFT_NEXT`: another draft, an agent job, or a person when no configured drafter or agent
+    lane may take it), and the marker naming the stop so a retry finds it posted."""
+    lane = masked(str(row["lane"])) if row.get("lane") else "unknown"
+    review = reviews_text(row["history"]) if row["code"] == "review_findings" else ""
+    reason = quoted_reason(str(row["stop_reason"] or row["reason"]))
+    action = str(row["reason"]).partition(" (")[0]
+    return (f"Praxis stopped a draft on this item: `{row['code']}`, drafter lane `{lane}`.\n\n> "
+            + reason.replace("\n", "\n> ")
+            + (f"\n\nThe review rounds' findings:\n\n{review}" if review else "")
+            + "\n\n" + DRAFT_NEXT[row["next"]].format(action=masked(action))
+            + f"\n\n<!-- praxis-stop:{row['marker']} -->")
+
+
 def stop_comment(row: Mapping[str, Any], ready_label: str) -> str:
     """The one comment a stop posts on its tracker issue (`notify_stops`): its code, its reason and,
     for a review, each failed round's whole findings (`review_findings.reviews_text`), masked, then what a
     person does next, and a marker naming the stop so a retry finds it posted. A park that is not an
-    issue stop says what to fix instead (`park_comment`): the fault is not the issue's."""
+    issue stop says what to fix instead (`park_comment`): the fault is not the issue's. Any other
+    counted needs_fix says what happens next (`draft_stop_comment`)."""
+    if row["code"] not in ANNOUNCED:
+        return draft_stop_comment(row)
     if row["code"] not in ISSUE_STOPS:
         return park_comment(row, ready_label)
     reason = quoted_reason(str(row["reason"]).removeprefix("withdrawn: "))
@@ -783,18 +814,19 @@ def stop_comment(row: Mapping[str, Any], ready_label: str) -> str:
 def notify_stops(config: Config, ledger: Ledger,
                  transport: github.Transport) -> tuple[dict[str, int], dict[str, int], int]:
     """Say once on each tracker issue why Praxis stopped on it (`Ledger.stops`: an intake refusal of
-    its text, a needs_fix with no retry left, or a park that waits on a person), through the tracker
-    transport, and take the ready label off a needs_fix one (`RELABEL_STOPS`) so a relabel re-arms it,
-    recording each (`Ledger.noticed`), so each is said once per stop and a failure is retried on the
-    next pass. No stop pages: the measurement pass pages a run of them (`praxis-same-reason-stops`).
-    Returns each issue stop whose comment was due and each park announced this pass, by
-    `<item> <code>`, and how many sends failed."""
+    its text, a needs_fix with no retry left, a park that waits on a person, or any other counted
+    needs_fix once requeue decided its next step), through the tracker transport, and take the ready
+    label off a needs_fix stop (`RELABEL_STOPS`) so a relabel re-arms it, recording each
+    (`Ledger.noticed`), so each is said once per stop and a failure is retried on the next pass. No
+    stop pages: the measurement pass pages a run of them (`praxis-same-reason-stops`).
+    Returns each issue stop or stopped draft whose comment was due and each park announced this
+    pass, by `<item> <code>`, and how many sends failed."""
     stopped: dict[str, int] = {}
     parked: dict[str, int] = {}
     failed = 0
-    for row in ledger.stops(config.tracker_key):
+    for row in ledger.stops(config.tracker_key, claimable=config.claimable, agent_lanes=config.agent_lanes):
         item = f"{row['repo']}#{row['issue']} {row['code']}"
-        if row["code"] in ISSUE_STOPS:
+        if row["code"] in ISSUE_STOPS or row["code"] not in ANNOUNCED:
             stopped[item] = 1
         try:
             github.comment_once(transport, config.tracker, int(row["issue"]),
@@ -814,7 +846,7 @@ def notify_stops(config: Config, ledger: Ledger,
                     "praxis-intake")
                 continue
         ledger.noticed(row["repo"], int(row["issue"]), str(row["marker"]), unlabelled=unlabelled)
-        if row["code"] not in ISSUE_STOPS:
+        if row["code"] in ANNOUNCED and row["code"] not in ISSUE_STOPS:
             parked[item] = 1
     return stopped, parked, failed
 
