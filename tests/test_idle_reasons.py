@@ -77,11 +77,15 @@ def test_an_unchanged_idle_account_is_logged_once_and_explains_the_stall(
 def test_a_pass_that_claims_logs_no_unclaimable_account_and_drops_the_kept_one(
     ledger: Ledger, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    ledger.admit(issue(1))
-    assert lane(ledger, "codex").pick() == "idle"
-    capsys.readouterr()
+    """The lane that kept an idle account claims on its next pass: no line, and its account is gone."""
+    ledger.admit(issue(1, files=["src/a.py"]))
+    ledger.admit(issue(2, files=["src/a.py"]))
+    first = ledger.claim(60, lane="cheap")
+    assert first is not None and first.issue == 1
+    assert lane(ledger, "cheap").pick() == "idle"
+    assert accounts(capsys.readouterr().err) == [{"cheap": {"files_in_flight": 1}}]
+    ledger.advance(first, "needs_fix", reason=CHECKS_FAILURE)
     assert not isinstance(lane(ledger, "cheap").pick(), str)
-    assert lane(ledger, "codex").pick() == "idle"
     assert accounts(capsys.readouterr().err) == []
     kept = ledger.execute(QUERIES["unclaimable"], (datetime.now(UTC) - UNCLAIMABLE_WINDOW,))
     assert [row["name"] for row in kept] == []
