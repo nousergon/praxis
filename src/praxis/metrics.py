@@ -119,15 +119,16 @@ SCHEMA = "".join(f"ALTER TABLE praxis.runs ADD COLUMN IF NOT EXISTS {name} {kind
     + ";\n" + OPEN_TABLE
 PAGE_COLUMNS = ", ".join(f"praxis_{name}" for name in [*DERIVED, *(c for c in COLUMNS if c not in UNPAGED)])
 
-#: When a row at pending_merge last entered that stage: its newest such history entry, else its update.
 #: Whether an item at stage `{o}.stage` whose ledger row is `{r}` is held for a person: Praxis's own
-#: pull request at pending_merge (never an adopted one) whose receipt records a red line, or none
-#: (`policy.landing_red_lines`: none recorded is red line 3), so Praxis never hands it to GitHub's
-#: merge and only a person moves it. The one home of the hold in this pass's reads: the count of
-#: pull requests waiting for a person (`pending_person`) and the stall's queue, which leaves them out.
+#: pull request at pending_merge (never an adopted one) that `policy.hands_merge` would not hand to
+#: GitHub's merge (its receipt does not both ask to merge and record an empty red-line list; none
+#: recorded is red line 3), so only a person moves it. The one home of the hold in this pass's reads:
+#: the count of pull requests waiting for a person (`pending_person`) and the stall's queue, which
+#: leaves them out.
 HELD_FOR_PERSON = """({o}.stage='pending_merge' AND NOT {r}.specification ? 'adopt'
-      AND (jsonb_typeof({r}.receipt->'red_lines') IS DISTINCT FROM 'array'
-        OR {r}.receipt->'red_lines'<>'[]'::jsonb))"""
+      AND NOT ({r}.receipt->>'auto_merge' IS NOT DISTINCT FROM 'true'
+        AND {r}.receipt->'red_lines' IS NOT DISTINCT FROM '[]'::jsonb))"""
+#: When a row at pending_merge last entered that stage: its newest such history entry, else its update.
 PENDING_ENTERED = """coalesce((SELECT max((h->>'at')::timestamptz)
           FROM jsonb_array_elements(history) h WHERE h->>'stage'='pending_merge'), updated_at) entered"""
 #: Every engine issue run started in [start, end).
@@ -325,9 +326,9 @@ QUERIES = {
         FROM praxis.issue_ledger WHERE engine=%s AND stage='pending_merge'
           AND receipt->>'auto_merge'='true' AND receipt->'red_lines'='[]'::jsonb
           AND NOT specification ? 'adopt' ORDER BY 2 LIMIT 1""",
-    #: Praxis's own pull requests at pending_merge held for a person because they are a red line: a
-    #: receipt whose red lines are not an empty list (`policy.landing_red_lines`: none recorded is
-    #: red line 3), oldest first. 2026-12-24: such pull requests waited with nothing telling anyone.
+    #: Praxis's own pull requests at pending_merge held for a person (`HELD_FOR_PERSON`: a red line,
+    #: or a landing that did not ask to merge), oldest first. 2026-12-24: such pull requests waited
+    #: with nothing telling anyone.
     "pending_person": """SELECT repo||'#'||issue item, """ + PENDING_ENTERED + """
         FROM praxis.issue_ledger o WHERE engine=%s AND """ + HELD_FOR_PERSON.format(o="o", r="o") + """
         ORDER BY 2, 1""",

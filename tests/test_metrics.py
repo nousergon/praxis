@@ -613,8 +613,13 @@ def test_stalled_means_work_waits_and_nothing_landed(ledger: Ledger) -> None:
     assert "praxis-stalled" in keys(default_conditions(), found)
 
 
-def test_items_held_for_a_person_do_not_count_as_a_stall(ledger: Ledger) -> None:
-    """Praxis cannot move a red-line pull request it holds for a person, so one waiting alone at
+@pytest.mark.parametrize("receipt", [
+    {"repo": "example/project", "auto_merge": True, "red_lines": [2]},
+    {"repo": "example/project", "auto_merge": False, "red_lines": []},
+    {"repo": "example/project", "auto_merge": True}])
+def test_items_held_for_a_person_do_not_count_as_a_stall(ledger: Ledger, receipt: dict[str, object]) -> None:
+    """Praxis cannot move a pull request it holds for a person (a red line, none recorded, or a landing
+    that did not ask to merge: not `policy.hands_merge`), so one waiting alone at
     pending_merge is no stall: the stall's queue leaves it out, now and in the rebuilt timeline, and
     its detail names the held count. A ready item restores the stall clock."""
     ledger.execute(metrics.SCHEMA)
@@ -623,7 +628,7 @@ def test_items_held_for_a_person_do_not_count_as_a_stall(ledger: Ledger) -> None
     head = "a" * 40
     ledger.advance(claim, "drafted", head=head)
     ledger.advance(claim, "reviewed", head=head)
-    ledger.pending_merge(claim, head=head, pull=1, receipt={"repo": "example/project", "red_lines": [2]})
+    ledger.pending_merge(claim, head=head, pull=1, receipt=receipt)
     at(ledger, 1, timedelta(hours=5))
     found, detail = metrics.facts(ledger, datetime.now(UTC), {}, {}, tracker_key="example/project")
     assert found["stall_minutes"] == 0 and found["waiting_for_person"] == 1
