@@ -42,6 +42,7 @@ from praxis.records import (
     declared_conditions,
     default_conditions,
 )
+from praxis.work_policy import load as load_work_policy
 
 #: Deployment-shaped values are generated per run, so no fixture reads as a real parameter or bucket.
 FIXTURE = secrets.token_hex(4)
@@ -936,6 +937,47 @@ def test_a_reload_mid_pass_never_changes_what_an_in_flight_item_reads(
     assert labels == ["ask-before", "ask-before"]
     shared = json.loads((state / "runtime.json").read_text())
     assert shared["native"]["github"]["ask_label"] == "ask-after"
+
+
+def test_a_thinking_change_on_one_model_row_reaches_the_next_pass_by_reload(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-26: `thinking: low` added to one chat row restarted the service and stopped drafting
+    for minutes. The deploy's judgement now takes it by reload, and the slot's next claim pass runs
+    from the new file: the adapters each step builds from that pass's runtime document send the new
+    level, while the pass before the reload sent none."""
+    state = tmp_path / "state"
+    chat: dict[str, object] = {"family": "h", "transport": "chat", "meter": "pace", "visibility": ["public"],
+            "target": "t", "provider": "p", "max_tokens": 4096}
+
+    def config(row: dict[str, object]) -> dict[str, object]:
+        models = cast(dict[str, object], RUNNER["models"])
+        return {**CONFIG, "state_root": str(state), "runner": {**RUNNER, "models": {**models, "c": row}}}
+
+    first, later = tmp_path / "r1", tmp_path / "r2"
+    first.mkdir()
+    later.mkdir()
+    old, new = write(first, config(chat)), write(later, config({**chat, "thinking": "low"}))
+    plan = host.reload_plan(old, new)
+    assert (plan.refusal, plan.changed) == (None, ("runner.models.c.thinking",))
+    loaded = host.load(old)
+    (state / "workers").mkdir(parents=True)
+    host.record(loaded, {"release": str(old), "workers": [{"slot": 0, "lane": "m"}]})
+    sent: list[object] = []
+
+    def runner_pass(_bind: object, argv: list[str]) -> int:
+        document = json.loads(Path(argv[argv.index("--config") + 1]).read_text())
+        built = adapters.native_adapters(load_work_policy(document))  # as each adapter step builds it
+        sent.append(built.models["c"].get("thinking"))
+        Path(argv[argv.index("--result-file") + 1]).write_text(json.dumps(
+            {"kind": "cycle", "lane": "m", "result": "idle", "reason": "none"}))
+        return 0
+
+    monkeypatch.setattr(host, "run_with_landing", runner_pass)
+    slot = host.Slot(loaded, 0, os.getpid(), old, "m")
+    assert slot.claim(host.cycle) == "idle"
+    host.record(loaded, {"release": str(new), "workers": [{"slot": 0, "lane": "m"}]})  # serve took it
+    assert slot.claim(host.cycle) == "idle"
+    assert sent == [None, "low"]
 
 
 def test_a_slot_refuses_a_reloaded_file_it_cannot_load(tmp_path: Path) -> None:
