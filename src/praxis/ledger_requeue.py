@@ -15,6 +15,7 @@ from praxis.reasons import (
     ENGINE,
     OTHER,
     REASONS,
+    REFILE_STOPPED,
     TO_AGENT,
     ActionKind,
     ReasonCode,
@@ -97,7 +98,9 @@ class RequeueLedger(LedgerBase):
         evidence (`Claim.failures`) and drafted by another model (`LAST_DRAFTER`); a `TO_AGENT` row
         stays needs_fix with its action and code leading its reason, the state an agent and the
         console read, except on an adopted pull request, which no agent action reaches: it stays
-        needs_fix led by `ADOPT_STOPPED` for a person; a `PARK` row (an expired lease, an uncertain
+        needs_fix led by `ADOPT_STOPPED` for a person, and on an agent's refile (a `replacement`
+        row), which an agent already rewrote once: it parks `REFILE_STOPPED` for a person with its
+        `refile_chain`; a `PARK` row (an expired lease, an uncertain
         landing or close, a pull request held for a person's merge) waits for a person. A
         BACKOFF_CODE failure waits out its `backoff`, recorded on the row, unless `environment` (the
         operator's digest of its pin and route configuration) changed since it was held. Report the
@@ -126,10 +129,51 @@ class RequeueLedger(LedgerBase):
         self._rewrite(stop_reason + """,history=l.history || jsonb_build_array(jsonb_build_object(
                           'stage','adopt_stopped','at',now(),'reason',s.why,'reason_code','adopt_stopped'))""",
                       [s for s in stop if s[0]["adopted"]], before)
-        agent_jobs = self._rewrite(stop_reason, [s for s in stop if not s[0]["adopted"]], before)
+        # An agent's refile that would stop for an agent again stops for a person instead, its
+        # history naming each earlier round (`refile_chain`), so no split or rewrite chains.
+        self._rewrite(f"""SET reason=s.why::jsonb->>'reason',updated_at=now(),history=l.history
+                          || jsonb_build_array(jsonb_build_object('stage','needs_fix','at',now(),
+                            'reason',s.why::jsonb->>'reason','reason_code','{REFILE_STOPPED}',
+                            'evidence',jsonb_build_object('refile_chain',s.why::jsonb->'chain')))""",
+                      [(r, self._refile_stop(r, why)) for r, why in stop
+                       if not r["adopted"] and r["replacement"] is not None], before)
+        agent_jobs = self._rewrite(stop_reason, [s for s in stop if not s[0]["adopted"]
+                                                 and s[0]["replacement"] is None], before)
         ready = self._requeue_ready(
             [r for r, then, _ in acted if requeue_bucket(then) == "requeue"], reason=reason, before=before)
         return RequeueOutcome(ready=ready, agent_jobs=len(agent_jobs))
+
+    def refile_chain(self, repo: str, key: str) -> list[dict[str, Any]]:
+        """The agent refiles behind the row filed under replacement `key`, oldest first: each earlier
+        item whose filing receipt (`records.FileReceipt`) names the key, with the code and reason of
+        the failure that made it an agent job. Its length is how many refiles stand behind the row;
+        the receipts are the one home of that lineage, so nothing is stored twice."""
+        chain: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        current: str | None = key
+        while current is not None and current not in seen:
+            seen.add(current)
+            rows = self._execute("""
+                SELECT issue,replacement,(SELECT h FROM jsonb_array_elements(history) WITH ORDINALITY
+                  e(h,n) WHERE h->>'stage'='needs_fix' ORDER BY n DESC LIMIT 1) AS failure
+                FROM praxis.issue_ledger WHERE repo=%s AND engine=%s
+                  AND receipt->'issues' @> jsonb_build_array(jsonb_build_object('key',%s::text))
+                ORDER BY issue LIMIT 1""", (repo, ENGINE, current))
+            if not rows:
+                break
+            failure = rows[0]["failure"] or {}
+            chain.insert(0, {"issue": rows[0]["issue"], "code": failure.get("reason_code") or OTHER,
+                             "reason": str(failure.get("reason") or "")})
+            current = rows[0]["replacement"]
+        return chain
+
+    def _refile_stop(self, row: dict[str, Any], stop: str) -> str:
+        """`REFILE_STOPPED`'s reason and chain for a refiled row that would stop for an agent with
+        `stop`, as the JSON `_rewrite` carries for it."""
+        chain = self.refile_chain(row["repo"], row["replacement"])
+        behind = ", ".join(f"#{round_['issue']}" for round_ in chain) or "an earlier item"
+        return json.dumps({"chain": chain, "reason": f"{REFILE_STOPPED}: refile of {behind}, so no agent "
+                                                    f"refiles it again: {stop}"})
 
     def recover_needs_fix(
         self, keys: Collection[tuple[str, int]], *, reason: str, eligible: Callable[[dict[str, Any]], bool],
@@ -200,7 +244,7 @@ class RequeueLedger(LedgerBase):
         the checked proposal path for a legacy review refusal) and its active backoff hold, if any
         (`backoff`) at `now`."""
         scope = "" if keys is None else "AND (repo,issue) IN (SELECT * FROM unnest(%s::text[], %s::int[]))"
-        rows = self._execute("SELECT repo,issue,reason,history,hold,claim_token,"
+        rows = self._execute("SELECT repo,issue,reason,history,hold,claim_token,replacement,"
                              + LAST_FAILURE_CODE + " AS reason_code,"
                              "specification ? 'adopt' AS adopted," + DRAFT_ATTEMPTS + """ AS attempts
             FROM praxis.issue_ledger
