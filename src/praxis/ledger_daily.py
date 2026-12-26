@@ -10,13 +10,10 @@ from typing import Any
 from psycopg2.extras import Json
 
 from praxis.ledger_base import LedgerBase
-from praxis.ledger_sql import AGENT_JOBS, OF_TRACKER, agent_job, lane_field
-from praxis.models import marks, words
+from praxis.ledger_sql import AGENT_JOBS, OF_TRACKER, agent_filters, no_agent_lane
 from praxis.reasons import ENGINE, REVIEW_EXHAUSTED, TERMINAL
 from praxis.records import (
-    COMPLEXITIES,
     GATE_REFUSAL,
-    VISIBILITIES,
     validated,
 )
 from praxis.review_findings import refused_drafts, repeated_finding, review_rounds
@@ -103,16 +100,13 @@ class DailyLedger(LedgerBase):
         pull request (`ADOPT_STOPPED`) is never claimed whatever the lanes, so counting it kept the
         count red for good (2026-12-23: about 92, never clearing). A hold or backoff is transient, so
         it is not counted. With no filter every agent job is stranded."""
-        if not all(set(lane) == {"jobs", "visibility", "decline"} and words(lane["jobs"], COMPLEXITIES)
-                   and words(lane["visibility"], VISIBILITIES) and marks(lane["decline"]) for lane in lanes):
+        if not agent_filters(lanes):
             raise ValueError("invalid agent lanes")
         return self._execute("""
             SELECT count(*) AS n FROM praxis.issue_ledger
-            WHERE engine=%s AND """ + AGENT_JOBS + " AND " + OF_TRACKER + """ AND NOT EXISTS (
-              SELECT 1 FROM jsonb_array_elements(%s::jsonb) o
-              WHERE """ + agent_job(lane_field("jobs"), lane_field("visibility"),
-                                    lane_field("decline")) + """)
-            """, (ENGINE, tracker_key, tracker_key, json.dumps([dict(lane) for lane in lanes])))[0]["n"]
+            WHERE engine=%s AND """ + AGENT_JOBS + " AND " + OF_TRACKER + " AND "
+            + no_agent_lane("%s::jsonb"),
+            (ENGINE, tracker_key, tracker_key, json.dumps([dict(lane) for lane in lanes])))[0]["n"]
 
     def publish_daily(self, day: date, *, package_lines: int, agent_lanes: tuple[dict[str, list[str]], ...],
                       tracker_key: str | None) -> dict[str, Any]:
