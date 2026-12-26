@@ -785,50 +785,6 @@ def supersede_conflict(transport: Transport, *, repo: str, number: int, pull: di
     return "open" if landable else "conflicted"
 
 
-def refresh_adopted(transport: Transport, *, repo: str, pull: dict[str, Any],
-                    adoption: dict[str, Any], approved: Callable[[], bool],
-                    before_update: Callable[[str], None] | None = None) -> dict[str, Any]:
-    """Invalidate stale evidence or ask GitHub to update the owned PR branch from its base.
-
-    The update is GitHub's pull request update-branch operation pinned to the head this read saw
-    (`expected_head_sha`), so a head pushed after the read is never updated past its approval
-    check: GitHub refuses it with 422. A 422 is then classified from a fresh read of the pull
-    request: a changed head is `adopt_refreshed` (re-review that head), an unchanged one could not
-    take the base (`adopt_conflicted`). GitHub accepts the update asynchronously (202), so the
-    merged head is not known here; the item keeps waiting and the next read sees it as a changed
-    head and refreshes."""
-    source, target = pull.get("head"), pull.get("base")
-    if not is_dict(source) or not is_dict(target):
-        return {}
-    source_repo = source.get("repo")
-    head, branch, base = source.get("sha"), source.get("ref"), target.get("ref")
-    if (pull.get("state") != "open" or pull.get("draft") is not False
-            or pull.get("number") != adoption["pull"] or branch != adoption["branch"]
-            or not is_dict(source_repo) or source_repo.get("full_name") != repo
-            or not isinstance(head, str) or not SHA.fullmatch(head)
-            or not isinstance(base, str) or not base or base == branch):
-        return {}
-    if head != adoption["head"]:
-        if before_update is not None:
-            before_update(head)
-        return {"state": "adopt_refreshed", "head": head}
-    conflicted = pull.get("mergeable") is False or pull.get("mergeable_state") == "dirty"
-    if not conflicted and pull.get("mergeable_state") != "behind":
-        return {}
-    if approved():
-        return {"state": "adopt_conflicted"} if conflicted else {}
-    if before_update is not None:
-        before_update(head)
-    new_head = update_branch(transport, repo=repo, number=adoption["pull"], head=head)
-    if new_head is None:
-        return {"state": "open"}
-    if new_head == head:
-        return {"state": "adopt_conflicted"}
-    if before_update is not None:
-        before_update(new_head)
-    return {"state": "adopt_refreshed", "head": new_head}
-
-
 def update_branch(transport: Transport, *, repo: str, number: int, head: str) -> str | None:
     """Ask GitHub to merge the base into a pull request's branch: its update-branch operation pinned
     to `head` (`expected_head_sha`), so a head pushed after the caller's read is never updated;

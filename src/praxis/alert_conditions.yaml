@@ -140,6 +140,18 @@ unclaimable-agent-jobs:
     or retire the item.
   unmeasured_action: Check that the box's Praxis reports unclaimable_agent_jobs and that its worker passes
     run; until then stranded agent jobs cannot page.
+ledger-unbalanced:
+  metric: ledger_unbalanced
+  above: 0
+  dedup_minutes: 360
+  action: Open the named item's history on the issue ledger page. Fix the path that moved the item
+    without writing the transition to its history.
+ledger-items-lost:
+  metric: ledger_items_lost
+  above: 0
+  dedup_minutes: 360
+  action: The ledger has fewer rows, but Praxis has no deletion path. Identify the statement that
+    removed the rows and restore them.
 praxis-base-checks-red:
   metric: base_checks_red_24h
   each: true
