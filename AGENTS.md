@@ -16,8 +16,8 @@ Never commit or write in an issue:
 - prices, budgets, vendor terms, or anything naming a customer
 
 Deployment facts belong in the operator's own private configuration. Code here
-reads them from config; it never contains them. `scripts/check_publication.py`
-runs in CI as a backstop, not as the control.
+reads them from config; it never contains them. The shared
+Gitleaks scan runs in CI as a backstop, not as the control.
 
 ## What belongs here
 
@@ -32,7 +32,7 @@ private copy is deleted in the same change that starts using the package.
 - Deterministic by default: no model call in any path that orders work, gates a
   merge, or computes a reported number. A test fails if such a path calls a model.
 - Fail closed: an unknown is a refusal with a recorded reason, never headroom.
-- Run before pushing: `ruff check . && pytest -q && python scripts/check_publication.py`
+- Run before pushing: `ruff check . && pytest -q`
 
 ## Staying small
 

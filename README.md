@@ -86,7 +86,6 @@ repository's copy differs.
 python -m pip install -e ".[dev]"
 ruff check .
 pytest -q
-python scripts/check_publication.py
 ```
 
 ## License
@@ -115,10 +114,14 @@ The separate `v<version>` release tags leave version discovery unchanged. Use a
 full clone with tags when building from Git. On an untagged clone, run
 `python src/praxis/release_channel.py ensure-version-anchor` before building.
 
-The release workflow uses `nousergon_lib.review_policy` and the merged PR's complexity
-label to determine whether it needs a review record. When policy allows a waiver, the
-workflow records the waived PR number in the run log and release notes. Praxis labels
-the PRs it opens from the work item's complexity.
+The release workflow verifies every change since the last release. It reads the
+`Source SHA` of the latest published release, confirms that commit is an ancestor of
+the main SHA, and requires each commit on main's first-parent line since then to be a
+merged PR. For each PR it uses `nousergon_lib.review_policy` and the PR's complexity
+label to determine whether it needs a review record, and refuses the release, naming
+each PR, if any lacks one. The first release of a repository with no releases verifies
+the PR merged at the main SHA alone. The run log and release notes list each PR's review
+URL or waived PR number. Praxis labels the PRs it opens from the work item's complexity.
 
 When review is required, the reviewing agent captures the full PR head SHA and reviews that commit from
 a different model family than the author. With the development dependencies

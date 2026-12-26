@@ -40,6 +40,9 @@ class Claim:
     #: The review retry the item's last outcome left (`REVIEW_RETRY`): its pushed draft and how many
     #: review steps in a row gave no valid verdict, or None.
     review_retry: dict[str, Any] | None = None
+    #: Whether this lane drafted the item's last counted failure (`ledger_sql.LAST_DRAFTER_RETRY`):
+    #: a retry by its last drafter, as the claim's history entry records it.
+    last_drafter_retry: bool = False
 
 
 @dataclass(frozen=True)

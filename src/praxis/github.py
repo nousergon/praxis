@@ -13,11 +13,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Collection, Iterable, Mapping
-from typing import Any, Literal, NamedTuple, TypeGuard, cast
+from typing import Any, Literal, NamedTuple, cast
 
 from nousergon_lib.review_policy import COMPLEXITY_LABEL_PREFIX, complexity_of
 
 from praxis import issue_spec
+from praxis.guards import is_dict, is_list
 from praxis.records import (
     COMPLEXITIES,
     SHA,
@@ -86,14 +87,6 @@ def http_error(code: int, headers: Mapping[str, str], now: float) -> GitHubError
                        retry_at=None if at is None else min(at, now + RETRY_CAP_SECONDS))
 
 
-def _is_dict(value: object) -> TypeGuard[dict[str, Any]]:
-    return isinstance(value, dict)
-
-
-def _is_list(value: object) -> TypeGuard[list[object]]:
-    return isinstance(value, list)
-
-
 def http_transport(token: str, api: str = API) -> Transport:
     """The real transport: one request to GitHub with the operator's token, its JSON answer decoded."""
 
@@ -128,7 +121,7 @@ def repository_file(transport: Transport, repo: str, path: str, revision: str) -
     """Read a regular UTF-8 file from the repository at a specific commit."""
     query = urllib.parse.urlencode({"ref": revision})
     row = transport("GET", f"/repos/{repo}/contents/{urllib.parse.quote(path)}?{query}", None)
-    if (not _is_dict(row) or row.get("type") != "file" or row.get("encoding") != "base64"
+    if (not is_dict(row) or row.get("type") != "file" or row.get("encoding") != "base64"
             or not isinstance(row.get("content"), str)):
         raise GitHubError("repository file is unreadable")
     try:
@@ -138,11 +131,11 @@ def repository_file(transport: Transport, repo: str, path: str, revision: str) -
 
 
 def _label_names(rows: object) -> list[str]:
-    if not _is_list(rows):
+    if not is_list(rows):
         raise GitHubError("GitHub did not return pull request labels")
     names: list[str] = []
     for row in rows:
-        if not _is_dict(row) or not isinstance(name := row.get("name"), str):
+        if not is_dict(row) or not isinstance(name := row.get("name"), str):
             raise GitHubError("GitHub returned a malformed pull request label")
         names.append(name)
     return names
@@ -203,7 +196,7 @@ def open_pull_request(transport: Transport, *, repo: str, head: str, base: str, 
     reconciliation; the merge handoff (`merge_when_ready`) runs from the state step."""
     created = transport("POST", f"/repos/{repo}/pulls",
                         {"title": title, "head": head, "base": base, "body": body})
-    if not _is_dict(created):
+    if not is_dict(created):
         raise GitHubError("the create response was not a pull request")
     number = created.get("number")
     if type(number) is not int or number < 1:
@@ -224,9 +217,9 @@ def find_pull(transport: Transport, *, repo: str, branch: str, base: str) -> dic
     query = urllib.parse.urlencode({"state": "all", "head": f"{owner}:{branch}", "base": base,
                                     "per_page": 100})
     found = transport("GET", f"/repos/{repo}/pulls?{query}", None)
-    if not _is_list(found):
+    if not is_list(found):
         raise GitHubError("the pull request list was not returned")
-    pulls = [row for row in found if _is_dict(row)]
+    pulls = [row for row in found if is_dict(row)]
     if len(pulls) != len(found):
         raise GitHubError("the pull request list held an entry that is not a pull request")
     if not pulls:
@@ -257,16 +250,16 @@ def _stop_auto_merge(transport: Transport, *, pull: dict[str, Any]) -> None:
     """Turn auto-merge off on a pull request that has it on, confirmed by GitHub's answer. Called
     only by `release`, which first decides whose auto-merge it is."""
     node = pull.get("node_id")
-    if not _is_dict(pull.get("auto_merge")):
+    if not is_dict(pull.get("auto_merge")):
         return
     if not isinstance(node, str) or not node:
         raise GitHubError("the pull request was not returned")
     answer = transport("POST", "/graphql", {"query": DISABLE_AUTO_MERGE, "variables": {"id": node}})
     # Confirmed off only by GitHub's own answer: the mutation's pull request with no auto-merge.
-    data = answer.get("data") if _is_dict(answer) else None
-    disabled = data.get("disablePullRequestAutoMerge") if _is_dict(data) else None
-    request = disabled.get("pullRequest") if _is_dict(disabled) else None
-    if (not _is_dict(answer) or answer.get("errors") or not _is_dict(request)
+    data = answer.get("data") if is_dict(answer) else None
+    disabled = data.get("disablePullRequestAutoMerge") if is_dict(data) else None
+    request = disabled.get("pullRequest") if is_dict(disabled) else None
+    if (not is_dict(answer) or answer.get("errors") or not is_dict(request)
             or "autoMergeRequest" not in request or request["autoMergeRequest"] is not None):
         raise GitHubError("GitHub did not turn off auto-merge")
 
@@ -291,7 +284,7 @@ HANDED_OFF = "handed off: "
 
 def _login(user: object) -> str | None:
     """The login of a GitHub user object (an actor, `merged_by`, `enabled_by`), or None unread."""
-    login = user.get("login") if _is_dict(user) else None
+    login = user.get("login") if is_dict(user) else None
     return login if isinstance(login, str) and login else None
 
 
@@ -322,7 +315,7 @@ def release(transport: Transport, *, repo: str, number: int, pull: dict[str, Any
     person whose handoff was left ("" when none). `pull` reads auto-merge off once it is."""
     acted, handoff = False, ""
     request = pull.get("auto_merge")
-    if _is_dict(request):
+    if is_dict(request):
         enabler = _login(request.get("enabled_by"))
         if enabler is None or not own:
             raise HoldUnconfirmed("who turned on auto-merge is unreadable")
@@ -382,10 +375,10 @@ def _dequeue(transport: Transport, pull: dict[str, Any]) -> None:
         raise HoldUnconfirmed("the pull request was not returned")
     answer = transport("POST", "/graphql", {"query": DEQUEUE_PULL_REQUEST, "variables": {"id": node}})
     # Confirmed out only by GitHub's own answer: the mutation's removed queue entry, and no error.
-    data = answer.get("data") if _is_dict(answer) else None
-    removed = data.get("dequeuePullRequest") if _is_dict(data) else None
-    entry = removed.get("mergeQueueEntry") if _is_dict(removed) else None
-    if not _is_dict(answer) or answer.get("errors") or not _is_dict(entry) or not entry.get("id"):
+    data = answer.get("data") if is_dict(answer) else None
+    removed = data.get("dequeuePullRequest") if is_dict(data) else None
+    entry = removed.get("mergeQueueEntry") if is_dict(removed) else None
+    if not is_dict(answer) or answer.get("errors") or not is_dict(entry) or not entry.get("id"):
         raise HoldUnconfirmed("GitHub did not remove the pull request from its merge queue")
 
 
@@ -396,7 +389,7 @@ def _merged_read(transport: Transport, repo: str, number: int) -> dict[str, Any]
         read = transport("GET", f"/repos/{repo}/pulls/{number}", None)
     except GitHubError:
         return None
-    if not _is_dict(read):
+    if not is_dict(read):
         return None
     merged_at = read.get("merged_at")
     merged = read.get("merged") is True or (isinstance(merged_at, str) and bool(merged_at))
@@ -411,25 +404,25 @@ def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
     already on is left as it is. Returns `auto_merge`, or the merge request's status (pending,
     enqueued or merged). Anything else GitHub answers is a `GitHubError`. `pull` is the pull request
     as the caller already read it (the state step reads it once)."""
-    if not _is_dict(pull):
+    if not is_dict(pull):
         raise GitHubError("the pull request was not returned")
     node = pull.get("node_id")
     if not isinstance(node, str) or not node:
         raise GitHubError("the pull request was not returned")
-    if _is_dict(pull.get("auto_merge")):
+    if is_dict(pull.get("auto_merge")):
         return "auto_merge"
     answer = transport("POST", "/graphql", {"query": ENABLE_AUTO_MERGE,
                                             "variables": {"id": node, "head": sha}})
-    errors = answer.get("errors") if _is_dict(answer) else None
+    errors = answer.get("errors") if is_dict(answer) else None
     if not errors:
-        data = answer.get("data") if _is_dict(answer) else None
-        enabled = data.get("enablePullRequestAutoMerge") if _is_dict(data) else None
-        request = enabled.get("pullRequest") if _is_dict(enabled) else None
-        if _is_dict(request) and _is_dict(request.get("autoMergeRequest")):
+        data = answer.get("data") if is_dict(answer) else None
+        enabled = data.get("enablePullRequestAutoMerge") if is_dict(data) else None
+        request = enabled.get("pullRequest") if is_dict(enabled) else None
+        if is_dict(request) and is_dict(request.get("autoMergeRequest")):
             return "auto_merge"
         raise GitHubError("GitHub did not turn on auto-merge")
-    listed: list[object] = errors if _is_list(errors) else []
-    messages = [str(error.get("message") or "") if _is_dict(error) else "" for error in listed]
+    listed: list[object] = errors if is_list(errors) else []
+    messages = [str(error.get("message") or "") if is_dict(error) else "" for error in listed]
     if not messages or not all(ALREADY_MERGEABLE.fullmatch(message) for message in messages):
         raise GitHubError("GitHub refused auto-merge")
     try:
@@ -439,7 +432,7 @@ def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
         if exc.status == 409:  # a request for this pull request is already pending
             return "pending"
         raise
-    status = queued.get("status") if _is_dict(queued) else None
+    status = queued.get("status") if is_dict(queued) else None
     if status not in ("pending", "enqueued", "merged"):
         raise GitHubError("GitHub did not accept the merge request")
     return str(status)
@@ -462,11 +455,11 @@ class RequiredCheck(NamedTuple):
 
 
 def _required(rows: object, app_key: str) -> set[RequiredCheck]:
-    if not _is_list(rows):
+    if not is_list(rows):
         raise GitHubError("the required status checks were not returned")
     checks: set[RequiredCheck] = set()
     for row in rows:
-        if not _is_dict(row) or not isinstance(row.get("context"), str) or not row["context"]:
+        if not is_dict(row) or not isinstance(row.get("context"), str) or not row["context"]:
             raise GitHubError("a required status check has no context")
         source = row.get(app_key)
         if source is not None and type(source) is not int:
@@ -480,8 +473,8 @@ def _pages(transport: Transport, path: str, *, key: str | None = None) -> Iterab
     page = 1
     while True:
         answer = transport("GET", f"{path}{separator}per_page=100&page={page}", None)
-        rows = answer.get(key) if key is not None and _is_dict(answer) else answer
-        if not _is_list(rows):
+        rows = answer.get(key) if key is not None and is_dict(answer) else answer
+        if not is_list(rows):
             raise GitHubError("GitHub did not return a page of results")
         yield from rows
         if len(rows) < 100:
@@ -494,23 +487,23 @@ def required_checks(transport: Transport, *, repo: str, branch: str) -> set[Requ
     path = f"branches/{urllib.parse.quote(branch, safe='')}"
     contexts: set[RequiredCheck] = set()
     for row in _pages(transport, f"/repos/{repo}/rules/{path}"):
-        if _is_dict(row) and row.get("type") == "required_status_checks":
+        if is_dict(row) and row.get("type") == "required_status_checks":
             parameters = row.get("parameters")
-            checks = parameters.get("required_status_checks") if _is_dict(parameters) else None
+            checks = parameters.get("required_status_checks") if is_dict(parameters) else None
             contexts |= _required(checks, "integration_id")
     if contexts:
         return contexts
     answer = transport("GET", f"/repos/{repo}/{path}", None)
-    protection = answer.get("protection") if _is_dict(answer) else None
-    if not _is_dict(protection):
+    protection = answer.get("protection") if is_dict(answer) else None
+    if not is_dict(protection):
         raise GitHubError("classic branch protection is unreadable")
     classic = protection.get("required_status_checks")
-    if not _is_dict(classic):
+    if not is_dict(classic):
         raise GitHubError("classic required status checks are unreadable")
     if "checks" in classic:
         return _required(classic["checks"], "app_id")
     listed = classic.get("contexts")
-    if not _is_list(listed):
+    if not is_list(listed):
         raise GitHubError("classic required status checks are unreadable")
     return _required([{"context": name} for name in listed], "app_id")
 
@@ -531,12 +524,12 @@ def red_checks(transport: Transport, *, repo: str, sha: str,
     red: set[str] = set()
     path = f"/repos/{repo}/commits/{sha}"
     for run in _pages(transport, f"{path}/check-runs?filter=latest", key="check_runs"):
-        if not _is_dict(run) or not isinstance(run.get("name"), str):
+        if not is_dict(run) or not isinstance(run.get("name"), str):
             raise GitHubError("a check run is unreadable")
         name = run["name"]
         sources = by_context.get(name, set())
         app = run.get("app")
-        app_id = app.get("id") if _is_dict(app) else None
+        app_id = app.get("id") if is_dict(app) else None
         if reported is not None:
             reported.update(RequiredCheck(name, source) for source in sources
                             if source is None or source == app_id)
@@ -547,26 +540,26 @@ def red_checks(transport: Transport, *, repo: str, sha: str,
     # The statuses endpoint is newest first. Check Runs carry App IDs directly. An App's
     # commit status instead identifies its creator by the App bot account.
     for status in _pages(transport, f"{path}/statuses"):
-        if not _is_dict(status) or not isinstance(status.get("context"), str):
+        if not is_dict(status) or not isinstance(status.get("context"), str):
             raise GitHubError("a commit status is unreadable")
         name = status["context"]
         sources = by_context.get(name, set())
         creator = status.get("creator")
-        login = str(creator.get("login") or "") if _is_dict(creator) else ""
+        login = str(creator.get("login") or "") if is_dict(creator) else ""
         if not sources or (name, login) in seen:
             continue
         seen.add((name, login))
         if reported is None and status.get("state") not in ("error", "failure"):
             continue
         matched: set[int | None] = {None} if None in sources else set()
-        bot = _is_dict(creator) and creator.get("type") == "Bot" and login.endswith("[bot]")
+        bot = is_dict(creator) and creator.get("type") == "Bot" and login.endswith("[bot]")
         if None not in sources or (reported is not None and sources != {None} and bot):
             if not bot:
                 continue
             if login not in app_ids:
                 slug = urllib.parse.quote(login.removesuffix("[bot]"), safe="")
                 app = transport("GET", f"/apps/{slug}", None)
-                app_id = app.get("id") if _is_dict(app) else None
+                app_id = app.get("id") if is_dict(app) else None
                 if type(app_id) is not int:
                     raise GitHubError("a required commit status producer is unreadable")
                 app_ids[login] = app_id
@@ -584,7 +577,7 @@ def red_checks(transport: Transport, *, repo: str, sha: str,
 def _red_required(run: dict[str, Any], sources: Collection[int | None]) -> bool:
     """Pure. Whether a check run is a terminal failure of a required check with these `sources`."""
     app = run.get("app")
-    app_id = app.get("id") if _is_dict(app) else None
+    app_id = app.get("id") if is_dict(app) else None
     return ((None in sources or app_id in sources) and run.get("status") == "completed"
             and run.get("conclusion") not in PASSING)
 
@@ -596,13 +589,13 @@ def _never_ran_the_change(transport: Transport, repo: str, run: dict[str, Any]) 
     if run.get("conclusion") == NEVER_STARTED:
         return True
     app = run.get("app")
-    if not _is_dict(app) or app.get("slug") != ACTIONS_APP or type(run.get("id")) is not int:
+    if not is_dict(app) or app.get("slug") != ACTIONS_APP or type(run.get("id")) is not int:
         return False
     job = transport("GET", f"/repos/{repo}/actions/jobs/{run['id']}", None)
-    steps = job.get("steps") if _is_dict(job) else None
-    if not _is_list(steps):
+    steps = job.get("steps") if is_dict(job) else None
+    if not is_list(steps):
         raise GitHubError("a check run's job steps are unreadable")
-    failed = [step for step in steps if _is_dict(step) and step.get("status") == "completed"
+    failed = [step for step in steps if is_dict(step) and step.get("status") == "completed"
               and step.get("conclusion") not in PASSING]
     return bool(failed) and failed[0].get("name") in RUNNER_SETUP_STEPS
 
@@ -621,7 +614,7 @@ def outside_change(transport: Transport, *, repo: str, head: str, base: str, red
         runs: dict[str, list[dict[str, Any]]] = {}
         for run in _pages(transport, f"/repos/{repo}/commits/{head}/check-runs?filter=latest",
                           key="check_runs"):
-            if not _is_dict(run) or not isinstance(run.get("name"), str):
+            if not is_dict(run) or not isinstance(run.get("name"), str):
                 raise GitHubError("a check run is unreadable")
             if run["name"] in rest and _red_required(run, by_context.get(run["name"], set())):
                 runs.setdefault(run["name"], []).append(run)
@@ -640,7 +633,7 @@ def open_check_state(transport: Transport, *, repo: str, sha: str,
     Red required checks that all failed outside the change (`outside_change`, against the pull
     request's base sha) are `base_red`; when that cannot be read, they are `checks_red` as ever."""
     base = pull.get("base")
-    branch = base.get("ref") if _is_dict(base) else None
+    branch = base.get("ref") if is_dict(base) else None
     try:
         required: set[RequiredCheck] = set()
         if isinstance(branch, str):
@@ -652,7 +645,7 @@ def open_check_state(transport: Transport, *, repo: str, sha: str,
         return "unknown", f"required checks unreadable: {exc}"
     if not red:
         return "open", ""
-    base_sha = base.get("sha") if _is_dict(base) else None
+    base_sha = base.get("sha") if is_dict(base) else None
     if isinstance(base_sha, str) and SHA.fullmatch(base_sha) and base_sha != sha:
         try:
             outside = outside_change(transport, repo=repo, head=sha, base=base_sha, red=red,
@@ -674,10 +667,10 @@ def _marked_issues(transport: Transport, path: str, since: str,
         query = urllib.parse.urlencode({"state": "all", "per_page": 100, "page": page,
                                        **({"since": since} if since else {})})
         rows = transport("GET", f"{path}?{query}", None)
-        if not _is_list(rows):
+        if not is_list(rows):
             raise GitHubError("the issue list was not returned")
         for row in rows:
-            if _is_dict(row) and "pull_request" not in row:
+            if is_dict(row) and "pull_request" not in row:
                 body = str(row.get("body") or "")
                 if refile:
                     reference = issue_spec.refile_reference(body)
@@ -708,10 +701,10 @@ def pull_state(transport: Transport, *, repo: str, number: int,
     the pull request says."""
     if pull is UNREAD:
         pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
-    if not _is_dict(pull):
+    if not is_dict(pull):
         return "unknown"
     source = pull.get("head")
-    if expected_head is not None and (not _is_dict(source) or source.get("sha") != expected_head):
+    if expected_head is not None and (not is_dict(source) or source.get("sha") != expected_head):
         return "unknown"
     merged_at = pull.get("merged_at")
     if pull.get("merged") is True or (isinstance(merged_at, str) and merged_at):
@@ -738,7 +731,7 @@ def _merge_queue_entry(transport: Transport, repo: str, number: int) -> tuple[st
     # Every page: a long-lived pull request's queue events can sit past the first 100. A failed or
     # malformed read raises, so the item waits for the next pass rather than reading as unknown.
     events = [event for event in _pages(transport, f"/repos/{repo}/issues/{number}/timeline")
-              if _is_dict(event)]
+              if is_dict(event)]
 
     def latest(name: str) -> tuple[str, str | None]:
         return max(((str(event.get("created_at") or ""), _login(event.get("actor"))) for event in events
@@ -756,7 +749,7 @@ def _conflicting(pull: dict[str, Any]) -> bool:
 
 def _superseded(transport: Transport, repo: str, number: int) -> bool:
     """Whether the pull request carries the `SUPERSEDED` comment."""
-    return any(_is_dict(comment) and comment.get("body") == SUPERSEDED
+    return any(is_dict(comment) and comment.get("body") == SUPERSEDED
                for comment in _pages(transport, f"/repos/{repo}/issues/{number}/comments"))
 
 
@@ -777,7 +770,7 @@ def supersede_conflict(transport: Transport, *, repo: str, number: int, pull: di
     the required checks, which say nothing about a
     conflict."""
     source = pull.get("head")
-    if (not _is_dict(source) or source.get("sha") != head or state not in ("open", "ejected")
+    if (not is_dict(source) or source.get("sha") != head or state not in ("open", "ejected")
             or not _conflicting(pull)):
         return state
     release(transport, repo=repo, number=number, pull=pull, own=own, queue=False)
@@ -785,9 +778,9 @@ def supersede_conflict(transport: Transport, *, repo: str, number: int, pull: di
         transport("POST", f"/repos/{repo}/issues/{number}/comments", {"body": SUPERSEDED})
     final = transport("GET", f"/repos/{repo}/pulls/{number}", None)
     after = pull_state(transport, repo=repo, number=number, expected_head=head, pull=final)
-    if after not in ("open", "ejected") or not _is_dict(final):
+    if after not in ("open", "ejected") or not is_dict(final):
         return after
-    landable = (not _conflicting(final) or _is_dict(final.get("auto_merge"))
+    landable = (not _conflicting(final) or is_dict(final.get("auto_merge"))
                 or (after == "open" and _merge_queue(transport, repo, number) != "never"))
     return "open" if landable else "conflicted"
 
@@ -805,8 +798,8 @@ def update_branch(transport: Transport, *, repo: str, number: int, head: str) ->
         if exc.status != 422:
             raise
         current = transport("GET", f"/repos/{repo}/pulls/{number}", None)
-        moved = current.get("head") if _is_dict(current) else None
-        new_head = moved.get("sha") if _is_dict(moved) else None
+        moved = current.get("head") if is_dict(current) else None
+        new_head = moved.get("sha") if is_dict(moved) else None
         if not isinstance(new_head, str) or not SHA.fullmatch(new_head):
             raise GitHubError("HTTP 422", 422) from None
         return new_head
@@ -838,16 +831,16 @@ def update_behind(transport: Transport, *, repo: str, number: int, pull: dict[st
     source = pull.get("head")
     if (pull.get("state") != "open" or pull.get("draft") is not False
             or pull.get("mergeable_state") not in ("behind", "blocked")
-            or not _is_dict(source) or source.get("sha") != head):
+            or not is_dict(source) or source.get("sha") != head):
         return False
     base = pull.get("base")
-    branch = base.get("ref") if _is_dict(base) else None
+    branch = base.get("ref") if is_dict(base) else None
     if updated and pull.get("mergeable_state") == "behind" and isinstance(branch, str) and branch \
             and red_checks(transport, repo=repo, sha=head,
                            required=required_checks(transport, repo=repo, branch=branch)):
         return False
     if pull.get("mergeable_state") == "blocked":
-        base_sha = base.get("sha") if _is_dict(base) else None
+        base_sha = base.get("sha") if is_dict(base) else None
         if (not isinstance(branch, str) or not branch
                 or not isinstance(base_sha, str) or not SHA.fullmatch(base_sha)):
             return False
@@ -857,7 +850,7 @@ def update_behind(transport: Transport, *, repo: str, number: int, pull: dict[st
                 or not required - reported:
             return False
         compared = transport("GET", f"/repos/{repo}/compare/{base_sha}...{head}", None)
-        behind = compared.get("behind_by") if _is_dict(compared) else None
+        behind = compared.get("behind_by") if is_dict(compared) else None
         if type(behind) is not int or behind <= 0:
             return False
     return update_branch(transport, repo=repo, number=number, head=head) != head
@@ -867,21 +860,21 @@ def update_parent(transport: Transport, *, repo: str, pull: dict[str, Any], head
     """The base commit GitHub's update-branch merged, when the pull request's head moved from the
     recorded `head` by a commit shaped like that merge: exactly two parents, `head` first, then a
     commit the base branch contains. None otherwise. The shape is provenance only: the caller
-    proves the content (`adapters.update_merge_refusal`) before following the head."""
+    proves the content (`checkout.update_merge_refusal`) before following the head."""
     source, target = pull.get("head"), pull.get("base")
-    new = source.get("sha") if _is_dict(source) else None
-    base = target.get("ref") if _is_dict(target) else None
+    new = source.get("sha") if is_dict(source) else None
+    base = target.get("ref") if is_dict(target) else None
     if (not isinstance(new, str) or not SHA.fullmatch(new) or new == head
             or not isinstance(base, str) or not base):
         return None
     commit = transport("GET", f"/repos/{repo}/commits/{new}", None)
-    parents = commit.get("parents") if _is_dict(commit) else None
-    shas = [row.get("sha") for row in parents if _is_dict(row)] if _is_list(parents) else []
+    parents = commit.get("parents") if is_dict(commit) else None
+    shas = [row.get("sha") for row in parents if is_dict(row)] if is_list(parents) else []
     if len(shas) != 2 or shas[0] != head or not isinstance(shas[1], str) or not SHA.fullmatch(shas[1]):
         return None
     spec = urllib.parse.quote(f"{shas[1]}...{base}", safe="/.")
     compared = transport("GET", f"/repos/{repo}/compare/{spec}", None)
-    if not _is_dict(compared) or compared.get("status") not in ("ahead", "identical"):
+    if not is_dict(compared) or compared.get("status") not in ("ahead", "identical"):
         return None
     return shas[1]
 
@@ -908,9 +901,9 @@ def _posted_comment(transport: Transport, path: str, comment: str) -> dict[str, 
     risk a second post."""
     for page in range(1, COMMENT_PAGES_MAX + 1):
         listed = transport("GET", f"{path}/comments?per_page={COMMENT_PAGE}&page={page}", None)
-        if not _is_list(listed):
+        if not is_list(listed):
             raise GitHubError("the comment listing was not returned")
-        found = next((row for row in listed if _is_dict(row) and row.get("body") == comment), None)
+        found = next((row for row in listed if is_dict(row) and row.get("body") == comment), None)
         if found is not None or len(listed) < COMMENT_PAGE:
             return found
     raise GitHubError(f"the tracker issue lists more than {COMMENT_PAGE * COMMENT_PAGES_MAX} comments")
@@ -940,7 +933,7 @@ def unlabel(transport: Transport, repo: str, number: int, label: str) -> None:
 def read_issue(transport: Transport, tracker: str, number: int) -> dict[str, Any]:
     """Read one tracker issue from GitHub."""
     issue = transport("GET", f"/repos/{tracker}/issues/{number}", None)
-    if not _is_dict(issue):
+    if not is_dict(issue):
         raise GitHubError("the issue was not returned")
     return issue
 
@@ -948,7 +941,7 @@ def read_issue(transport: Transport, tracker: str, number: int) -> dict[str, Any
 def read_pull(transport: Transport, repo: str, number: int) -> dict[str, Any]:
     """Read one pull request from GitHub."""
     pull = transport("GET", f"/repos/{repo}/pulls/{number}", None)
-    if not _is_dict(pull):
+    if not is_dict(pull):
         raise GitHubError("the pull request was not returned")
     return pull
 
@@ -957,27 +950,25 @@ def commit_messages(transport: Transport, repo: str, number: int) -> list[str]:
     """Every commit message of a pull request (GitHub lists at most 250), oldest first."""
     rows = list(_pages(transport, f"/repos/{repo}/pulls/{number}/commits"))
     return [str(cast(dict[str, Any], row.get("commit") or {}).get("message") or "")
-            for row in rows if _is_dict(row)]
+            for row in rows if is_dict(row)]
 
 
 def issue_comments(transport: Transport, repo: str, number: int) -> list[dict[str, Any]]:
     """Every comment on an issue, oldest first, as GitHub pages them."""
-    return [row for row in _pages(transport, f"/repos/{repo}/issues/{number}/comments") if _is_dict(row)]
+    return [row for row in _pages(transport, f"/repos/{repo}/issues/{number}/comments") if is_dict(row)]
 
 
-def issues_with_label(
-    transport: Transport, tracker: str, label: str, *, state: str = "open",
-) -> list[dict[str, Any]]:
-    """Read a complete, bounded listing of tracker issues with the given label and state filter."""
+def issues_with_label(transport: Transport, tracker: str, label: str) -> list[dict[str, Any]]:
+    """Read a complete, bounded listing of the tracker's open issues with the given label."""
     issues: list[dict[str, Any]] = []
     seen: set[int] = set()
     for page in range(1, 21):
-        query = urllib.parse.urlencode({"state": state, "labels": label, "per_page": 100, "page": page})
+        query = urllib.parse.urlencode({"state": "open", "labels": label, "per_page": 100, "page": page})
         rows = transport("GET", f"/repos/{tracker}/issues?{query}", None)
-        if not _is_list(rows) or len(rows) > 100:
+        if not is_list(rows) or len(rows) > 100:
             raise GitHubError("invalid tracker issue listing")
         for row in rows:
-            if not _is_dict(row):
+            if not is_dict(row):
                 raise GitHubError("invalid tracker issue listing")
             number = row.get("number")
             if type(number) is not int or number < 1 or number in seen:
@@ -988,40 +979,6 @@ def issues_with_label(
         if len(rows) < 100:
             return issues
     raise GitHubError("tracker issue listing exceeded its page bound")
-
-
-class IssueTracker:
-    """Read and write labeled tracker issues through the operator's GitHub transport."""
-
-    def __init__(self, transport: Transport, repo: str, label: str) -> None:
-        self.transport = transport
-        self.repo = repo
-        self.label = label
-        self.issues = f"/repos/{repo}/issues"
-
-    def marked(self) -> list[dict[str, object]]:
-        """Read marked issues in every state, excluding pull requests."""
-        return issues_with_label(self.transport, self.repo, self.label, state="all")
-
-    def create(self, payload: dict[str, object]) -> int:
-        number = cast(dict[str, object], self.transport("POST", self.issues, payload)).get("number")
-        if type(number) is not int:
-            raise TypeError("no issue number in the response")
-        return number
-
-    def update(self, number: int, payload: dict[str, object]) -> None:
-        self.transport("PATCH", f"{self.issues}/{number}", payload)
-
-    def comments(self, number: int) -> list[dict[str, object]]:
-        return cast(list[dict[str, object]], self.transport(
-            "GET", f"{self.issues}/{number}/comments?per_page={COMMENT_PAGE}", None,
-        ))
-
-    def comment(self, number: int, body: str) -> None:
-        self.transport("POST", f"{self.issues}/{number}/comments", {"body": body})
-
-    def edit_comment(self, comment_id: int, body: str) -> None:
-        self.transport("PATCH", f"{self.issues}/comments/{comment_id}", {"body": body})
 
 
 def close_issue(transport: Transport, tracker: str, request: Mapping[str, object]) -> dict[str, Any]:
@@ -1044,7 +1001,7 @@ def close_issue(transport: Transport, tracker: str, request: Mapping[str, object
         posted = _posted_comment(transport, path, comment)
         if posted is None:
             posted = transport("POST", f"{path}/comments", {"body": comment})
-        receipt["comment_url"] = posted.get("html_url") if _is_dict(posted) else None
+        receipt["comment_url"] = posted.get("html_url") if is_dict(posted) else None
         transport("PATCH", path, {"state": "closed", "state_reason": "completed"})
     receipt["closed"] = read_issue(transport, tracker, number).get("state") == "closed"
     return receipt
@@ -1110,10 +1067,10 @@ def _last_comment(transport: Transport, path: str, count: object) -> str:
         return ""
     page = (count - 1) // COMMENT_PAGE + 1
     listed = transport("GET", f"{path}/comments?per_page={COMMENT_PAGE}&page={page}", None)
-    if not _is_list(listed):
+    if not is_list(listed):
         raise GitHubError("the comment listing was not returned")
     last = listed[-1] if listed else None
-    return str(last.get("body") or "") if _is_dict(last) else ""
+    return str(last.get("body") or "") if is_dict(last) else ""
 
 
 def tracker_closed(transport: Transport, tracker: str, *, item_tracker: str, issue: int) -> str | None:
@@ -1155,7 +1112,7 @@ def unarmed_open(transport: Transport, *, repo: str, number: int) -> bool:
 
     try:
         read = transport("GET", f"/repos/{repo}/pulls/{number}", None)
-        if (not _is_dict(read) or read.get("state") != "open" or read.get("merged") is not False
+        if (not is_dict(read) or read.get("state") != "open" or read.get("merged") is not False
                 or read.get("merged_at") or "auto_merge" not in read or read["auto_merge"] is not None):
             return False
         return _merge_queue_entry(transport, repo, number)[0] != "queued"
@@ -1198,10 +1155,10 @@ def close_earlier_drafts(transport: Transport, *, repo: str, pull: int, item_tra
         # skip a draft read page by page.
         drafts: list[int] = []
         for row in list(_pages(transport, f"/repos/{repo}/pulls?state=open")):
-            head = row.get("head") if _is_dict(row) else None
-            number = row.get("number") if _is_dict(row) else None
-            ref = head.get("ref") if _is_dict(head) else None
-            if (_is_dict(row) and type(number) is int and number != pull and row.get("title") == title
+            head = row.get("head") if is_dict(row) else None
+            number = row.get("number") if is_dict(row) else None
+            ref = head.get("ref") if is_dict(head) else None
+            if (is_dict(row) and type(number) is int and number != pull and row.get("title") == title
                     and isinstance(ref, str) and ref.startswith(BRANCH_PREFIX)):
                 drafts.append(number)
         for number in drafts:
@@ -1226,7 +1183,7 @@ def file_issues(transport: Transport, tracker: str, number: int,
     if "pull_request" in original:
         raise ValueError("a proposal never closes a pull request")
     listed = original.get("labels")
-    labels = [str(label.get("name")) for label in (listed if _is_list(listed) else []) if _is_dict(label)]
+    labels = [str(label.get("name")) for label in (listed if is_list(listed) else []) if is_dict(label)]
     if not any(label.startswith(COMPLEXITY_LABEL_PREFIX) for label in labels):
         labels.append(COMPLEXITY_LABEL_PREFIX + "mid")
     # The original's creation time precedes every possible replacement, including a partial retry.
@@ -1242,7 +1199,7 @@ def file_issues(transport: Transport, tracker: str, number: int,
                 "body": f"{record.body()}\n\nReplaces #{number}.\n{marker}",
                 "labels": labels,
             })
-            child = created if _is_dict(created) else {}
+            child = created if is_dict(created) else {}
         child_number = child.get("number")
         if type(child_number) is not int or not child.get("html_url"):
             raise GitHubError("the replacement receipt carried no issue number or link")

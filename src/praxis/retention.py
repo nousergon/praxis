@@ -53,7 +53,7 @@ GATE_CACHE_MAX_BYTES = 4 * 1024**3
 #: The directories of an agent CLI home that hold its per-call session and log files. Nothing else in
 #: a home is read, so its credentials and configuration are never removed.
 CLI_LOGS = ("sessions", "log")
-#: A claim worktree is named by its claim token (`adapters.GitAdapters.context`); any other entry is
+#: A claim worktree is named by its claim token (`adapter_process.AdapterProcess.context`); any other entry is
 #: not one, and is left.
 TOKEN = re.compile(r"[a-zA-Z0-9-]{1,64}")
 #: The file in the gate cache naming the sweep day uv's cache was last pruned.
@@ -74,7 +74,7 @@ COMPACTED_DAY = "praxis-gc-day"
 CHECKOUT_LOCK = "praxis.lock"
 #: `git gc` on one checkout ends well within one idle tick.
 GIT_GC_SECONDS = 900
-#: A killed clone's staging directory beside the checkouts (`adapters.checkout`: `tempfile`'s
+#: A killed clone's staging directory beside the checkouts (`checkout.checkout`: `tempfile`'s
 #: `.<name>-<8 random characters>`). A routed checkout's own name is never one (`stale`'s `keep`).
 CLONE_STAGING = re.compile(r"\.[^/]+-[a-z0-9_]{8}")
 #: A worker process's cycle report (`host.cycle`: `<lane>-<pid>.json`), read once right after the

@@ -67,6 +67,12 @@ class DailyLedger(LedgerBase):
             WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
               AND h->>'stage'='needs_fix' AND h->>'reason_code'=%s""",
                                          (ENGINE, start, end, REVIEW_EXHAUSTED))[0]["n"]
+        # Claims its last drafter took because no other lane that may draft the item had a free slot.
+        result["last_drafter_retries"] = self._execute("""
+            SELECT count(*) AS n FROM praxis.issue_ledger, jsonb_array_elements(history) h
+            WHERE engine=%s AND (h->>'at')::timestamptz >= %s AND (h->>'at')::timestamptz < %s
+              AND h->>'stage'='claimed' AND h @> '{"last_drafter_retry": true}'""",
+                                                       (ENGINE, start, end))[0]["n"]
         result["ready"] = self._execute("SELECT count(*) AS n FROM praxis.issue_ledger WHERE engine=%s AND "
                                         "stage='ready'", (ENGINE,))[0]["n"]
         result["complete_day"] = end <= datetime.now(UTC)

@@ -28,11 +28,8 @@ from test_runner import MODELS, Adapters
 from test_runner_ledger import READY, later, requeue
 from test_runner_ledger import ledger as ledger
 
-from praxis.adapters import (
-    REJECTED,
-    REVIEW_DIFF_BYTES,
-    GitAdapters,
-)
+from praxis.adapters import GitAdapters
+from praxis.brief import REJECTED, REVIEW_DIFF_BYTES
 from praxis.ledger import Ledger
 from praxis.models import table
 from praxis.reasons import code

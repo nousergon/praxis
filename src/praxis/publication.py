@@ -13,17 +13,15 @@ import re
 from collections.abc import Mapping
 from typing import Any, TypeGuard
 
+from praxis.guards import is_list
+
 
 def _is_dict(value: object) -> TypeGuard[Mapping[object, object]]:
     return isinstance(value, dict)
 
 
-def _is_list(value: object) -> TypeGuard[list[object]]:
-    return isinstance(value, list)
-
 #: Generic deployment-fact shapes. They name no private system; the operator's configured
 #: `publication_patterns` add the facts only it knows (its buckets, paths, hosts, rulings).
-#: `scripts/check_publication.py` reads these same patterns for the repository's own files.
 PATTERNS: dict[str, str] = {
     "cloud resource name": r"arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:\d{12}:",
     "cloud account id": r"(?i)account[^\n]{0,20}\b\d{12}\b",
@@ -67,7 +65,7 @@ def text_findings(specification: dict[str, Any], operator: object) -> list[str]:
         elif _is_dict(value):
             for v in value.values():
                 strings(v)
-        elif _is_list(value):
+        elif is_list(value):
             for v in value:
                 strings(v)
     strings(specification)
@@ -90,7 +88,7 @@ def decide(specification: dict[str, Any], config: dict[str, Any]) -> tuple[str, 
     operator's `public_repos` and its issue text passes the publication check; otherwise "private"."""
     try:
         public: object = config.get("public_repos")
-        if not _is_list(public) or not all(isinstance(r, str) for r in public):
+        if not is_list(public) or not all(isinstance(r, str) for r in public):
             return "private", "private: public_repos is not configured"
         target = specification.get("target_repo") or specification.get("repo")
         if not isinstance(target, str) or target not in public:

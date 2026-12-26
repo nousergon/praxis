@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast
 
 from praxis.chat import RequestTooLarge, SpendLineReached
 from praxis.credit import CreditClosed
+from praxis.guards import is_list
 from praxis.reasons import SPEND_LINE_STOP, SPEND_SHARE_WAIT
 from praxis.records import GATE_PHASES
 from praxis.review_findings import editable, finding_tests
@@ -117,12 +118,8 @@ class SpendShareClosed(CreditClosed):
     like a closed credit, but its reason (`SPEND_SHARE_WAIT`) never says the provider refused."""
 
 
-def _is_list(value: object) -> TypeGuard[list[object]]:
-    return isinstance(value, list)
-
-
 def _is_block_list(value: object) -> TypeGuard[list[dict[str, Any]]]:
-    return _is_list(value) and all(isinstance(b, dict) for b in value)
+    return is_list(value) and all(isinstance(b, dict) for b in value)
 
 
 class Messages(Protocol):
@@ -167,6 +164,9 @@ COMPACT_AT = 300_000
 COMPACT_TO = 150_000
 #: What stands in for an elided tool result or call argument.
 ELIDED = "[elided to fit the request cap; read_file gives the current text]"
+#: What stands in for an old turn's elided reasoning: the block stays, so the turn keeps its shape and
+#: still goes back with a `reasoning_content`.
+THOUGHT_ELIDED = "[earlier reasoning elided to fit the request cap]"
 
 
 class ToolRefused(ValueError):
@@ -176,14 +176,19 @@ class ToolRefused(ValueError):
 
 
 def compact(messages: list[dict[str, Any]]) -> int:
-    """Elide old bulk from the conversation, in place, once it is over COMPACT_AT bytes: tool results
-    first, oldest first, then the large arguments of old tool calls, until it is at most COMPACT_TO.
-    The task turn and the latest exchange are kept whole, and every call keeps its id, name and
-    result, so the turns stay well formed. Returns the number of values elided.
+    """Elide old bulk from the conversation, in place, once it is over COMPACT_AT bytes: a thinking
+    model's old reasoning first, then tool results, then the large arguments of old tool calls, each
+    oldest first, until it is at most COMPACT_TO. The task turn and the latest exchange are kept
+    whole, so the latest turn's reasoning goes back intact, and every call keeps its id, name and
+    result and every thinking block stays, so the turns stay well formed. Returns the number of
+    values elided.
 
     Every whole-file read stayed in the conversation, so long drafts passed the request cap
     (2026-12-09: two Gemini drafts after 24 and 112 calls, another provider's after 31). A file read
-    earlier can be read again, current, so its old text is the cheapest thing to drop."""
+    earlier can be read again, current, so its old text is cheap to drop. Old reasoning is cheaper
+    still: its conclusions are already in the calls and text of its turn, nothing reads it again, and
+    losing it costs no tool call, where a dropped result may cost a re-read. It was never elided, so
+    a thinking model's drafts still passed the cap (2026-12-26: drafts after 40 to 180 turns)."""
     size = len(json.dumps(messages))
     if size <= COMPACT_AT:
         return 0
@@ -193,18 +198,19 @@ def compact(messages: list[dict[str, Any]]) -> int:
         turn_content = turn["content"]
         if _is_block_list(turn_content):
             old.extend(turn_content)
-    bulk: list[tuple[dict[str, Any], tuple[str, ...]]] = [
-        (b, ("content",)) for b in old if b.get("type") == "tool_result"
+    bulk: list[tuple[dict[str, Any], tuple[str, ...], str]] = [
+        (b, ("thinking",), THOUGHT_ELIDED) for b in old if b.get("type") == "thinking"
     ]
-    bulk.extend((b["input"], ("content", "old", "new")) for b in old if b.get("type") == "tool_use")
-    for holder, keys in bulk:
+    bulk.extend((b, ("content",), ELIDED) for b in old if b.get("type") == "tool_result")
+    bulk.extend((b["input"], ("content", "old", "new"), ELIDED) for b in old if b.get("type") == "tool_use")
+    for holder, keys, placeholder in bulk:
         for key in keys:
             value = holder.get(key)
             if size <= COMPACT_TO:
                 return elided
-            if isinstance(value, str) and len(value) > len(ELIDED):
-                size -= len(json.dumps(value)) - len(json.dumps(ELIDED))
-                holder[key] = ELIDED
+            if isinstance(value, str) and len(value) > len(placeholder):
+                size -= len(json.dumps(value)) - len(json.dumps(placeholder))
+                holder[key] = placeholder
                 elided += 1
     return elided
 

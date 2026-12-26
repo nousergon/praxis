@@ -318,10 +318,10 @@ def state(transport: Transport, payload: dict[str, Any], *, root: Path, own: str
     never re-armed; a person's handoff of it is left, and a merge of it is settled by who merged it
     (`github.held_merged`, against Praxis's own login `own`). An own pull request handed to
     auto-merge is kept current with its base, as on the native route: GitHub's update merge of it
-    is followed once proven in the checkout at `root` (`adapters.follow_update`) and returned for
+    is followed once proven in the checkout at `root` (`checkout.follow_update`) and returned for
     the ledger to record, with auto-merge handed the followed head; one waiting behind its base is
     updated before anything is decided from its old head's checks."""
-    from praxis.adapters import checkout_git, follow_update, followed_to
+    from praxis.checkout import checkout_git, follow_update, followed_to
     repo, pull, head = str(payload["repo"]), int(payload["pull"]), str(payload["head"])
     read = transport("GET", f"/repos/{repo}/pulls/{pull}", None)
     pulled = cast(dict[str, Any], read) if isinstance(read, dict) else {}

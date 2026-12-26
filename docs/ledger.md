@@ -225,6 +225,12 @@ tracker (or an adopted pull request) and target repository that declares a commo
 reviewed, at pending_merge, or parked with an uncertain landing. It waits without spending an
 attempt, and the measurement pass reports it as `files_busy`, naming each blocker, its stage and
 its age.
+A ready item whose last counted failure this lane drafted (`LAST_DRAFTER`) waits for another lane in
+tonight's drafting order that may take it while one has a free slot (`MAY_RETRY` over `SLOTS_FULL`:
+fewer claimed, drafted or reviewed rows under a live lease whose run that lane records than its
+configured `slots`); otherwise its last drafter may retry it, and the claim's history entry records
+`last_drafter_retry`. The idle pass's account (`unclaimable_reasons`) applies the same fragment, so
+it names `waits_for_other_drafter` only while the claim would wait.
 Expired claims become needs_fix with a reconciliation reason. They never retry automatically:
 an interrupted external operation might already have pushed a branch or stage.
 Inspect the repository and receipt before explicitly authorizing any later retry.
@@ -273,8 +279,10 @@ of another family that sees the visibility (no waiver claims an agent job), and 
 filter `claim` applies, decides each job against them);
 gate_refusals (needs_fix entries whose landing gate's stdout proved no outcome, by the typed
 `evidence.gate_refusal` each carries (`records.GateRefusal`: `verdict_missing`, `verdict_invalid`,
-`verdict_exit_mismatch`; `adapters.gate_document`), never matched in the reason text; the entry keeps
+`verdict_exit_mismatch`; `brief.gate_document`), never matched in the reason text; the entry keeps
 its own reason code, `gate_could_not_run` or `checks_red`);
+last_drafter_retries (claims in the day whose history entry records `last_drafter_retry`: a retry
+its last drafter took because no other lane that may draft it had a free slot);
 package_lines (non-blank, non-comment source lines); clean/complete_day (booleans).
 A clean observation requires a completed configured sweep day and at least one landed item,
 all claims terminal, no chain error and no expired claim.
@@ -427,7 +435,7 @@ the state step updates it. It uses GitHub's update-branch, pinned to the recorde
 any terminal decision based on the old head's checks. That old head's red check may come from a
 cause the base has since fixed. A red line is never updated or followed, because its approval
 is tied to its exact head. The moved head is followed only when it is GitHub's merge
-(`adapters.follow_update`), which is checked in two ways:
+(`checkout.follow_update`), which is checked in two ways:
 
 - Provenance: the commit has exactly two parents, the first is the recorded head, and the base
   contains the second (`github.update_parent`).

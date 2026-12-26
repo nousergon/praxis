@@ -30,6 +30,7 @@ from praxis.ledger_sql import (
     FILES_FREE,
     IN_FLIGHT,
     IN_FLIGHT_OVER,
+    LAST_DRAFTER_RETRY,
     MAY_RETRY,
     NONE_AHEAD,
     OF_TRACKER,
@@ -106,6 +107,16 @@ from praxis.records import (
     ReplacementRefused,
     validated,
 )
+
+
+def slot_counts(slots: Mapping[str, int] | None) -> str | None:
+    """`slots` (each lane's configured worker slots, `runner.slots`) as the JSON object `SLOTS_FULL`
+    reads, or None when unknown. A count must be a whole number from 0."""
+    if slots is None:
+        return None
+    if not all(type(v) is int and v >= 0 for v in slots.values()):
+        raise ValueError("invalid lane slots")
+    return json.dumps(dict(slots))
 
 
 def _is_advance_stage(value: str) -> TypeGuard[AdvanceStage]:
@@ -567,6 +578,7 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
               adopt_review_free: tuple[str, ...] = (),
               author_families: tuple[str, ...] = (),
               others: tuple[Mapping[str, Any], ...] = (), retry_own: bool = False,
+              slots: Mapping[str, int] | None = None,
               before: tuple[Mapping[str, Any], ...] = (),
               passed: Mapping[str, str] | None = None, tracker_key: str | None = None,
               worker: str | None = None,
@@ -577,11 +589,16 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
 
         A ready item whose last counted failure this lane drafted (`LAST_DRAFTER`) is left for
         another model. `others` are the static drafting rows (`DRAFTING_ROW`) of every other drafter
-        the configuration names. With `retry_own`, this lane also takes such an item when none of
-        them may ever draft it (`no_drafter`: its complexity, visibility and marks), so an item only
-        this lane may draft is retried here, once (`ATTEMPTS`), instead of waiting for a model that
-        does not exist. An alternate that is only gated or busy now still may draft it, so the item
-        waits.
+        in tonight's drafting order, and `slots` each lane's configured worker slots (`runner.slots`;
+        None when unknown). With `retry_own`, this lane also takes such an item when none of them that
+        may draft it (`no_drafter`: its complexity, visibility and marks) has a free slot now: every
+        slot of each is held by a live claim it drafts (`SLOTS_FULL`), or it has none. So the item is
+        retried here (the requeue's `ATTEMPTS` still bounds its drafts) instead of queueing behind one
+        busy lane while this lane's slots idle (2026-12-26: five retries waited on the single slot of
+        a lane drafting for 34 minutes while three slots idled). An alternate with a free slot may
+        draft it now, so the item waits; with `slots` unknown every alternate counts as free. The
+        claim's history entry records a last-drafter retry (`last_drafter_retry`), and so does
+        `Claim.last_drafter_retry`.
 
         The drafting chain: `before` are the static rows of the lanes ahead of this one in the
         configured drafting order that may take work now. The lane takes a ready item only when none
@@ -626,6 +643,7 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
             raise ValueError("invalid lane name")
         if not all(drafting_rows(found) for found in (others, before, open_reviewers or ())):
             raise ValueError("invalid alternate drafters or reviewers")
+        free = slot_counts(slots)
         rows, ahead = (json.dumps([dict(a) for a in found]) for found in (others, before))
         token = str(uuid4())
         adopting = adopt_reviewers is not None
@@ -640,9 +658,12 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
               history=history || jsonb_build_array(jsonb_build_object('stage','claimed','at',now(),
                 'visibility',""" + VISIBILITY + """,'visibility_reason',""" + VISIBILITY_REASON + """)
                 || CASE WHEN %s::jsonb IS NULL THEN '{}'::jsonb
-                   ELSE jsonb_build_object('passed',%s::jsonb) END)
+                   ELSE jsonb_build_object('passed',%s::jsonb) END
+                || CASE WHEN pick_own THEN jsonb_build_object('last_drafter_retry',true)
+                   ELSE '{}'::jsonb END)
             FROM (SELECT repo AS pick_repo,issue AS pick_issue,
-                CASE WHEN stage='needs_fix' THEN reason ELSE '' END AS pick_job FROM praxis.issue_ledger c
+                CASE WHEN stage='needs_fix' THEN reason ELSE '' END AS pick_job,
+                stage='ready' AND """ + LAST_DRAFTER_RETRY + """ AS pick_own FROM praxis.issue_ledger c
               WHERE engine=%s AND """ + UNLEASED + """
                 AND (stage='ready' AND """ + MAY_RETRY + """
                        AND """ + lane_takes("%s::text[]", "%s::text[]", "%s::text[]") + """
@@ -664,7 +685,7 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
             RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility,
               """ + FAILURES + """ AS failures,pick_job AS job,""" + REJECTED + """ AS rejected,
               """ + REVIEW_FAILURES + """ AS review_failures,""" + RUNNER_FAULTS + """ AS runner_faults,
-              """ + REVIEW_RETRY + """ AS review_retry),
+              """ + REVIEW_RETRY + """ AS review_retry,pick_own AS last_drafter_retry),
             recorded AS (
               INSERT INTO praxis.runs
                 (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,source,updated_at)
@@ -674,8 +695,8 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
         recorded = Json(dict(passed)) if passed else None
         reviewing = None if open_reviewers is None else json.dumps([dict(r) for r in open_reviewers])
         holding = process_identity() if worker is None else worker
-        params = (ENGINE, token, holding, lease_seconds, recorded, recorded, ENGINE, adopting, *COUNTED,
-             lane, retry_own, rows,
+        params = (ENGINE, token, holding, lease_seconds, recorded, recorded, *COUNTED, lane, ENGINE,
+             adopting, *COUNTED, lane, retry_own, rows, free, free,
              *own(complexities), ahead, *COUNTED, *own(jobs), adopting, list(author_families),
              list(adopt_review_free), Json(adopt_reviewers), reviewing, reviewing,
              BACKOFF_CODE, ROUTE_HELD, item, item, tracker_key, tracker_key,
@@ -689,10 +710,12 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
                      rows[0]["job"], tuple(rows[0]["rejected"]),
                      tuple(rows[0]["review_failures"]),
                      tuple(str(r) for r in rows[0]["runner_faults"]),
-                     rows[0]["review_retry"] if is_dict(rows[0]["review_retry"]) else None) if rows else None
+                     rows[0]["review_retry"] if is_dict(rows[0]["review_retry"]) else None,
+                     rows[0]["last_drafter_retry"] is True) if rows else None
 
     def unclaimable_reasons(self, *, lane: str, rows: tuple[Mapping[str, Any], ...],
                             others: tuple[Mapping[str, Any], ...] = (), retry_own: bool = False,
+                            slots: Mapping[str, int] | None = None,
                             before: tuple[Mapping[str, Any], ...] = (), item: str | None = None,
                             tracker_key: str | None = None,
                             open_reviewers: tuple[Mapping[str, Any], ...] | None = None) -> dict[str, int]:
@@ -703,11 +726,12 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
         if not all(drafting_rows(found) for found in (rows, others, before, open_reviewers or ())):
             raise ValueError("invalid drafting or reviewing rows")
         own, alternates, ahead = (json.dumps([dict(r) for r in found]) for found in (rows, others, before))
+        free = slot_counts(slots)
         reviewing = None if open_reviewers is None else json.dumps([dict(r) for r in open_reviewers])
         values: dict[str, tuple[object, ...]] = {
             "other_tracker": (tracker_key, tracker_key), "other_item": (item, item),
             "adopted_pull_request": (), "lane_declines": (own,),
-            "waits_for_other_drafter": (False, *COUNTED, lane, retry_own, alternates),
+            "waits_for_other_drafter": (False, *COUNTED, lane, retry_own, alternates, free, free),
             "lane_ahead_may_draft": (ahead, *COUNTED), "repo_hold": (BACKOFF_CODE, ROUTE_HELD),
             "files_in_flight": (), "review_retry_waiting": (reviewing, reviewing)}
         sql = ("SELECT CASE " + " ".join(f"WHEN {rule} THEN '{why}'" for why, rule in UNCLAIMABLE)

@@ -676,8 +676,9 @@ def readiness(issue: Mapping[str, Any], ready_label: str) -> Readiness:
 
 def landing_route(route: object) -> bool:
     """Whether a runtime route (`host.runtime`) can land a draft: a base and a target branch and a
-    landing gate. The draft step refuses a repository without one (`adapters.GitAdapters.route`), and
-    a route a draft may be written for needs one (`draft_route`)."""
+    landing gate. The draft step refuses a repository without one
+    (`adapter_process.AdapterProcess.route`), and a route a draft may be written for needs one
+    (`draft_route`)."""
     if not isinstance(route, dict):
         return False
     found = cast(dict[str, object], route)

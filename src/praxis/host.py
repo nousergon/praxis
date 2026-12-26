@@ -53,7 +53,6 @@ from nousergon_lib.yaml_strict import safe_load_unique
 import praxis
 from praxis import (
     adapters,
-    alerts,
     deploy,
     github,
     intake,
@@ -67,6 +66,7 @@ from praxis import (
     sandbox,
     work_policy,
 )
+from praxis import checkout as repo_checkout
 from praxis.adapters import native_adapters
 from praxis.budget import host_meters
 from praxis.gate import exit_status, judge, sandbox_refusal
@@ -152,8 +152,6 @@ GITHUB_CALLS_PER_HOUR = 1000
 #: labelled issue is taken within about two minutes, and the ledger database is never woken to learn
 #: that nothing did.
 QUIET_CHECK_SECONDS = 120
-#: The tick steps that make no ledger call, run on the idle tick while the ledger rests.
-RESTING_STEPS = frozenset({"alert_intake"})
 #: GitHub calls one pass makes beyond those per route: the ready listing (one page per 100 issues).
 PASS_CALLS = 1
 #: GitHub calls one read of a pending pull request makes at most (`adapters.GitAdapters.state`): the
@@ -346,23 +344,6 @@ def budget_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, 
     return meters(config)
 
 
-def alert_intake_step(config: HostConfigSpec, args: argparse.Namespace) -> dict[str, Any]:
-    """File, update and close one tracker issue per alerting condition from the configured log."""
-    spec = config.get("signals", {}).get("alerts")
-    if spec is None:
-        return {"status": "not configured"}
-    moment = cast(Tick, args.tick)
-    routable = frozenset(repo.split("/")[1] for repo in records.drafted(config["routes"]))
-
-    def emit(run: str, name: str, outcome: str, /, **_fields: object) -> None:
-        log(run, name, outcome, "praxis-serve")
-
-    where = records.alert_tracker(config)
-    tracker = github.IssueTracker(tracker_transport(config, where), where, spec["label"])
-    return alerts.intake(spec, store=S3(config["region"]), tracker=tracker, routable=routable,
-                         emit=emit, now=moment.now)
-
-
 def policy_step(config: HostConfigSpec, _args: argparse.Namespace) -> dict[str, Any]:
     return authorize(config, json.load(sys.stdin))
 
@@ -460,7 +441,6 @@ STEPS: dict[str, Step] = {
                           ("--declared", "one check the issue declares, run when it is static; repeatable"))),
     "budget": Step("budget_command", "host", budget_step,
                    help="every budget meter the runner reads (the budget adapter's hook)"),
-    "alert_intake": Step("alert_intake", "tick", alert_intake_step),
     "policy": Step("policy_command", "host", policy_step, help="authorize one exact head (stdin)"),
     "queue": Step("landing_command", "route", queue_step,
                   help="land a queue route's pull request, or read its state (stdin)"),
@@ -500,7 +480,7 @@ def credential_helper(config: HostConfigSpec) -> str:
 
 def heal_helpers(config: HostConfigSpec) -> dict[str, str]:
     """Make every provisioned routed checkout's credential helper `credential_helper`, rewriting one
-    another release left (`adapters.configure_helper`, the write `checkout` makes), then resolve
+    another release left (`checkout.configure_helper`, the write `checkout.checkout` makes), then resolve
     each as Git will for this process's children. Returns why, by repository, each one that cannot
     run cannot; serve records it and `health` is red while any is named. A checkout not yet
     provisioned is `qualify`'s and intake's to report, not this one's."""
@@ -510,12 +490,12 @@ def heal_helpers(config: HostConfigSpec) -> dict[str, str]:
         if not root.exists():
             continue
         try:
-            if adapters.configure_helper(root, helper):
+            if repo_checkout.configure_helper(root, helper):
                 log("praxis-startup", "credential_helper", f"{repo}: rewritten", "praxis-serve")
         except (OSError, subprocess.SubprocessError) as exc:
             refused[repo] = f"credential.helper not rewritten: {type(exc).__name__}"
             continue
-        if why := adapters.helper_refusal(root):
+        if why := repo_checkout.helper_refusal(root):
             refused[repo] = why
     return refused
 
@@ -661,7 +641,7 @@ def token(config: HostConfigSpec, mode: str, repo: str) -> str:
 
 
 def tracker_transport(config: HostConfigSpec, repo: str | None = None) -> github.Transport:
-    """A tracker-mode transport for the host's tracker, or for `repo` (the alert intake's own)."""
+    """A tracker-mode transport for the host's tracker, or for `repo` (the review list's own)."""
     return github.http_transport(token(config, TRACKER_MODE, repo or config["tracker"]),
                                  api=config.get("github_api", github.API))
 
@@ -1453,7 +1433,8 @@ def beat(config: HostConfigSpec, cloudwatch: object | None = None,
     working: a dead or stuck loop, failing intake, gate run records stranded in the spool, or a slot
     with no completed pass while awake, however often its worker or serve restarts. `health` names
     which. Every beat, healthy or not, then writes the state file (`STATE_FILE`) the console reads,
-    bounded by `STATE_WRITE_SECONDS`; a failed write is logged, after the heartbeat was sent."""
+    bounded by `STATE_WRITE_SECONDS`; a failed write is logged, after the heartbeat was sent.
+    `praxis beat` exits 0 when this returns, healthy or not, and non-zero only when it raised."""
     now = time.time() if now is None else now
     state = health(config, now)
     if state["healthy"]:
@@ -1534,8 +1515,8 @@ def qualify(config: HostConfigSpec, path: Path, *,
         missing.append("router_registry")
     for repo in config["routes"]:  # the identity `checkout` established, re-read as the worker
         try:
-            adapters.verify_checkout(checkout_path(config, repo), checkout_url(repo),
-                                     identity=config["commit_identity"])
+            repo_checkout.verify_checkout(checkout_path(config, repo), checkout_url(repo),
+                                          identity=config["commit_identity"])
         except Refusal as exc:
             missing.append(f"checkout {repo}: {exc}")
     missing += [f"service {unit}" for unit in interfaces.get("services", []) if not is_active(unit)]
@@ -1682,7 +1663,7 @@ def serve(path: Path, *, spawn: Callable[[int, str], subprocess.Popen[bytes]] | 
                         report = tick(config, document, processes, lanes, steps=full, watch=watch,
                                       every=full and not woke,
                                       resting=None if not resting else
-                                      RESTING_STEPS | {"metrics"} if day != measured_day else RESTING_STEPS)
+                                      {"metrics"} if day != measured_day else frozenset())
                     if full:
                         measured_day = day
                     outcome = (f"quiet since {watch.since:.0f}: ready listing and waiting pull requests"
@@ -1851,9 +1832,9 @@ def checkout(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     failed: dict[str, str] = {}
     for repo, route in config["routes"].items():
         try:
-            done[repo] = str(adapters.checkout(checkout_url(repo), checkout_path(config, repo),
-                                               base=route.get("base", "main"), helper=helper,
-                                               identity=config["commit_identity"]))
+            done[repo] = str(repo_checkout.checkout(checkout_url(repo), checkout_path(config, repo),
+                                                    base=route.get("base", "main"), helper=helper,
+                                                    identity=config["commit_identity"]))
         except Exception as exc:  # noqa: BLE001 - reported by type; the next run retries.
             failed[repo] = failure_summary(exc)
     if not done:
@@ -2021,7 +2002,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"step": args.step, "error": failure_summary(exc)}), file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True))
-    return int(result.get("healthy") is False or result.get("qualified") is False)
+    # `beat` exits 0 once it ran: an unhealthy host already pages by the heartbeat it withheld, so a
+    # failed unit would count every unhealthy minute twice and read the beat itself as broken.
+    return int(args.step != "beat" and (result.get("healthy") is False or result.get("qualified") is False))
 
 
 if __name__ == "__main__":

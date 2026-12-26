@@ -193,8 +193,8 @@ def rejected(head: str, branch: str) -> str:
 def refused_drafts(evidence: list[object]) -> dict[str, Any]:
     """Pure. How the refused drafts' records (`records.RejectedDraft`) among one day's history
     `evidence` were located: `located` with at least one structured location, `unlocated` with none
-    (their brief keeps patch order, `adapters.patch_brief`), and the given locations not recorded,
-    by reason (`adapters.locate`); reviewer contract refusals (`invalid_verdicts`); and done claims
+    (their brief keeps patch order, `brief.patch_brief`), and the given locations not recorded,
+    by reason (`brief.locate`); reviewer contract refusals (`invalid_verdicts`); and done claims
     refused closure (`done_refusals`); and filed proposals whose issues were not admitted from their
     typed records (`replacement_refusals`). A rise in `unlocated` or `dropped` points to a gate or
     reviewer that gave missing or wrong locations. A rise in `invalid_verdicts` points to a reviewer

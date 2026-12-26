@@ -236,10 +236,12 @@ def no_drafter(rows: str, *, visibility: str = VISIBILITY, unless: str = "false"
     """SQL: no drafting row in the JSON array `rows` (`DRAFTING_ROW`) may ever take this row by
     `lane_takes`, counting none for which the SQL condition `unless` (over row `o`) holds. The one
     rule for "only this lane may draft it" and "an earlier lane may draft it": `claim` lets a lane
-    retry its own failure only when no other drafter takes the item, and take an item only when no
+    retry its own failure only when no other drafter with a free slot takes the item (`MAY_RETRY`,
+    its `unless` the `SLOTS_FULL` lanes), and take an item only when no
     lane before it in the drafting chain takes it (`claim`'s `before`); and the one rule for
     "nothing may draft it": intake refuses an item no row takes (`Ledger.undraftable`). Static rows
-    only: a gated, busy or spent drafter still takes the item, unless the caller passed it over."""
+    only: a gated, busy or spent drafter still takes the item, unless the caller passed it over
+    or `unless` holds for it."""
     return ("NOT EXISTS (SELECT 1 FROM jsonb_array_elements(" + rows + ") o WHERE "
             + lane_takes(lane_field("draft"), lane_field("visibility"), lane_field("decline"), visibility)
             + " AND NOT (" + unless + "))")
@@ -248,9 +250,26 @@ def no_drafter(rows: str, *, visibility: str = VISIBILITY, unless: str = "false"
 #: The claim's ready-row rules, each one fragment over the candidate row `c`, so `claim` and the idle
 #: pass's account of why it took nothing (`Ledger.unclaimable_reasons`) apply the same SQL and can
 #: never drift. Each names its parameters, in order.
+#: Whether drafting row `o`'s lane has no free worker slot now: the live claims it drafts (a row of
+#: this engine in a working stage, `ACTIVE`, under a live lease, whose run records the lane) are as
+#: many as its configured slots, the JSON object `slots` (`runner.slots`: lane to count). A lane the
+#: object does not name has none. With no object (NULL: the slots are unknown) every lane counts as
+#: free, so an item waits for it as before. Parameters: slots, slots.
+SLOTS_FULL = ("(%s::jsonb IS NOT NULL AND (SELECT count(*) FROM praxis.issue_ledger w"
+              " JOIN praxis.runs r ON r.run_id=w.claim_token WHERE w.engine=c.engine"
+              " AND w.stage IN (" + ",".join(f"'{s}'" for s in ACTIVE) + ") AND w.lease_until>now()"
+              " AND r.lane=o->>'name')>=coalesce((%s::jsonb->>(o->>'name'))::int,0))")
 #: The retry rule: an adoption claim, or this lane did not draft the last counted failure, or (with
-#: `retry_own`) no other drafter may ever take it. Parameters: adopting, *COUNTED, lane, retry_own, others.
-MAY_RETRY = ("(%s OR " + LAST_DRAFTER + " IS DISTINCT FROM %s OR %s AND " + no_drafter("%s::jsonb") + ")")
+#: `retry_own`) no other drafter in `others` (the lanes in tonight's drafting order) that may take it
+#: has a free slot now (`SLOTS_FULL`): the last drafter retries its own failure rather than leave it
+#: queued behind a busy lane while its own slots idle (2026-12-26: five retries waited on one busy
+#: slot while three idled). The attempt budget is the requeue's (`ATTEMPTS`), never the claim's.
+#: Parameters: adopting, *COUNTED, lane, retry_own, others, slots, slots.
+MAY_RETRY = ("(%s OR " + LAST_DRAFTER + " IS DISTINCT FROM %s OR %s AND "
+             + no_drafter("%s::jsonb", unless=SLOTS_FULL) + ")")
+#: Whether this lane drafted the last counted failure: a claim that passes `MAY_RETRY` so is a
+#: last-drafter retry, recorded on its history entry (`last_drafter_retry`). Parameters: *COUNTED, lane.
+LAST_DRAFTER_RETRY = "(" + LAST_DRAFTER + "=%s) IS TRUE"
 #: The drafting chain: no lane ahead may take it, unless that lane drafted its last counted failure.
 #: Parameters: ahead, *COUNTED.
 NONE_AHEAD = no_drafter("%s::jsonb", unless="o->>'name' IS NOT DISTINCT FROM " + LAST_DRAFTER)

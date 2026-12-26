@@ -1,6 +1,6 @@
-"""Operator-named S3 objects (`s3://bucket/key`): reading or replacing one object and listing a prefix.
+"""Operator-named S3 objects (`s3://bucket/key`): reading or replacing one object.
 
-The host's budget step and alert intake read evidence other producers publish; the operator's
+The host's budget step reads evidence other producers publish; the operator's
 configuration names where (`records.Signals`), so no bucket or key lives in this package. boto3 is
 the operator's (the `host` extra) and is imported only when a store is first used.
 """
@@ -15,8 +15,6 @@ class Store(Protocol):
     """Read access to operator-named objects."""
 
     def read(self, url: str) -> bytes: ...
-
-    def keys(self, prefix: str) -> list[str]: ...
 
 
 def split(url: str) -> tuple[str, str]:
@@ -46,9 +44,3 @@ class S3:
         """Replace the JSON object at `url` (the page record the measurement pass publishes)."""
         bucket, key = split(url)
         self.client.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/json")
-
-    def keys(self, prefix: str) -> list[str]:
-        """Every object URL under `prefix`, in key order."""
-        bucket, key = split(prefix)
-        pages = self.client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=key)
-        return sorted(f"s3://{bucket}/{item['Key']}" for page in pages for item in page.get("Contents", []))
