@@ -82,8 +82,9 @@ STOP_RUN_SCAN = 50
 #: day rows show each but the structured ones (`UNPAGED`).
 BIG, FLOAT, JSONB = "bigint", "double precision", "jsonb"
 COLUMNS = {
-    "claims": BIG, "landed": BIG, "needs_fix": BIG, "chain_errors": BIG, "turns_total": BIG,
-    "turns_max": BIG, "tokens_out_total": BIG, "tokens_out_max_draft": BIG, "max_turn_tokens_out": BIG,
+    "claims": BIG, "landed": BIG, "needs_fix": BIG, "chain_errors": BIG, "ledger_items": BIG,
+    "turns_total": BIG, "turns_max": BIG, "tokens_out_total": BIG, "tokens_out_max_draft": BIG,
+    "max_turn_tokens_out": BIG,
     "max_request_tokens": BIG, "cost_usd": FLOAT, "usd_per_landed": FLOAT, "credit_max_request_bytes": BIG,
     "credit_formerly_refused": BIG, "credit_former_refusals": JSONB, "red_line_drafts": BIG,
     "red_line_outcomes": JSONB, "lint_violations": BIG, "typing_violations": BIG, "cost_gate_findings": BIG,
@@ -175,6 +176,19 @@ QUERIES = {
         GROUP BY 1""",
     "chain_errors": """SELECT count(*) n FROM praxis.issue_ledger WHERE engine=%s AND chain_error
         AND done_at>=%s AND done_at<%s""",
+    "unbalanced": """SELECT repo||'#'||issue item, stage, latest.history_stage
+        FROM praxis.issue_ledger
+        LEFT JOIN LATERAL (
+            SELECT CASE WHEN h->>'stage' IN ('readmitted', 'adopt_stopped') THEN 'needs_fix'
+                ELSE h->>'stage' END AS history_stage
+            FROM jsonb_array_elements(history) WITH ORDINALITY AS entry(h, position)
+            WHERE h ? 'stage' ORDER BY position DESC LIMIT 1
+        ) latest ON true
+        WHERE engine=%s AND stage IS DISTINCT FROM latest.history_stage ORDER BY repo, issue""",
+    "items": """SELECT count(*) AS current_count,
+        (SELECT praxis_ledger_items FROM praxis.sweep_day
+         WHERE day<%s AND praxis_ledger_items IS NOT NULL ORDER BY day DESC LIMIT 1) AS previous_count
+        FROM praxis.issue_ledger WHERE engine=%s""",
     #: The items at needs_fix now that reached it in the window: one per item, as the conditions on
     #: `needs_fix_24h` name them (counting each failed run counted an item retried twice three times).
     "needs_fix": """SELECT reason FROM praxis.issue_ledger WHERE engine=%s AND stage='needs_fix'
@@ -451,6 +465,17 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     out["output_limit_hits"] = counts("output_limit_hits", start, end)
     out["intake_defaults"] = counts("intake_defaults", ENGINE, start, end)
     out["chain_errors"] = rows("chain_errors", ENGINE, start, end)[0]["n"]
+    unbalanced = rows("unbalanced", ENGINE)
+    out["ledger_unbalanced"] = len(unbalanced)
+    if unbalanced:
+        detail["ledger_unbalanced"] = "; ".join(
+            f"{r['item']}: row {r['stage']}, "
+            + (f"history {r['history_stage']}" if r["history_stage"] is not None else "no history stage")
+            for r in unbalanced[:5]) + "."
+    items = rows("items", day, ENGINE)[0]
+    current, previous = cast(int, items["current_count"]), cast(int | None, items["previous_count"])
+    out["ledger_items"] = current
+    out["ledger_items_lost"] = max(0, previous - current) if previous is not None else 0
     needs_fix = Counter(needs_fix_key(str(r["reason"])) for r in rows("needs_fix", ENGINE, *last))
     out["needs_fix_24h"] = dict(needs_fix)
     out["chain_24h"] = dict(Counter(str(r["code"] or r["reason"]) for r in rows("chain", ENGINE, *last)))
@@ -981,6 +1006,7 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
         "disk_freed_bytes": whole(found.get("retention.freed_bytes")),
         "disk_roots": disk_roots(found) or None,
         **{f"last20_{name}": n for name, n in cast(Row, found["success"]).items()},
+        "ledger_items": found["ledger_items"],
         "family": {"families": found["families"], "budget_used_pct": found["budget_used_pct"]},
         "alert_intake": found.get("alert_intake")}
     columns = [f"praxis_{name}" for name in COLUMNS]

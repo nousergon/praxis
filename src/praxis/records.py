@@ -1264,6 +1264,7 @@ METRICS: dict[str, Metric] = {
     "pending_merge_oldest_minutes": Metric("number"), "specification_failure_pct": Metric("number"),
     "pending_merge_armed_oldest_minutes": Metric("number"), "pending_unread_seconds": Metric("number"),
     "merge_hold_unconfirmed": Metric("number"), "unapproved_merges": Metric("number"),
+    "ledger_unbalanced": Metric("number"), "ledger_items_lost": Metric("number"),
     "waiting_for_person": Metric("number"), "waiting_for_person_oldest_hours": Metric("number"),
     "files_busy": Metric("number"), "files_busy_oldest_minutes": Metric("number"),
     "review_request_oldest_minutes": Metric("number"),
