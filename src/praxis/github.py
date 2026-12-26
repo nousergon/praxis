@@ -440,6 +440,10 @@ def merge_when_ready(transport: Transport, *, repo: str, number: int, sha: str,
 
 #: A check run conclusion GitHub accepts for a required check; any other completed conclusion is red.
 PASSING = frozenset({"success", "neutral", "skipped"})
+#: A run that stopped without a verdict (superseded by a newer push, or stopped by hand). Red on a
+#: head, where it blocks the merge; on a base it proves nothing, so it never puts a head's red
+#: check outside the change (`outside_change`).
+NO_VERDICT = frozenset({"cancelled"})
 #: The App whose check runs are GitHub Actions jobs: a run's id is its job's id.
 ACTIONS_APP = "github-actions"
 #: The steps GitHub Actions itself runs before any of a job's own (`Set up job`: the runner and its
@@ -518,8 +522,9 @@ def _by_context(required: Collection[RequiredCheck]) -> dict[str, set[int | None
 
 def red_checks(transport: Transport, *, repo: str, sha: str,
                required: Collection[RequiredCheck],
-               reported: set[RequiredCheck] | None = None) -> list[str]:
-    """Terminal failures on either result surface; optionally collect requirements that reported."""
+               reported: set[RequiredCheck] | None = None, verdicts_only: bool = False) -> list[str]:
+    """Terminal failures on either result surface; optionally collect requirements that reported.
+    With `verdicts_only`, a check run that ended without a verdict (`NO_VERDICT`) is not red."""
     by_context = _by_context(required)
     red: set[str] = set()
     path = f"/repos/{repo}/commits/{sha}"
@@ -533,7 +538,7 @@ def red_checks(transport: Transport, *, repo: str, sha: str,
         if reported is not None:
             reported.update(RequiredCheck(name, source) for source in sources
                             if source is None or source == app_id)
-        if _red_required(run, sources):
+        if _red_required(run, sources) and not (verdicts_only and run.get("conclusion") in NO_VERDICT):
             red.add(name)
     seen: set[tuple[str, str]] = set()
     app_ids: dict[str, int] = {}
@@ -603,10 +608,11 @@ def _never_ran_the_change(transport: Transport, repo: str, run: dict[str, Any]) 
 def outside_change(transport: Transport, *, repo: str, head: str, base: str, red: Collection[str],
                    required: Collection[RequiredCheck]) -> list[str]:
     """Each of `red` (required checks red on `head`) annotated with why it failed outside the change:
-    red on `base` too (the pull request's base commit, as GitHub reports it), or failed before
+    failed on `base` too (the pull request's base commit, as GitHub reports it; a run cancelled
+    there is no verdict), or failed before
     running the change's code (`_never_ran_the_change`). Empty unless every one is outside: one red
     check of the change's own is the change's. An unreadable read raises, so the caller counts."""
-    on_base = set(red_checks(transport, repo=repo, sha=base, required=required))
+    on_base = set(red_checks(transport, repo=repo, sha=base, required=required, verdicts_only=True))
     rest = set(red) - on_base
     infra: set[str] = set()
     if rest:

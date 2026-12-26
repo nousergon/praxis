@@ -754,6 +754,16 @@ def test_a_required_check_red_on_the_base_or_before_the_change_ran_is_base_red(
     assert state == "base_red" and why.startswith(f"required checks red outside the change at base {BASE}")
 
 
+def test_a_required_check_cancelled_on_the_base_does_not_put_the_heads_failure_outside_the_change(
+) -> None:
+    """2026-12-26: the base's `checks` run was cancelled by the next push to main, and a draft whose
+    own lint failed was read as red on the base: an uncounted retry and a false
+    praxis-base-checks-red page. A cancelled base run is no verdict, so the failure is the change's."""
+    runs = {HEAD: [RED], BASE: [{"conclusion": "cancelled"}]}
+    state, _ = open_check_state(checks_at(runs), repo="example/project", sha=HEAD, pull=PULL)
+    assert state == "checks_red"
+
+
 @pytest.mark.parametrize(("step", "state"), [("Initialize containers", "base_red"),
                                              ("Run tests", "checks_red")])
 def test_a_required_job_that_failed_pulling_its_image_is_not_the_changes_failure(
