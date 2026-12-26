@@ -589,9 +589,9 @@ def validate_order(names: object, kind: str, models: dict[str, dict[str, Any]]) 
 
 def eligible_drafters(config: dict[str, Any], now: datetime, models: dict[str, dict[str, Any]]) -> list[str]:
     """Every model the configuration lets draft beyond tonight: the standing `draft` list, which a
-    dated override never removes for good, then any model the override in force adds. This, never
-    `draft_order`, decides whether a lane is an item's sole drafter (`Runner.alternates`): a
-    standing alternate a `draft_until` omits drafts again when it expires, so the item waits."""
+    dated override never removes for good, then any model the override in force adds. Whether an
+    item's last drafter may retry it reads tonight's `draft_order` instead (`Runner.alternates`):
+    a lane a `draft_until` omits takes nothing tonight, so the item does not wait for it."""
     return list(dict.fromkeys(validate_order(config.get("draft"), "drafting", models)
                               + draft_order(config, now, models)))
 
@@ -824,7 +824,7 @@ class Runner:
                  heartbeat: str | None = None,
                  publish: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
                  agents: list[str] | None = None, work_policy: dict[str, Any] | None = None,
-                 configured: list[str] | None = None,
+                 configured: list[str] | None = None, drafting: list[str] | None = None,
                  review_round_limit: int = DEFAULT_REVIEW_ROUND_LIMIT,
                  draft_slots: Mapping[str, int] | None = None, tracker_key: str | None = None,
                  admission: Admission) -> None:
@@ -835,8 +835,12 @@ class Runner:
         self.drafters = validate_order(drafters or list(models)[:1], "drafting", models)
         #: Every model the configuration lets draft (`eligible_drafters`: the standing list, whatever
         #: a dated override omits tonight), before `--lane` narrows this worker to one: the static
-        #: set that decides whether a lane is an item's sole drafter (`alternates`).
+        #: set the drafting chain (`ahead`), the review order and the agent lanes read.
         self.configured = validate_order(configured, "drafting", models) if configured else self.drafters
+        #: Tonight's drafting order (`draft_order`), before `--lane` narrows this worker to one: the
+        #: lanes that may take an item now, whose free slots keep its last drafter from retrying it
+        #: (`alternates`). By default every configured drafter.
+        self.drafting = validate_order(drafting, "drafting", models) if drafting else self.configured
         #: The lanes that take agent jobs (items stopped `TO_AGENT`) before ready items.
         self.agents: set[str] = set(validate_order(agents, "agent", models)) if agents else set()
         self.reviewers = validate_order(reviewers or list(models), "review", models)
@@ -1280,9 +1284,10 @@ class Runner:
             self.beat(adopted, "claimed", "working")
             return adopted, reviewers, waived
         # A retry goes to a model other than its last drafter; only when no allowed lane can claim
-        # anything that way does a lane retry its own failure, and then only an item no other
-        # configured drafter may ever draft (2026-12-15: three high items, which one lane alone
-        # drafts, sat ready for 3 days after that lane's failure while every slot idled).
+        # anything that way does a lane retry its own failure, and then only an item no other lane in
+        # tonight's order that may draft it has a free slot for (2026-12-15: three high items, which
+        # one lane alone drafts, sat ready for 3 days; 2026-12-26: five retries queued behind one
+        # busy slot while three idled).
         for drafter, reviewers, same_drafter in [(d, r, same) for same in (False, True) for d, r in pairs]:
             declined: tuple[str, ...] = tuple(self.models[drafter]["decline"])
             passed = self.passed(drafter, refusals)
@@ -1297,12 +1302,13 @@ class Runner:
                               self.ledger.claim, self.lease_seconds, tracker_key=self.tracker_key,
                               complexities=complexities, lane=drafter, visibilities=visibilities,
                               item=self.item, jobs=lane_jobs, declined=marks,
-                              others=self.alternates(drafter), retry_own=same_drafter, before=before,
+                              others=self.alternates(drafter), retry_own=same_drafter,
+                              slots=self.lane_slots(), before=before,
                               passed=passed,
                               open_reviewers=reviewing_rows(self.models, eligible))))
                           is not None), None)
             if claim is not None:
-                selection["same_drafter_retry"] = same_drafter
+                selection["last_drafter_retry"] = claim.last_drafter_retry
                 break
         else:
             paired = any(reviewers for _, reviewers in pairs)
@@ -1351,7 +1357,7 @@ class Runner:
         row there is nothing to explain."""
         found = {drafter: self.ledger.unclaimable_reasons(
             lane=drafter, rows=drafting_rows(self.models, [drafter], reviewers, rule),
-            others=self.alternates(drafter), retry_own=True,
+            others=self.alternates(drafter), retry_own=True, slots=self.lane_slots(),
             before=self.chain_ahead(drafter, self.passed(drafter, refusals)), item=self.item,
             tracker_key=self.tracker_key, open_reviewers=reviewing_rows(self.models, eligible))
             for drafter, reviewers in pairs}
@@ -1421,10 +1427,17 @@ class Runner:
                      if jobs)
 
     def alternates(self, drafter: str) -> tuple[dict[str, Any], ...]:
-        """The claim rows of every other configured drafter with the configured reviewers
-        (`drafting_rows`): an item none of them may ever claim is this lane's alone."""
-        return drafting_rows(self.models, [name for name in self.configured if name != drafter],
+        """The claim rows of every other drafter in tonight's order with the configured reviewers
+        (`drafting_rows`): when none of them that may claim an item has a free slot
+        (`Ledger.claim`'s `slots`), its last drafter may retry it."""
+        return drafting_rows(self.models, [name for name in self.drafting if name != drafter],
                              self.reviewers)
+
+    def lane_slots(self) -> dict[str, int] | None:
+        """Each lane's configured worker slots (`runner.slots`), which `Ledger.claim` compares with
+        the claims each lane holds; None when no slots are configured (a worker outside serve), so
+        every alternate counts as free."""
+        return dict(self.draft_slots) if self.draft_slots else None
 
     def ahead(self, drafter: str) -> list[str]:
         """The lanes before `drafter` in the configured drafting order: the drafting chain an item
@@ -1998,6 +2011,7 @@ def runner(
                   publish=publisher(config.get("native", {})), agents=agents,
                   work_policy=config.get("work_policy"),
                   configured=eligible_drafters(config, now, models),
+                  drafting=draft_order(config, now, models),
                   review_round_limit=config.get("review_round_limit", DEFAULT_REVIEW_ROUND_LIMIT),
                   draft_slots=config.get("slots") or {},
                   tracker_key=issue_spec.tracker_key(tracker) if isinstance(tracker, str) else None,

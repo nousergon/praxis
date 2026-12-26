@@ -225,6 +225,12 @@ tracker (or an adopted pull request) and target repository that declares a commo
 reviewed, at pending_merge, or parked with an uncertain landing. It waits without spending an
 attempt, and the measurement pass reports it as `files_busy`, naming each blocker, its stage and
 its age.
+A ready item whose last counted failure this lane drafted (`LAST_DRAFTER`) waits for another lane in
+tonight's drafting order that may take it while one has a free slot (`MAY_RETRY` over `SLOTS_FULL`:
+fewer claimed, drafted or reviewed rows under a live lease whose run that lane records than its
+configured `slots`); otherwise its last drafter may retry it, and the claim's history entry records
+`last_drafter_retry`. The idle pass's account (`unclaimable_reasons`) applies the same fragment, so
+it names `waits_for_other_drafter` only while the claim would wait.
 Expired claims become needs_fix with a reconciliation reason. They never retry automatically:
 an interrupted external operation might already have pushed a branch or stage.
 Inspect the repository and receipt before explicitly authorizing any later retry.
@@ -265,6 +271,8 @@ gate_refusals (needs_fix entries whose landing gate's stdout proved no outcome, 
 `evidence.gate_refusal` each carries (`records.GateRefusal`: `verdict_missing`, `verdict_invalid`,
 `verdict_exit_mismatch`; `adapters.gate_document`), never matched in the reason text; the entry keeps
 its own reason code, `gate_could_not_run` or `checks_red`);
+last_drafter_retries (claims in the day whose history entry records `last_drafter_retry`: a retry
+its last drafter took because no other lane that may draft it had a free slot);
 package_lines (non-blank, non-comment source lines); clean/complete_day (booleans).
 A clean observation requires a completed configured sweep day and at least one landed item,
 all claims terminal, no chain error and no expired claim.
