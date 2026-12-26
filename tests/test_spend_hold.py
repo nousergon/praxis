@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_runner import HEAD, MODELS, Adapters
+from test_runner import HEAD, MODELS, Adapters, met
 from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
@@ -97,7 +97,8 @@ class Gemini(Adapters):
                 self.meet.wait(timeout=30)
             if self.fail:
                 raise RuntimeError("provider outage")
-            return {"head": HEAD, "verdict": "pass", "family": "google", "reason": "ok", "findings": []}
+            return {"head": HEAD, "verdict": "pass", "family": "google", "reason": "ok", "findings": [],
+                    "acceptance": met(payload)}
         return super().invoke(step, payload)
 
 

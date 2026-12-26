@@ -18,6 +18,7 @@ from adapter_support import (
     FINISH,
     GREEN,
     GREEN_DOCUMENT,
+    MET,
     RED_GATE,
     RUBRIC,
     WRITE,
@@ -526,7 +527,8 @@ def test_credit_draft_gets_codex_review_only(repository: Repository) -> None:
     p = payload()
     p.update(adapter.invoke("draft", p))
     p.update(lane="claude-api", draft_family="anthropic", run_id="test-run", reviewer="codex")
-    text = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked", "findings": []})
+    text = json.dumps({"head": p["head"], "verdict": "pass", "reason": "checked", "findings": [],
+                       "acceptance": MET})
     events = [{"type": "item.completed", "item": {"type": "agent_message", "text": text}},
               {"type": "turn.completed", "usage": {"input_tokens": 8, "output_tokens": 4}}]
     adapter.models["codex"]["review_argv"] = [sys.executable, "-c", "print(" + repr(

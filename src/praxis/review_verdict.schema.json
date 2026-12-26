@@ -1,5 +1,31 @@
 {
   "$defs": {
+    "AcceptanceAnswer": {
+      "additionalProperties": false,
+      "description": "A reviewer's answer to one numbered acceptance line (`issue_spec.acceptance_lines`): whether\nthe change meets it, and the evidence from the diff.",
+      "properties": {
+        "evidence": {
+          "description": "Where the diff shows the line met (a file and line), or what it lacks.",
+          "title": "Evidence",
+          "type": "string"
+        },
+        "line": {
+          "title": "Line",
+          "type": "integer"
+        },
+        "met": {
+          "title": "Met",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "line",
+        "met",
+        "evidence"
+      ],
+      "title": "AcceptanceAnswer",
+      "type": "object"
+    },
     "Finding": {
       "additionalProperties": false,
       "description": "One concrete defect a review found, in SARIF form: where it is, what triggers it and the\nwrong result it gives, with an optional reporting identifier. A point checked and found correct\nis not a finding.",
@@ -103,6 +129,14 @@
   "additionalProperties": false,
   "description": "A reviewer's answer for the head supplied in validation context. Its JSON Schema is\nthe credit tool input and the CLI output schema, with every field required (`STRICT`).",
   "properties": {
+    "acceptance": {
+      "description": "Each numbered acceptance line, answered once by its number.",
+      "items": {
+        "$ref": "#/$defs/AcceptanceAnswer"
+      },
+      "title": "Acceptance",
+      "type": "array"
+    },
     "findings": {
       "items": {
         "$ref": "#/$defs/Finding"
@@ -139,7 +173,8 @@
     "head",
     "verdict",
     "reason",
-    "findings"
+    "findings",
+    "acceptance"
   ],
   "title": "ReviewVerdict",
   "type": "object"
