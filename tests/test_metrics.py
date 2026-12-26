@@ -23,8 +23,9 @@ from test_runner_ledger import ledger as ledger
 from praxis import history, host, metrics, process
 from praxis.adapters import GitAdapters
 from praxis.budget import Meter
-from praxis.ledger import AGENT_JOB_FAILED, Ledger, ReasonCode
+from praxis.ledger import Ledger
 from praxis.process import CommandFailed
+from praxis.reasons import AGENT_JOB_FAILED, ReasonCode
 from praxis.records import (
     ALERT_CONDITIONS,
     GATE_REASON_CODES,
@@ -1272,7 +1273,7 @@ def test_a_merge_unknown_park_is_never_silent(ledger: Ledger) -> None:
     """2026-12-24: one stop no longer pages, as its tracker issue carries the notice; but a
     merge_unknown park, an uncertain landing and an adopted pull request's park get no tracker notice,
     so each still pages alone (`praxis-unannounced-stop`). A park the tracker notice reaches does not."""
-    from praxis.ledger import LANDING_UNCERTAIN
+    from praxis.reasons import LANDING_UNCERTAIN
     ledger.execute(metrics.SCHEMA)
     stop_at(ledger, 1, "pull request state unknown: GitHub did not answer", 1)
     stop_at(ledger, 2, "land step lost its answer" + LANDING_UNCERTAIN, 2)

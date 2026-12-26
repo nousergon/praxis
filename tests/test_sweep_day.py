@@ -4,7 +4,8 @@ from typing import Any
 import pytest
 from test_runner_ledger import ledger as ledger
 
-from praxis.ledger import Issue, Ledger
+from praxis.ledger import Ledger
+from praxis.records import Issue
 from praxis.sweep_day import SweepCalendar
 
 

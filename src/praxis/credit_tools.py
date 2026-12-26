@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast
 
 from praxis.chat import RequestTooLarge, SpendLineReached
 from praxis.credit import CreditClosed
-from praxis.ledger import SPEND_LINE_STOP, SPEND_SHARE_WAIT, editable, finding_tests
+from praxis.reasons import SPEND_LINE_STOP, SPEND_SHARE_WAIT
 from praxis.records import GATE_PHASES
+from praxis.review_findings import editable, finding_tests
 
 if TYPE_CHECKING:
     from praxis.records import GatePhases
@@ -216,7 +217,7 @@ def execute(name: str, args: dict[str, Any], tree: Path, files: list[str], check
     path = args["path"]
     # The issue's required base files are read, never written (`records.Issue.inputs`).
     readable = set(files) | set(inputs) | {"AGENTS.md", "README.md", "pyproject.toml"}
-    # The draft's edit surface (`ledger.editable`): no declared files, any worktree path.
+    # The draft's edit surface (`review_findings.editable`): no declared files, any worktree path.
     if (not isinstance(path, str)
             or not (editable(path, files, tests) or (name == "read_file" and path in readable))
             or Path(path).is_absolute() or any(p in ("..", ".git") for p in Path(path).parts)):
@@ -305,7 +306,7 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
     reason, or the follow-up prompt to send once."""
     if big := over_cap(tree, payload["specification"].get("files") or []):
         return f"declared file over the tool loop's {FILE_CAP_BYTES} B file cap: {big}"
-    # Review findings that require tests widen the write surface to test files (`ledger.editable`).
+    # Review findings that require tests widen the write surface to test files (`review_findings.editable`).
     tests = bool(finding_tests(payload.get("review_failures"), payload.get("issue"))[0])
     messages: list[dict[str, Any]] = [{"role": "user", "content":
         "Work only through read_file, edit_file, write_file, delete_file and run_checks. "
@@ -332,7 +333,7 @@ def draft(api: Messages, tree: Path, payload: dict[str, Any], task: str, *,
                 # adapter returns the item to ready and the slot rests until the next tick.
                 raise SpendShareClosed(SPEND_SHARE_WAIT) from exc
             # The next turn's bound does not fit the rest of the held share: a certain non-draft
-            # that says nothing about the item (`ledger.REASONS`, uncounted), never a chain error.
+            # that says nothing about the item (`reasons.REASONS`, uncounted), never a chain error.
             return SPEND_LINE_STOP
         except RequestTooLarge:
             # Compaction keeps only the task and the latest exchange whole: those alone are over the cap.

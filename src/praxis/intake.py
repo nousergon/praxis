@@ -20,10 +20,11 @@ from pydantic import ValidationError
 
 from praxis import github, issue_spec
 from praxis.credit_tools import over_cap
-from praxis.ledger import ISSUE_STOPS, RELABEL_STOPS, AdmissionReason, Ledger, ReasonCode, reviews_text
-from praxis.ledger import retry_spent as retry_spent
+from praxis.ledger import Ledger
 from praxis.models import takes
 from praxis.process import Refusal, locked, masked, quoted_reason
+from praxis.reasons import ISSUE_STOPS, RELABEL_STOPS, AdmissionReason, ReasonCode
+from praxis.reasons import retry_spent as retry_spent
 from praxis.records import (
     COMPLEXITIES,
     KEY,
@@ -36,6 +37,7 @@ from praxis.records import (
     ReplacementRefusal,
     ReplacementRefused,
 )
+from praxis.review_findings import reviews_text
 
 REQUEUE_REASON = "requeued at once after a failed attempt, with its failure note; issue still ready"
 STALE_NEEDS_FIX = "stale needs_fix"
@@ -71,7 +73,7 @@ STOP_ACTION = {
 }
 #: A park waits on a person, not on the issue text, so its notice never asks for a rewrite: it names
 #: the one thing to check or fix first, then the relabel that re-arms the item (`PARK_RELABEL`). One
-#: entry for each code in `ledger.PERSON_PARKS` that is not an issue stop; a test holds them equal.
+#: entry for each code in `reasons.PERSON_PARKS` that is not an issue stop; a test holds them equal.
 PARK_ACTION: dict[ReasonCode, str] = {
     "credential_refused": "The GitHub App credential helper refused the token: fix the App's grants or "
                           "the route configuration.",
@@ -737,7 +739,7 @@ def park_comment(row: Mapping[str, Any], ready_label: str) -> str:
 
 def stop_comment(row: Mapping[str, Any], ready_label: str) -> str:
     """The one comment a stop posts on its tracker issue (`notify_stops`): its code, its reason and,
-    for a review, each failed round's whole findings (`ledger.reviews_text`), masked, then what a
+    for a review, each failed round's whole findings (`review_findings.reviews_text`), masked, then what a
     person does next, and a marker naming the stop so a retry finds it posted. A park that is not an
     issue stop says what to fix instead (`park_comment`): the fault is not the issue's."""
     if row["code"] not in ISSUE_STOPS:
