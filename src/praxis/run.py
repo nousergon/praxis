@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -609,6 +609,21 @@ def claim_filters(models: Mapping[str, Mapping[str, Any]], drafter: str, reviewe
     seen = {name: models[name]["visibility"] for name in models}
     reviewed = tuple(v for v in seen[drafter] if any(v in seen[r] for r in reviewers))
     return [((), COMPLEXITIES, reviewed)] if agent and reviewed else []
+
+
+def agent_lanes(models: Mapping[str, Mapping[str, Any]], configured: Sequence[str], agents: Collection[str],
+                reviewers: list[str]) -> tuple[dict[str, list[str]], ...]:
+    """Pure. Every agent-job filter (`ledger_sql.AGENT_FILTER`) a configured agent lane may ever claim
+    with: `select` and `claim_filters` over each of `configured` that is in `agents`, with the
+    `reviewers`, and no budget refusal since a refusal is transient. The runner's stranded agent-job
+    count (`Runner.agent_lanes`) and intake's stop notice (`intake.Config.agent_lanes`) read it."""
+    able: dict[str, str | None] = {name: None for name in models}
+    return tuple({"jobs": list(jobs), "visibility": list(visibilities),
+                  "decline": list(models[drafter]["decline"])}
+                 for drafter, chosen in select([d for d in configured if d in agents], reviewers, able,
+                                               models)
+                 for _, jobs, visibilities in claim_filters(models, drafter, chosen, agent=True)
+                 if jobs)
 
 
 #: The complexities the shared review policy lands on checks alone (`review_required`).
@@ -1417,13 +1432,7 @@ class Runner:
         since a refusal is transient. A waiver claims no agent job (`claim_filters`), so none applies.
         An agent job counts exactly when no pass of `pick` could claim it: a private job that the
         agent lane sees but no reviewer of another family does counts, whatever the waiver."""
-        able: dict[str, str | None] = {name: None for name in self.models}
-        return tuple({"jobs": list(jobs), "visibility": list(visibilities),
-                      "decline": list(self.models[drafter]["decline"])}
-                     for drafter, reviewers in select([d for d in self.configured if d in self.agents],
-                                                      self.reviewers, able, self.models)
-                     for _, jobs, visibilities in self.claim_filters(drafter, reviewers)
-                     if jobs)
+        return agent_lanes(self.models, self.configured, self.agents, self.reviewers)
 
     def alternates(self, drafter: str) -> tuple[dict[str, Any], ...]:
         """The claim rows of every other configured drafter with the configured reviewers

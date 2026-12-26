@@ -147,6 +147,11 @@ UNSETTLED_LANDING = ("(strpos(reason,'" + LANDING_UNCERTAIN + "')>0 OR receipt ?
 #: A row `Ledger.stops` may announce: a tracker issue (never an adopted pull request) with no
 #: unsettled landing.
 ANNOUNCED_ROW = "(NOT specification ? 'adopt' AND NOT " + UNSETTLED_LANDING + ")"
+#: The history entry a stop notice is for: the newest entry, or the needs_fix before it when requeue
+#: has since sent the row back to ready (`RequeueLedger._requeue_ready`). `Ledger.stops` lists by it
+#: and `Ledger.noticed` acknowledges by its time, so a requeue between the two loses no notice.
+STOP_ENTRY = ("(CASE WHEN history->-1->>'stage'='ready' AND history->-1->>'from'='needs_fix'"
+              " THEN history->-2 ELSE history->-1 END)")
 #: Whether a row is held by a worker that is working on it now: claimed, drafted or reviewed
 #: (`ACTIVE`). Serve's `working` count (`Ledger.in_flight`).
 WORKING = "stage IN (" + ",".join(f"'{s}'" for s in ACTIVE) + ")"
@@ -203,6 +208,28 @@ def drafting_rows(rows: object) -> bool:
         and words(list(cast(Mapping[str, Any], r)["draft"]), COMPLEXITIES)
         and words(list(cast(Mapping[str, Any], r)["visibility"]), VISIBILITIES)
         and marks(cast(Mapping[str, Any], r)["decline"]) for r in cast(list[object], rows))
+
+
+#: An agent lane's agent-job filter (`run.agent_lanes`): the complexities it takes jobs at, the
+#: visibilities it reads, the marks it declines.
+AGENT_FILTER = frozenset({"jobs", "visibility", "decline"})
+
+
+def agent_filters(lanes: object) -> bool:
+    """Whether `lanes` is a sequence of valid agent-job filters (`AGENT_FILTER`)."""
+    return isinstance(lanes, (list, tuple)) and all(
+        isinstance(lane, Mapping) and frozenset(cast(Mapping[str, object], lane)) == AGENT_FILTER
+        and words(list(cast(Mapping[str, Any], lane)["jobs"]), COMPLEXITIES)
+        and words(list(cast(Mapping[str, Any], lane)["visibility"]), VISIBILITIES)
+        and marks(cast(Mapping[str, Any], lane)["decline"]) for lane in cast(list[object], lanes))
+
+
+def no_agent_lane(lanes: str) -> str:
+    """SQL: no agent-job filter in the JSON array `lanes` (`AGENT_FILTER`) may claim this row as an
+    agent job (`agent_job`, the predicate `claim` applies). The one rule for a stranded agent job:
+    the daily count (`Ledger.unclaimable_agent_jobs`) and a stop notice's next step (`Ledger.stops`)."""
+    return ("NOT EXISTS (SELECT 1 FROM jsonb_array_elements(" + lanes + ") o WHERE "
+            + agent_job(lane_field("jobs"), lane_field("visibility"), lane_field("decline")) + ")")
 
 
 def no_drafter(rows: str, *, visibility: str = VISIBILITY, unless: str = "false") -> str:
