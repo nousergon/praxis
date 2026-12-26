@@ -83,9 +83,6 @@ determines whether that head needs opposite-family review. Dated drafter waivers
 a failure that would stop it for an agent parks it for a person (`adopt_stopped`).
 
 The operator owns the existing-PR landing route and supplies a reconciliation callback to the
-runner. It can use `github.refresh_adopted` to protect exact-head approval and update the branch
-from its base after disabling any stale automatic merge, through GitHub's update-branch operation
-pinned to the approved head (`expected_head_sha`), so a head pushed in between is refused, not
-updated. A head that changed returns `adopt_refreshed` with that head, and the ledger invalidates
-the old receipt before the item can be reviewed again. A merged verdict must carry the verified head. The daily record counts
-distinct adopted items claimed that day.
+runner. `Ledger.refresh_adopted` (in `ledger_merges.MergeLedger`) requeues an adopted item whose
+head changed, and the branch is updated from its base by `github.update_branch`. A merged verdict
+must carry the verified head. The daily record counts distinct adopted items claimed that day.
