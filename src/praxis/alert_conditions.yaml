@@ -59,6 +59,14 @@ run-end-unpublished:
   action: A run the ledger ended over an hour ago has no ending record, so the console still shows it
     working; read the praxis worker's run-ends and heartbeat log lines and restore the heartbeat
     destination's writes or the ledger read.
+praxis-runs-unended:
+  metric: runs_unended
+  above: 0
+  dedup_minutes: 360
+  action: A run's claim was taken back by a path that wrote no ending, so the console showed it
+    working until a pass ended it as run_unended (or it is still open because no slot passes); read
+    the item's last ledger history entry for the path that took the claim and make it end the run in
+    its own statement (ledger_sql.RUN_ENDS).
 intake-failed:
   metric: intake.outcome
   equals: error

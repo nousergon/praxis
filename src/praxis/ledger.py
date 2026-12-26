@@ -43,6 +43,9 @@ from praxis.ledger_sql import (
     REVIEW_RETRY,
     REVIEWER_OPEN,
     RUN_ENDS,
+    RUN_STEP,
+    RUN_UNENDED,
+    RUN_UNHELD,
     RUNNER_FAULTS,
     SCHEMA,
     UNCLAIMABLE,
@@ -115,12 +118,15 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
 
     def record_run(self, claim: Claim, *, lane: str, step: str, reason: str = "",
                    terminal: bool = False, reviewer: str = "", family: str = "",
-                   policy_rule: str | None = None, policy_sha: str | None = None) -> None:
+                   policy_rule: str | None = None, policy_sha: str | None = None) -> bool:
         """The run row with its call totals from the trace rows: every call's count and cost, and the
         draft step's turns, output tokens (and of them, thinking) and largest single turn, and the
-        largest request."""
+        largest request; whether it was written. A run already ended takes no step that is not
+        terminal: a worker whose claim was taken back (its lease expired, its item released) never
+        reopens the run it lost, so its last record stays its ending, never 'working' again."""
         source = "praxis-" + lane
-        self._execute("""WITH t AS (SELECT *,record->'krepis' k,record->'krepis'->>'step'='draft' d
+        return bool(self._execute("""
+            WITH t AS (SELECT *,record->'krepis' k,record->'krepis'->>'step'='draft' d
               FROM nousergon.llm_trace_v1 WHERE run_id=%s), c AS (SELECT count(*) n,
               CASE WHEN count(cost_usd_estimate)=count(*) THEN sum(cost_usd_estimate) END usd,
               sum(coalesce((k->>'turns')::int,1)) FILTER (WHERE d) turns,
@@ -146,10 +152,11 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
              policy_sha=CASE WHEN EXCLUDED.doing='review' THEN EXCLUDED.policy_sha
                ELSE praxis.runs.policy_sha END,
              turns=EXCLUDED.turns,tokens_out=EXCLUDED.tokens_out,reasoning_tokens_out=EXCLUDED.reasoning_tokens_out,
-             max_turn_tokens_out=EXCLUDED.max_turn_tokens_out,max_request_tokens=EXCLUDED.max_request_tokens""",
+             max_turn_tokens_out=EXCLUDED.max_turn_tokens_out,max_request_tokens=EXCLUDED.max_request_tokens
+            WHERE EXCLUDED.ended_at IS NOT NULL OR praxis.runs.ended_at IS NULL RETURNING run_id""",
             (claim.token, claim.token, f"{claim.repo}#{claim.issue}", f"Issue #{claim.issue}", lane,
              claim.repo, claim.issue, step, terminal, step if terminal else None, reason, source,
-             reviewer, family, policy_rule, policy_sha))
+             reviewer, family, policy_rule, policy_sha)))
 
     def record_policy(self, policy_sha: str, rows: list[dict[str, Any]]) -> None:
         """Archive a policy atomically; repeated reads never rewrite its original copy."""
@@ -724,10 +731,10 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
                 || CASE WHEN %s THEN jsonb_build_object('held_reason',%s::text) ELSE '{}'::jsonb END)
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage='claimed'
-            RETURNING issue), """ + RUN_ENDS.format(outcome="%s") + """
+            RETURNING issue,%s::text AS claim_token), """ + RUN_ENDS.format(tokens="retired") + """
             SELECT issue FROM retired""", (WITHDRAWN, reason, WITHDRAWN, reason, reason_code, left,
                                            bool(claim.job), claim.job, claim.repo, claim.issue, ENGINE,
-                                           claim.token, ENGINE, WITHDRAWN, reason, claim.token))
+                                           claim.token, ENGINE, claim.token, WITHDRAWN, reason))
         if not rows:
             raise LostLease("claim lost, expired, or already past drafting")
 
@@ -778,13 +785,10 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
                   FROM praxis.issue_ledger WHERE repo=%s AND issue=%s) o
                 WHERE l.repo=o.repo AND l.issue=o.issue AND l.engine=%s AND l.holder=%s
                   AND l.claim_token=%s AND l.claimed_by=%s AND l.stage=%s AND l.lease_until>now()
-                RETURNING o.token,l.stage), observed AS (
-                  UPDATE praxis.runs SET outcome='released',reason=%s,updated_at=now(),
-                    ended_at=coalesce(ended_at,now())
-                  WHERE run_id IN (SELECT token FROM released) RETURNING run_id)
+                RETURNING o.token AS claim_token,l.stage), """ + RUN_ENDS.format(tokens="released") + """
                 SELECT stage FROM released""",
                 (landing, gone, landing, gone, TO_AGENT, row["repo"], row["issue"], ENGINE, ENGINE,
-                 row["claim_token"], row["claimed_by"], stage, gone))
+                 row["claim_token"], row["claimed_by"], stage, "released", gone))
             if rows:
                 released.append(f"{row['repo']}#{row['issue']} {stage}")
         return released
@@ -865,17 +869,12 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
               AND lease_until>now() AND stage=ANY(%s)
               AND (%s=ANY(ARRAY['drafted','needs_fix','found_done','refiled']) OR head_sha=%s)
               AND (%s<>'landed' OR reviewed_sha=%s)
-            RETURNING claim_token), observed AS (
-              UPDATE praxis.runs SET doing=%s,last_seen=now(),updated_at=now(),
-                outcome=CASE WHEN %s THEN %s ELSE outcome END,
-                ended_at=CASE WHEN %s THEN now() ELSE ended_at END,reason=%s
-              WHERE run_id IN (SELECT claim_token FROM advanced) RETURNING run_id)
+            RETURNING claim_token), """ + (RUN_ENDS.format(tokens="advanced") if terminal else RUN_STEP) + """
             SELECT claim_token FROM advanced
             """, (stage, reason, chain_error, stage, head, stage, head, stage, Json(receipt or {}),
                   terminal, terminal, terminal, stage, reason, Json(evidence or {}), reason_code, reason_code,
                   claim.repo, claim.issue, ENGINE,
-                  claim.token, ENGINE, previous, stage, head, stage, head,
-                  stage, terminal, stage, terminal, reason))
+                  claim.token, ENGINE, previous, stage, head, stage, head, stage, reason))
         if not rows:
             raise LostLease("claim lost, expired, or transition/head mismatch")
 
@@ -899,10 +898,10 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
                 %s::jsonb || jsonb_build_object('at',now(),'run',claim_token))
             WHERE repo=%s AND issue=%s AND engine=%s AND claim_token=%s AND holder=%s
               AND lease_until>now() AND stage=ANY(%s)
-            RETURNING issue), """ + RUN_ENDS.format(outcome="'released'") + """
+            RETURNING issue,%s::text AS claim_token), """ + RUN_ENDS.format(tokens="retired") + """
             SELECT issue FROM retired""", (stage, why, bool(claim.job), json.dumps(entry), claim.repo,
                                            claim.issue, ENGINE, claim.token, ENGINE, list(ACTIVE),
-                                           reason, claim.token))
+                                           claim.token, "released", reason))
         if not rows:
             raise LostLease("claim lost, expired, or already settled")
 
@@ -971,12 +970,22 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
             WITH expired AS (UPDATE praxis.issue_ledger SET stage='needs_fix',holder='',lease_until=NULL,
               reason=%s,updated_at=now(),done_at=now(),history=history || jsonb_build_array(
                 jsonb_build_object('stage','needs_fix','at',now(),'reason',%s,'reason_code',%s::text))
-            WHERE engine=%s AND stage=ANY(%s) AND lease_until<=now() RETURNING claim_token)
-            , observed AS (UPDATE praxis.runs SET outcome='needs_fix',ended_at=now(),
-              last_seen=now(),updated_at=now(),reason=%s
-            WHERE run_id IN (SELECT claim_token FROM expired) RETURNING run_id)
+            WHERE engine=%s AND stage=ANY(%s) AND lease_until<=now() RETURNING claim_token),
+            """ + RUN_ENDS.format(tokens="expired") + """
             SELECT claim_token FROM expired
-            """, (reason, reason, code(reason), ENGINE, list(ACTIVE), reason)))
+            """, (reason, reason, code(reason), ENGINE, list(ACTIVE), "needs_fix", reason)))
+
+    def end_unheld_runs(self) -> list[str]:
+        """End every issue run that no ending path ended although the ledger no longer holds its
+        claim (`RUN_UNHELD`), as released with the reason `RUN_UNENDED`, so it owes its ending
+        record (`publish_ends`) like any other: run each pass after lease expiry (`recover`) and the
+        orphans' release, which end their own. Each one is a path that ended a claim without
+        `RUN_ENDS`: the measurement pass counts them (`runs_unended`) and pages. Returns each as
+        `<repo>#<issue>`."""
+        return [str(row["key"]) for row in self._execute("""UPDATE praxis.runs r SET outcome='released',
+              doing='released',reason=%s,updated_at=now(),ended_at=now()
+            WHERE """ + RUN_UNHELD + " RETURNING r.key", (
+                f"{RUN_UNENDED}: no ending was recorded when the ledger took back its claim",))]
 
     def publish_ends(self, send: Callable[[dict[str, Any]], bool], limit: int = 100) -> int:
         """Give each run the ledger ended (`ended_at` set, by whatever path: a terminal step, lease

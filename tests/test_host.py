@@ -42,6 +42,7 @@ from praxis.records import (
     declared_conditions,
     default_conditions,
 )
+from praxis.work_policy import load as load_work_policy
 
 #: Deployment-shaped values are generated per run, so no fixture reads as a real parameter or bucket.
 FIXTURE = secrets.token_hex(4)
@@ -936,6 +937,47 @@ def test_a_reload_mid_pass_never_changes_what_an_in_flight_item_reads(
     assert labels == ["ask-before", "ask-before"]
     shared = json.loads((state / "runtime.json").read_text())
     assert shared["native"]["github"]["ask_label"] == "ask-after"
+
+
+def test_a_thinking_change_on_one_model_row_reaches_the_next_pass_by_reload(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-26: `thinking: low` added to one chat row restarted the service and stopped drafting
+    for minutes. The deploy's judgement now takes it by reload, and the slot's next claim pass runs
+    from the new file: the adapters each step builds from that pass's runtime document send the new
+    level, while the pass before the reload sent none."""
+    state = tmp_path / "state"
+    chat: dict[str, object] = {"family": "h", "transport": "chat", "meter": "pace", "visibility": ["public"],
+            "target": "t", "provider": "p", "max_tokens": 4096}
+
+    def config(row: dict[str, object]) -> dict[str, object]:
+        models = cast(dict[str, object], RUNNER["models"])
+        return {**CONFIG, "state_root": str(state), "runner": {**RUNNER, "models": {**models, "c": row}}}
+
+    first, later = tmp_path / "r1", tmp_path / "r2"
+    first.mkdir()
+    later.mkdir()
+    old, new = write(first, config(chat)), write(later, config({**chat, "thinking": "low"}))
+    plan = host.reload_plan(old, new)
+    assert (plan.refusal, plan.changed) == (None, ("runner.models.c.thinking",))
+    loaded = host.load(old)
+    (state / "workers").mkdir(parents=True)
+    host.record(loaded, {"release": str(old), "workers": [{"slot": 0, "lane": "m"}]})
+    sent: list[object] = []
+
+    def runner_pass(_bind: object, argv: list[str]) -> int:
+        document = json.loads(Path(argv[argv.index("--config") + 1]).read_text())
+        built = adapters.native_adapters(load_work_policy(document))  # as each adapter step builds it
+        sent.append(built.models["c"].get("thinking"))
+        Path(argv[argv.index("--result-file") + 1]).write_text(json.dumps(
+            {"kind": "cycle", "lane": "m", "result": "idle", "reason": "none"}))
+        return 0
+
+    monkeypatch.setattr(host, "run_with_landing", runner_pass)
+    slot = host.Slot(loaded, 0, os.getpid(), old, "m")
+    assert slot.claim(host.cycle) == "idle"
+    host.record(loaded, {"release": str(new), "workers": [{"slot": 0, "lane": "m"}]})  # serve took it
+    assert slot.claim(host.cycle) == "idle"
+    assert sent == [None, "low"]
 
 
 def test_a_slot_refuses_a_reloaded_file_it_cannot_load(tmp_path: Path) -> None:
@@ -2038,6 +2080,46 @@ def test_qualify_staged_release_before_first_activation_has_no_current_link(
         "missing": ["measure_tools.basedpyright", "measure_tools.python",
                     "measure_tools.ruff", "router_command"],
     }
+
+
+def test_qualify_refusal_writes_one_structured_stderr_line_naming_the_missing_check(
+        tmp_path: Path, release_bin: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    """2026-12-26: a deploy keeps only structured lines from a failed command, so a free-text
+    `qualify refused: ...` line left the failed check invisible. Refusal is one JSON object on
+    stderr naming each missing check; the stdout result and exit code are unchanged."""
+    release = tmp_path / "releases" / "candidate"
+    (release / "config").mkdir(parents=True)
+    (release / "venv").symlink_to(release_bin.parent, target_is_directory=True)
+    (release_bin / "python3").touch(mode=0o755)
+    monkeypatch.setattr(sys, "executable", str(release / "venv" / "bin" / "python3"))
+    (release_bin / "agent").touch(mode=0o755)
+    agent = {"draft_argv": [str(release_bin / "agent")], "review_argv": [str(release_bin / "agent")]}
+    runner = {**RUNNER, "models": {"m": {**ROW, "family": "f", "draft": ["low"], **agent},
+                                  "r": {**ROW, "family": "g", **agent}}}
+    repo = "example/app"
+    checkout_root = repository(tmp_path / "repos" / "app", host.checkout_url(repo))
+    for field, value in COMMIT_IDENTITY.items():
+        subprocess.run(["git", "-C", str(checkout_root), "config", f"user.{field}", value], check=True)
+    path = write(release / "config", {**CONFIG, "state_root": str(tmp_path), "runner": runner,
+                                     "routes": {repo: {}},
+                                     "interfaces": {"router_registry": str(tmp_path / "absent.yaml")}})
+
+    def policy_ready(_config: host.HostConfigSpec, _repo: str) -> None:
+        pass
+
+    def protection_ready(_config: host.HostConfigSpec) -> list[str]:
+        return []
+
+    monkeypatch.setattr(host, "branch_policy", policy_ready)
+    monkeypatch.setattr(host, "protection_refusals", protection_ready)
+    assert host.main(["--config", str(path), "qualify"]) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"qualified": False, "missing": ["router_registry"]}
+    lines = captured.err.splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0]) == {"step": "qualify", "outcome": "refused",
+                                    "missing": ["router_registry"]}
 
 
 def test_a_checkout_qualifies_only_as_the_routes_own_repository_by_gits_answer(tmp_path: Path) -> None:
