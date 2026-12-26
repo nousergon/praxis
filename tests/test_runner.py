@@ -11,7 +11,7 @@ import pytest
 from test_runner_ledger import READY, issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
-from praxis import issue_spec, metrics
+from praxis import intake, issue_spec, metrics
 from praxis.ledger import Ledger
 from praxis.ledger_base import LostLease, RequeueOutcome
 from praxis.models import table
@@ -2167,6 +2167,43 @@ def test_agent_job_failed_an_agent_job_that_pushes_a_draft_waits_for_a_person(le
     assert ledger.get("example/project", 1)["history"][-1]["reason_code"] == "agent_job_failed"
     assert requeue(ledger, [("example/project", 1)], reason="intake", before=later()) == 0
     assert ledger.claim(60, lane="claude-api", item="example/project#1", jobs=COMPLEXITIES) is None
+
+
+@pytest.mark.reason("refile_stopped")
+def test_a_second_rewrite_stops_for_a_person_with_its_reasons(ledger: Ledger) -> None:
+    """2026-12-26: one item was rewritten five times in a row, each replacement admitted with an empty
+    history and offered to an agent again when it stopped on the same runner fault. An agent's refile
+    that would stop for an agent parks for a person instead, its history and stop comment naming the
+    refile chain from the filing receipts and each round's reason."""
+    stop_for_an_agent(ledger)
+    record = service_and_schema()
+    proposal = {"action": "rewrite", "reason": "one issue", "issues": [
+        {"title": record.issue.title, "body": record.body(), "record": record.model_dump(mode="json")}]}
+    adapters = JobAdapters(draft={"drafted": False, "pushed": False, "proposal": proposal, "base": BASE,
+                                  "family": "openai", "reason": "draft made no changes"})
+    assert Runner(ledger, adapters, lease_seconds=60, models=MODELS, agents=["codex"],
+                  admission=READY).once() == "refiled"
+    (key,) = (item["key"] for item in ledger.get("example/project", 1)["receipt"]["issues"])
+    assert ledger.admit(Issue.from_refile("example/project", 7, key)) == "admitted"
+    claim = ledger.claim(60, item="example/project#7")
+    assert claim is not None
+    ledger.advance(claim, "needs_fix", reason="draft response hit the output token limit")
+
+    assert requeue(ledger, [("example/project", 7)], reason="retry", before=later()) == 0
+    assert ledger.claim(60, lane="claude-api", item="example/project#7", jobs=COMPLEXITIES) is None
+    row = ledger.get("example/project", 7)
+    assert row["stage"] == "needs_fix" and code(row["reason"]) == "refile_stopped"
+    assert row["reason"].startswith("refile_stopped: refile of #1, so no agent refiles it again: "
+                                    "to_agent: split (token_limit)")
+    chain = [{"issue": 1, "code": "token_limit", "reason": "draft response hit the output token limit"}]
+    assert row["history"][-1]["reason_code"] == "refile_stopped"
+    assert row["history"][-1]["evidence"] == {"refile_chain": chain}
+    (stop,) = ledger.stops("example/project", claimable=(), agent_lanes=())
+    comment = intake.stop_comment(stop, "ready")
+    assert "`refile_stopped`" in comment and intake.PARK_ACTION["refile_stopped"] in comment
+    assert "- #1 `token_limit`: draft response hit the output token limit" in comment
+    assert requeue(ledger, [("example/project", 7)], reason="retry", before=later()) == 0
+    assert ledger.get("example/project", 7)["reason"] == row["reason"]
 
 
 def service_and_schema() -> Replacement:

@@ -98,6 +98,9 @@ PARK_ACTION: dict[ReasonCode, str] = {
                           "counted against it. Fix the reviewers named below.",
     "merge_closed": "Its pull request was closed unmerged: read why, and close the issue if the work "
                     "is not wanted.",
+    "refile_stopped": "An agent already refiled this item once and it stopped again, so no agent "
+                      "refiles it a second time. Read each round's reason below and fix their common "
+                      "cause, or close the issue and file a new one by hand.",
 }
 #: What every park notice ends with: the label is off, and adding it back re-arms the item.
 PARK_RELABEL = ("Praxis took off the `{ready_label}` label. Once that is done, add the label again: that "
@@ -752,26 +755,44 @@ def intake(
     return {**counts, UNDRAFTABLE: undraftable, STOPPED: stopped, PARKED: parked, REFUSED: refusals}
 
 
+def _last_evidence(history: object) -> dict[str, object]:
+    """Pure. The evidence of a row's last history entry, or {}."""
+    entries = cast(list[object], history) if isinstance(history, list) else []
+    last = cast(dict[str, object], entries[-1]) if entries and isinstance(entries[-1], dict) else {}
+    return cast(dict[str, object], last["evidence"]) if isinstance(last.get("evidence"), dict) else {}
+
+
 def failed_reviewers(history: object) -> str:
     """Pure. Each reviewer's reason a `review_unavailable` park recorded (`run.chain_error`), masked,
     as a list; "" for none."""
-    entries = cast(list[object], history) if isinstance(history, list) else []
-    last = cast(dict[str, object], entries[-1]) if entries and isinstance(entries[-1], dict) else {}
-    evidence = cast(dict[str, object], last["evidence"]) if isinstance(last.get("evidence"), dict) else {}
-    failures = evidence.get("failed_reviewers")
+    failures = _last_evidence(history).get("failed_reviewers")
     reasons = cast(list[object], failures) if isinstance(failures, list) else []
     return "\n".join("- " + quoted_reason(str(reason)).replace("\n", " ") for reason in reasons)
 
 
+def refile_rounds(history: object) -> str:
+    """Pure. Each earlier round a `refile_stopped` park recorded (`RequeueLedger.refile_chain`): its
+    item, code and reason, masked, as a list, oldest first; "" for none."""
+    chain = _last_evidence(history).get("refile_chain")
+    rounds = cast(list[object], chain) if isinstance(chain, list) else []
+    return "\n".join(
+        f"- #{entry.get('issue')} `{entry.get('code')}`: "
+        + quoted_reason(str(entry.get("reason") or "")).replace("\n", " ")
+        for entry in (cast(dict[str, object], item) for item in rounds if isinstance(item, dict)))
+
+
 def park_comment(row: Mapping[str, Any], ready_label: str) -> str:
     """The one comment a park posts on its tracker issue (`notify_stops`): its code, its reason, for a
-    `review_unavailable` park each reviewer's reason, then the one action (`PARK_ACTION`) and the
-    relabel that re-arms it, and the marker naming the park so a retry finds it posted."""
+    `review_unavailable` park each reviewer's reason and for a `refile_stopped` park each earlier
+    round's, then the one action (`PARK_ACTION`) and the relabel that re-arms it, and the marker
+    naming the park so a retry finds it posted."""
     reviewers = failed_reviewers(row["history"]) if row["code"] == "review_unavailable" else ""
+    rounds = refile_rounds(row["history"]) if row["code"] == "refile_stopped" else ""
     return (f"Praxis parked this item for a person: `{row['code']}`.\n\n> "
             + quoted_reason(str(row["reason"])).replace("\n", "\n> ")
             + "\n\n" + PARK_ACTION[row["code"]]
             + (f"\n\nThe reviewers' reasons:\n\n{reviewers}" if reviewers else "")
+            + (f"\n\nThe earlier rounds' reasons:\n\n{rounds}" if rounds else "")
             + "\n\n" + PARK_RELABEL.format(ready_label=masked(ready_label))
             + f"\n\n<!-- praxis-stop:{row['marker']} -->")
 

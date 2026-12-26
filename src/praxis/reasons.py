@@ -29,7 +29,7 @@ ReasonCode = Literal[
     "review_rounds_exhausted", "review_findings", "review_unavailable",
     "adopt_refreshed", "adopt_conflicted", "merge_closed", "merge_ejected", "merge_unknown", "draft_failed",
     "credential_refused", "credential_mint_failed", "spend_line_stopped", "merge_conflicted",
-    "unapproved_merge", "tracker_closed", "base_checks_red",
+    "unapproved_merge", "tracker_closed", "base_checks_red", "refile_stopped",
 ]
 ActionKind = Literal[
     "retry_other_model", "uncounted", "park",
@@ -121,9 +121,15 @@ BASE_CHECKS_RED: Literal["base_checks_red"] = "base_checks_red"
 #: request is left open for a person, commented once (`Ledger.follow_ups`).
 TRACKER_CLOSED: Literal["tracker_closed"] = "tracker_closed"
 TRACKER_CLOSED_REASON = f"withdrawn: {TRACKER_CLOSED}: "
+#: Leads the reason of an agent's refile (a ledger row with a `replacement` key) that would stop for an
+#: agent again (`RequeueLedger.requeue_outcomes`): one agent refile per item, then a person decides,
+#: so a split or rewrite never chains (2026-12-26: one item refiled five times on one runner fault).
+REFILE_STOPPED: Literal["refile_stopped"] = "refile_stopped"
 #: The one table: each needs_fix reason's code (first match; else `OTHER`), its pattern, which
 #: Postgres and Python both read, and its action. No model call classifies a failure.
 REASONS: dict[ReasonCode, tuple[str, ActionKind]] = {
+    #: First: its reason carries the agent stop it replaced, whose evidence other patterns match.
+    REFILE_STOPPED: (r"^" + REFILE_STOPPED + r": ", PARK),
     #: A drafter out of the draft step's time (`credit_tools.DEADLINE`): counted, another model
     #: retries. First, so the red gate text and step times its reason carries never reclassify it.
     "draft_failed": (r"^draft refused before push: draft step deadline reached\b", RETRY),
@@ -213,8 +219,9 @@ BACKOFF_DOUBLINGS = math.ceil(math.log2(BACKOFF_CAP / BACKOFF))
 #: A target repository is known not to run its gate while this many of its items are held for
 #: BACKOFF_CODE: its other ready items are not claimed, so no draft is spent on a gate that cannot run.
 ROUTE_HELD = 2
-#: Parked codes that say nothing about the item or its drafter, so they never count either.
-NEVER_COUNTED: tuple[ReasonCode, ...] = ("review_unavailable",)
+#: Parked codes that say nothing about the item or its drafter, so they never count either. A
+#: `REFILE_STOPPED` entry restates the failure already recorded before it, which counted once.
+NEVER_COUNTED: tuple[ReasonCode, ...] = ("review_unavailable", REFILE_STOPPED)
 #: The needs_fix reasons that never count toward an item's attempts, matched in SQL.
 NO_RETRY_SPENT = "|".join(f"({pattern})" for name, (pattern, action) in REASONS.items()
                           if action == UNCOUNTED or name in NEVER_COUNTED)
