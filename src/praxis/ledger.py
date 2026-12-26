@@ -819,6 +819,46 @@ def no_drafter(rows: str, *, visibility: str = VISIBILITY, unless: str = "false"
             + " AND NOT (" + unless + "))")
 
 
+#: The claim's ready-row rules, each one fragment over the candidate row `c`, so `claim` and the idle
+#: pass's account of why it took nothing (`Ledger.unclaimable_reasons`) apply the same SQL and can
+#: never drift. Each names its parameters, in order.
+#: The retry rule: an adoption claim, or this lane did not draft the last counted failure, or (with
+#: `retry_own`) no other drafter may ever take it. Parameters: adopting, *COUNTED, lane, retry_own, others.
+MAY_RETRY = ("(%s OR " + LAST_DRAFTER + " IS DISTINCT FROM %s OR %s AND " + no_drafter("%s::jsonb") + ")")
+#: The drafting chain: no lane ahead may take it, unless that lane drafted its last counted failure.
+#: Parameters: ahead, *COUNTED.
+NONE_AHEAD = no_drafter("%s::jsonb", unless="o->>'name' IS NOT DISTINCT FROM " + LAST_DRAFTER)
+#: A kept draft waits for a reviewer of another family that may take it, when the caller names the
+#: open reviewers. Parameters: open reviewers, open reviewers.
+REVIEWER_OPEN = ("(%s::jsonb IS NULL OR stage<>'ready' OR " + REVIEW_RETRY + "->>'branch' IS NULL"
+                 " OR NOT " + no_drafter("%s::jsonb", unless="o->>'name'=" + REVIEW_RETRY + "->>'family'")
+                 + ")")
+#: Fewer than ROUTE_HELD items of its target repository wait out a gate backoff hold.
+#: Parameters: BACKOFF_CODE, ROUTE_HELD.
+REPO_OPEN = ("(SELECT count(*) FROM praxis.issue_ledger h WHERE h.engine=c.engine"
+             " AND h.stage='needs_fix' AND h.hold->>'code'=%s AND (h.hold->>'until')::timestamptz>now()"
+             " AND coalesce(h.specification->>'target_repo',h.repo)"
+             "=coalesce(c.specification->>'target_repo',c.repo))<%s")
+#: A canary's one pinned item, or any. Parameters: item, item.
+PINNED = "(%s::text IS NULL OR repo||'#'||issue=%s)"
+#: No item in flight writes its files (`IN_FLIGHT_OVER`). No parameters.
+FILES_FREE = ("NOT (stage='ready' AND EXISTS (SELECT 1 FROM praxis.issue_ledger f WHERE "
+              + IN_FLIGHT_OVER.format(o="f", c="c") + "))")
+#: Why a lane's pass cannot claim an unleased ready row, by the first claim rule above it fails, in
+#: this order; `claimable` means none, so a claim would take it (a race, or a drift to look into).
+UNCLAIMABLE = (
+    ("other_tracker", "NOT " + OF_TRACKER),
+    ("other_item", "NOT " + PINNED),
+    ("adopted_pull_request", "specification ? 'adopt'"),
+    ("lane_declines", no_drafter("%s::jsonb")),
+    ("waits_for_other_drafter", "NOT " + MAY_RETRY),
+    ("lane_ahead_may_draft", "NOT " + NONE_AHEAD),
+    ("repo_hold", "NOT " + REPO_OPEN),
+    ("files_in_flight", "NOT " + FILES_FREE),
+    ("review_retry_waiting", "NOT " + REVIEWER_OPEN),
+)
+
+
 #: A review request's stages (`praxis.review_requests`): waiting to be claimed, held by a slot, and
 #: the terminal ones, a posted verdict, a cancellation (its pull request closed or its head moved),
 #: a later round that replaced it, or a refusal with its reason (`review_request.RequestReason`).
@@ -982,22 +1022,25 @@ class Ledger:
                    terminal: bool = False, reviewer: str = "", family: str = "",
                    policy_rule: str | None = None, policy_sha: str | None = None) -> None:
         """The run row with its call totals from the trace rows: every call's count and cost, and the
-        draft step's turns, output tokens and largest single turn, and the largest request."""
+        draft step's turns, output tokens (and of them, thinking) and largest single turn, and the
+        largest request."""
         source = "praxis-" + lane
         self._execute("""WITH t AS (SELECT *,record->'krepis' k,record->'krepis'->>'step'='draft' d
               FROM nousergon.llm_trace_v1 WHERE run_id=%s), c AS (SELECT count(*) n,
               CASE WHEN count(cost_usd_estimate)=count(*) THEN sum(cost_usd_estimate) END usd,
               sum(coalesce((k->>'turns')::int,1)) FILTER (WHERE d) turns,
               sum(tokens_out) FILTER (WHERE d) tokens_out,
+              sum((record->'gen_ai'->>'usage.reasoning.output_tokens')::bigint) FILTER (WHERE d) reasoning,
               max(coalesce((k->>'max_turn_output_tokens')::bigint,tokens_out)) FILTER (WHERE d) max_turn,
               max(tokens_in+CASE WHEN family='anthropic' THEN coalesce(tokens_cached,0) ELSE 0 END)
                 FILTER (WHERE k->>'granularity'<>'cli-session') max_request FROM t)
             INSERT INTO praxis.runs
             (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,state_changed_at,ended_at,
              outcome,reason,source,updated_at,call_count,cost_usd,reviewer,family,turns,tokens_out,
-             max_turn_tokens_out,max_request_tokens,policy_rule,policy_sha)
+             reasoning_tokens_out,max_turn_tokens_out,max_request_tokens,policy_rule,policy_sha)
             SELECT %s,%s,'issue',%s,%s,%s,%s,%s,now(),now(),now(),CASE WHEN %s THEN now() END,
-                   %s,%s,%s,now(),c.n,c.usd,%s,%s,c.turns,c.tokens_out,c.max_turn,c.max_request,%s,%s FROM c
+                   %s,%s,%s,now(),c.n,c.usd,%s,%s,c.turns,c.tokens_out,c.reasoning,c.max_turn,
+                   c.max_request,%s,%s FROM c
             ON CONFLICT(run_id) DO UPDATE SET doing=EXCLUDED.doing,last_seen=now(),state_changed_at=now(),
              ended_at=EXCLUDED.ended_at,outcome=EXCLUDED.outcome,reason=EXCLUDED.reason,
              updated_at=now(),call_count=EXCLUDED.call_count,cost_usd=EXCLUDED.cost_usd,
@@ -1007,7 +1050,7 @@ class Ledger:
                ELSE praxis.runs.policy_rule END,
              policy_sha=CASE WHEN EXCLUDED.doing='review' THEN EXCLUDED.policy_sha
                ELSE praxis.runs.policy_sha END,
-             turns=EXCLUDED.turns,tokens_out=EXCLUDED.tokens_out,
+             turns=EXCLUDED.turns,tokens_out=EXCLUDED.tokens_out,reasoning_tokens_out=EXCLUDED.reasoning_tokens_out,
              max_turn_tokens_out=EXCLUDED.max_turn_tokens_out,max_request_tokens=EXCLUDED.max_request_tokens""",
             (claim.token, claim.token, f"{claim.repo}#{claim.issue}", f"Issue #{claim.issue}", lane,
              claim.repo, claim.issue, step, terminal, step if terminal else None, reason, source,
@@ -1470,11 +1513,9 @@ class Ledger:
             FROM (SELECT repo AS pick_repo,issue AS pick_issue,
                 CASE WHEN stage='needs_fix' THEN reason ELSE '' END AS pick_job FROM praxis.issue_ledger c
               WHERE engine=%s AND """ + UNLEASED + """
-                AND (stage='ready' AND (%s OR """ + LAST_DRAFTER + """ IS DISTINCT FROM %s
-                       OR %s AND """ + no_drafter("%s::jsonb") + """)
+                AND (stage='ready' AND """ + MAY_RETRY + """
                        AND """ + lane_takes("%s::text[]", "%s::text[]", "%s::text[]") + """
-                       AND """ + no_drafter("%s::jsonb", unless="o->>'name' IS NOT DISTINCT FROM "
-                                            + LAST_DRAFTER) + """
+                       AND """ + NONE_AHEAD + """
                      OR """ + agent_job("%s::text[]", "%s::text[]", "%s::text[]") + """)
                 AND CASE WHEN %s THEN specification->'adopt'->>'author_family'=ANY(%s)
                   AND (specification->>'complexity'=ANY(%s)
@@ -1482,17 +1523,11 @@ class Ledger:
                   ARRAY(SELECT jsonb_array_elements_text(coalesce(
                     %s::jsonb->(""" + VISIBILITY + """), '[]'::jsonb)))))
                   ELSE NOT specification ? 'adopt' END
-                AND (%s::jsonb IS NULL OR stage<>'ready' OR """ + REVIEW_RETRY + """->>'branch' IS NULL
-                  OR NOT """ + no_drafter(
-                    "%s::jsonb", unless="o->>'name'=" + REVIEW_RETRY + "->>'family'") + """)
-                AND (SELECT count(*) FROM praxis.issue_ledger h WHERE h.engine=c.engine
-                     AND h.stage='needs_fix' AND h.hold->>'code'=%s AND (h.hold->>'until')::timestamptz>now()
-                     AND coalesce(h.specification->>'target_repo',h.repo)
-                       =coalesce(c.specification->>'target_repo',c.repo))<%s
-                AND (%s::text IS NULL OR repo||'#'||issue=%s)
+                AND """ + REVIEWER_OPEN + """
+                AND """ + REPO_OPEN + """
+                AND """ + PINNED + """
                 AND """ + OF_TRACKER + """
-                AND NOT (stage='ready' AND EXISTS (SELECT 1 FROM praxis.issue_ledger f WHERE """
-                + IN_FLIGHT_OVER.format(o="f", c="c") + """))
+                AND """ + FILES_FREE + """
               ORDER BY stage='needs_fix' DESC,priority,since,repo,issue FOR UPDATE SKIP LOCKED LIMIT 1) p
             WHERE (repo,issue)=(pick_repo,pick_issue)
             RETURNING repo,issue,specification,""" + VISIBILITY + """ AS visibility,
@@ -1524,6 +1559,58 @@ class Ledger:
                      tuple(rows[0]["review_failures"]),
                      tuple(str(r) for r in rows[0]["runner_faults"]),
                      rows[0]["review_retry"] if _is_dict(rows[0]["review_retry"]) else None) if rows else None
+
+    def unclaimable_reasons(self, *, lane: str, rows: tuple[Mapping[str, Any], ...],
+                            others: tuple[Mapping[str, Any], ...] = (), retry_own: bool = False,
+                            before: tuple[Mapping[str, Any], ...] = (), item: str | None = None,
+                            tracker_key: str | None = None,
+                            open_reviewers: tuple[Mapping[str, Any], ...] | None = None) -> dict[str, int]:
+        """Read only: every unleased ready row counted by the first claim rule (`UNCLAIMABLE`) that
+        keeps lane `lane` from claiming it, with `rows` the drafting rows it claims ready items with
+        (`run.drafting_rows`: each one `claim`'s `lane_takes` filter) and the other arguments as
+        `claim`'s. One statement over the claim's own fragments, so the account cannot drift from it."""
+        if not all(drafting_rows(found) for found in (rows, others, before, open_reviewers or ())):
+            raise ValueError("invalid drafting or reviewing rows")
+        own, alternates, ahead = (json.dumps([dict(r) for r in found]) for found in (rows, others, before))
+        reviewing = None if open_reviewers is None else json.dumps([dict(r) for r in open_reviewers])
+        values: dict[str, tuple[object, ...]] = {
+            "other_tracker": (tracker_key, tracker_key), "other_item": (item, item),
+            "adopted_pull_request": (), "lane_declines": (own,),
+            "waits_for_other_drafter": (False, *COUNTED, lane, retry_own, alternates),
+            "lane_ahead_may_draft": (ahead, *COUNTED), "repo_hold": (BACKOFF_CODE, ROUTE_HELD),
+            "files_in_flight": (), "review_retry_waiting": (reviewing, reviewing)}
+        sql = ("SELECT CASE " + " ".join(f"WHEN {rule} THEN '{why}'" for why, rule in UNCLAIMABLE)
+               + " ELSE 'claimable' END AS why, count(*) AS n FROM praxis.issue_ledger c"
+               " WHERE engine=%s AND stage='ready' AND " + UNLEASED + " GROUP BY 1 ORDER BY 1")
+        params = (*(p for why, _ in UNCLAIMABLE for p in values[why]), ENGINE)
+        with self._cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute(sql, params)
+            return {str(r["why"]): int(r["n"]) for r in cur.fetchall()}
+
+    def record_unclaimable(self, now: datetime, lane: str,
+                           reasons: Mapping[str, Mapping[str, int]] | None) -> bool:
+        """Keep lane `lane`'s latest idle-pass account (`unclaimable_reasons` by drafter) beside the day's
+        selection, or drop it after a pass that claimed (`reasons` None); whether the counts differ
+        from the ones kept, so a pass logs its account only when it changed."""
+        day = self.calendar.day(now)
+        start, _ = self.calendar.bounds(day)
+        entry = None if reasons is None else Json({"at": now.isoformat(),
+                                                    "reasons": {k: dict(v) for k, v in reasons.items()}})
+        with self._cursor() as cur:
+            cur.execute("""INSERT INTO praxis.sweep_day(day,day_start,status,written_at,budget_metrics)
+                VALUES (%s,%s,'open',now(),'{}'::jsonb) ON CONFLICT(day) DO NOTHING""", (day, start))
+            cur.execute("""SELECT budget_metrics->'unclaimable'->%s->'reasons' AS kept
+                FROM praxis.sweep_day WHERE day=%s FOR UPDATE""", (lane, day))
+            row = cur.fetchone()
+            kept: object = row["kept"] if row else None
+            cur.execute("""UPDATE praxis.sweep_day SET budget_metrics=jsonb_set(
+                budget_metrics,'{unclaimable}',
+                CASE WHEN %s::jsonb IS NULL THEN coalesce(budget_metrics->'unclaimable','{}'::jsonb) - %s
+                ELSE coalesce(budget_metrics->'unclaimable','{}'::jsonb)
+                  || jsonb_build_object(%s::text,%s::jsonb) END) WHERE day=%s""",
+                        (entry, lane, lane, entry, day))
+        return reasons is not None and kept != {k: dict(v) for k, v in reasons.items()}
 
     def retire(self, claim: Claim, reason_code: ClaimRefusal, why: str) -> None:
         """Rest a claimed item no lane may draft now (`run.Admission`) as withdrawn, with its reason
@@ -1612,15 +1699,16 @@ class Ledger:
         return frozenset(str(row["claim_token"]) for row in self._execute(
             "SELECT claim_token FROM praxis.issue_ledger WHERE claim_token<>'' AND NOT (" + UNLEASED + ")"))
 
-    def claimable_rows(self) -> list[dict[str, Any]]:
-        """Read-only listing of unleased ready/needs_fix rows for `host.unclaimable`."""
+    def claimable_rows(self, tracker_key: str | None) -> list[dict[str, Any]]:
+        """Read-only listing of unleased ready/needs_fix rows for `host.unclaimable`, each with whether
+        it is another tracker's (`OF_TRACKER`, the claim's own rule)."""
         with self._cursor() as cur:
             cur.execute("SET TRANSACTION READ ONLY")
             cur.execute("""
                 SELECT repo,issue,stage,coalesce(nullif(specification->>'target_repo',''),repo) AS target,
-                  specification ? 'adopt' AS adopted
+                  specification ? 'adopt' AS adopted,NOT """ + OF_TRACKER + """ AS other_tracker
                 FROM praxis.issue_ledger WHERE engine=%s AND stage IN ('ready','needs_fix')
-                  AND holder='' AND lease_until IS NULL ORDER BY repo,issue""", (ENGINE,))
+                  AND """ + UNLEASED + " ORDER BY repo,issue", (tracker_key, tracker_key, ENGINE))
             return [dict(row) for row in cur.fetchall()]
 
     def stopped_rows(self) -> list[dict[str, Any]]:

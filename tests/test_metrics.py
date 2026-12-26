@@ -17,7 +17,7 @@ from typing import Any, cast, get_args
 
 import pytest
 from nousergon_lib import github_app
-from test_runner_ledger import _must_claim, issue  # pyright: ignore[reportPrivateUsage]
+from test_runner_ledger import CHECKS_FAILURE, _must_claim, issue  # pyright: ignore[reportPrivateUsage]
 from test_runner_ledger import ledger as ledger
 
 from praxis import history, host, metrics, process
@@ -419,6 +419,65 @@ class Store:
 
     def write(self, url: str, body: bytes) -> None:
         self.files[url] = body
+
+
+def test_a_ledger_that_does_not_balance_is_counted_and_named(ledger: Ledger) -> None:
+    now = datetime.now(UTC)
+    ledger.execute(metrics.SCHEMA)
+    for n in (1, 2, 4):
+        ledger.admit(issue(n))
+    adopted = replace(issue(3), adopt={"pull": 3, "branch": "work/example", "head": "a" * 40,
+                                     "author_family": "writer"})
+    ledger.admit(adopted)
+    for ready in (1, 0):
+        claim = ledger.claim(60, item="example/project#3", adopt_reviewers={"public": ["reader"]},
+                             author_families=("writer",))
+        assert claim is not None
+        ledger.advance(claim, "needs_fix", reason=CHECKS_FAILURE, reason_code="checks_red")
+        end = datetime.now(UTC) + timedelta(seconds=1)
+        outcome = ledger.requeue_outcomes([(adopted.repo, adopted.issue)], reason="retry", now=end,
+                                          before=end, environment="test")
+        assert outcome.ready == ready
+    assert ledger.get(adopted.repo, adopted.issue)["history"][-1]["stage"] == "adopt_stopped"
+    ledger.advance(_must_claim(ledger, item="example/project#1"), "needs_fix", reason=CHECKS_FAILURE)
+    before = now - timedelta(days=2)
+    ledger.execute("UPDATE praxis.issue_ledger SET updated_at=%s WHERE issue=1", (before,))
+    assert ledger.withdraw({("example/project", 1): "Not ready"}, environment="test", now=now) == 1
+    assert ledger.admit(issue(1)) == "readmitted"
+    ledger.execute("UPDATE praxis.issue_ledger SET engine='other', history='[]' WHERE issue=4")
+    found, detail = metrics.facts(ledger, now, {}, {})
+    assert found["ledger_unbalanced"] == found["ledger_items_lost"] == 0
+    assert found["ledger_items"] == 3
+    assert "ledger_unbalanced" not in detail
+
+    ledger.execute("UPDATE praxis.issue_ledger SET stage='withdrawn' WHERE issue=2")
+    found, detail = metrics.facts(ledger, now, {}, {})
+    assert found["ledger_unbalanced"] == 1
+    assert "example/project#2: row withdrawn, history ready" in detail["ledger_unbalanced"]
+
+    # The last history entry with a stage wins, even if a later entry is only a note.
+    ledger.execute("UPDATE praxis.issue_ledger SET history='[{\"note\":\"test\"}]' WHERE issue=3")
+    ledger.execute("UPDATE praxis.issue_ledger SET history=history || '[{\"note\":\"test\"}]' WHERE issue=2")
+    day = ledger.calendar.day(now)
+    for offset, count in ((2, 5), (1, None), (0, 8)):
+        earlier = day - timedelta(days=offset)
+        ledger.execute("""INSERT INTO praxis.sweep_day
+            (day, day_start, status, written_at, praxis_ledger_items) VALUES (%s, %s, 'open', now(), %s)""",
+            (earlier, ledger.calendar.bounds(earlier)[0], count))
+    found, detail = metrics.facts(ledger, now, {}, {})
+    assert found["ledger_unbalanced"] == 2
+    assert found["ledger_items_lost"] == 2
+    assert "example/project#3: row needs_fix, no history stage" in detail["ledger_unbalanced"]
+    conditions = {name: rule for name, rule in default_conditions().items()
+                  if name in {"ledger-unbalanced", "ledger-items-lost"}}
+    assert set(keys(conditions, found)) == {"ledger-unbalanced", "ledger-items-lost"}
+
+    ledger.execute("UPDATE praxis.sweep_day SET praxis_ledger_items=2 WHERE day<%s", (day,))
+    found, _ = metrics.facts(ledger, now, {}, {})
+    assert found["ledger_items_lost"] == 0
+    metrics.record(ledger, now, found)
+    assert ledger.execute("SELECT praxis_ledger_items FROM praxis.sweep_day WHERE day=%s", (day,)) == [
+        {"praxis_ledger_items": 3}]
 
 
 def test_files_busy_names_each_waiting_item_its_blocker_and_the_blockers_age(ledger: Ledger) -> None:

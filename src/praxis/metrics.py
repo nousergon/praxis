@@ -82,8 +82,9 @@ STOP_RUN_SCAN = 50
 #: day rows show each but the structured ones (`UNPAGED`).
 BIG, FLOAT, JSONB = "bigint", "double precision", "jsonb"
 COLUMNS = {
-    "claims": BIG, "landed": BIG, "needs_fix": BIG, "chain_errors": BIG, "turns_total": BIG,
-    "turns_max": BIG, "tokens_out_total": BIG, "tokens_out_max_draft": BIG, "max_turn_tokens_out": BIG,
+    "claims": BIG, "landed": BIG, "needs_fix": BIG, "chain_errors": BIG, "ledger_items": BIG,
+    "turns_total": BIG, "turns_max": BIG, "tokens_out_total": BIG, "tokens_out_max_draft": BIG,
+    "max_turn_tokens_out": BIG,
     "max_request_tokens": BIG, "cost_usd": FLOAT, "usd_per_landed": FLOAT, "credit_max_request_bytes": BIG,
     "credit_formerly_refused": BIG, "credit_former_refusals": JSONB, "red_line_drafts": BIG,
     "red_line_outcomes": JSONB, "lint_violations": BIG, "typing_violations": BIG, "cost_gate_findings": BIG,
@@ -175,6 +176,19 @@ QUERIES = {
         GROUP BY 1""",
     "chain_errors": """SELECT count(*) n FROM praxis.issue_ledger WHERE engine=%s AND chain_error
         AND done_at>=%s AND done_at<%s""",
+    "unbalanced": """SELECT repo||'#'||issue item, stage, latest.history_stage
+        FROM praxis.issue_ledger
+        LEFT JOIN LATERAL (
+            SELECT CASE WHEN h->>'stage' IN ('readmitted', 'adopt_stopped') THEN 'needs_fix'
+                ELSE h->>'stage' END AS history_stage
+            FROM jsonb_array_elements(history) WITH ORDINALITY AS entry(h, position)
+            WHERE h ? 'stage' ORDER BY position DESC LIMIT 1
+        ) latest ON true
+        WHERE engine=%s AND stage IS DISTINCT FROM latest.history_stage ORDER BY repo, issue""",
+    "items": """SELECT count(*) AS current_count,
+        (SELECT praxis_ledger_items FROM praxis.sweep_day
+         WHERE day<%s AND praxis_ledger_items IS NOT NULL ORDER BY day DESC LIMIT 1) AS previous_count
+        FROM praxis.issue_ledger WHERE engine=%s""",
     #: The items at needs_fix now that reached it in the window: one per item, as the conditions on
     #: `needs_fix_24h` name them (counting each failed run counted an item retried twice three times).
     "needs_fix": """SELECT reason FROM praxis.issue_ledger WHERE engine=%s AND stage='needs_fix'
@@ -318,6 +332,12 @@ QUERIES = {
     "line_spend": "SELECT " + OWN_CALLS,
     #: Each spend meter's unpriced-call figure and call sources, as admission last counted them
     #: (`Ledger.record_selection`).
+    #: Each lane's latest idle-pass account of why it claimed no ready row, by drafter and first
+    #: claim rule failed (`Runner.explain_idle`), if written within the window.
+    "unclaimable": """SELECT lane name, entry->'reasons' reasons FROM praxis.sweep_day,
+          jsonb_each(budget_metrics->'unclaimable') u(lane, entry)
+        WHERE day=(SELECT max(day) FROM praxis.sweep_day WHERE budget_metrics ? 'unclaimable')
+          AND (entry->>'at')::timestamptz>=%s ORDER BY lane""",
     "unpriced": """SELECT budget_metrics->'unpriced_call_usd' figures, budget_metrics->'line_sources' sources
         FROM praxis.sweep_day WHERE budget_metrics ? 'unpriced_call_usd' ORDER BY day DESC LIMIT 1""",
     "credit": """SELECT max((evidence->>'request_bytes')::bigint) max_bytes,
@@ -331,8 +351,8 @@ PAGE_QUERIES = {
     "day": f"""SELECT day, {PAGE_COLUMNS} FROM praxis.sweep_day WHERE praxis_metrics_at IS NOT NULL
         ORDER BY day DESC LIMIT 14""",
     "run": """SELECT run_id, repo||'#'||issue AS item, lane, family, outcome, reason, turns, tokens_out,
-        max_turn_tokens_out, max_request_tokens, cost_usd, call_count, red_line, lint_violations,
-        typing_violations, cost_gate_findings, started_at, ended_at,
+        reasoning_tokens_out, max_turn_tokens_out, max_request_tokens, cost_usd, call_count, red_line,
+        lint_violations, typing_violations, cost_gate_findings, started_at, ended_at,
         (SELECT h->'evidence'->'review_failure' FROM praxis.issue_ledger l, jsonb_array_elements(l.history) h
           WHERE l.repo=r.repo AND l.issue=r.issue AND h->>'run'=r.run_id
             AND h->'evidence' ? 'review_failure' LIMIT 1) review_failure
@@ -451,6 +471,17 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     out["output_limit_hits"] = counts("output_limit_hits", start, end)
     out["intake_defaults"] = counts("intake_defaults", ENGINE, start, end)
     out["chain_errors"] = rows("chain_errors", ENGINE, start, end)[0]["n"]
+    unbalanced = rows("unbalanced", ENGINE)
+    out["ledger_unbalanced"] = len(unbalanced)
+    if unbalanced:
+        detail["ledger_unbalanced"] = "; ".join(
+            f"{r['item']}: row {r['stage']}, "
+            + (f"history {r['history_stage']}" if r["history_stage"] is not None else "no history stage")
+            for r in unbalanced[:5]) + "."
+    items = rows("items", day, ENGINE)[0]
+    current, previous = cast(int, items["current_count"]), cast(int | None, items["previous_count"])
+    out["ledger_items"] = current
+    out["ledger_items_lost"] = max(0, previous - current) if previous is not None else 0
     needs_fix = Counter(needs_fix_key(str(r["reason"])) for r in rows("needs_fix", ENGINE, *last))
     out["needs_fix_24h"] = dict(needs_fix)
     out["chain_24h"] = dict(Counter(str(r["code"] or r["reason"]) for r in rows("chain", ENGINE, *last)))
@@ -517,6 +548,8 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     if needs_fix:
         top = min(needs_fix, key=lambda k: (-needs_fix[k], k))
         notes.append(f"Top needs_fix reason in 24 hours: {top} ({needs_fix[top]}).")
+    if ready and (why := unclaimable_note(rows("unclaimable", now - UNCLAIMABLE_WINDOW))):
+        notes.append(why)
     detail["stall_minutes"] = " ".join(notes)
     # The previous complete sweep day's completions, and the cause a page names: too few admissible
     # items (supply), else the day's failed attempts and their largest reason class.
@@ -789,6 +822,25 @@ def page(name: str, subject: str, rule: AlertCondition, link: str, what: str, ac
 _INSTALLED: list[bool] = []
 
 
+#: How old a lane's idle-pass account (`Runner.explain_idle`) may be and still explain a stall: every
+#: idle tick wakes each slot, so a running lane's account is never older than a few ticks.
+UNCLAIMABLE_WINDOW = timedelta(hours=1)
+
+
+def unclaimable_note(found: list[Row]) -> str:
+    """Pure. Each lane's (and drafter's) top reason its last idle pass could not claim a ready row,
+    with its count, or "" with none: the stall page then names why the ready rows wait."""
+    tops: list[str] = []
+    for row in found:
+        # Each drafter a pass tried counts every ready row, so a lane's drafters are named apart.
+        for drafter, reasons in sorted(cast(Mapping[str, Mapping[str, int]], row["reasons"] or {}).items()):
+            if reasons:
+                top = min(reasons, key=lambda k: (-int(reasons[k]), k))
+                name = row["name"] if drafter == row["name"] else f"{row['name']}/{drafter}"
+                tops.append(f"{name}: {top} ({reasons[top]})")
+    return ("Top unclaimable reason by lane's last idle pass: " + "; ".join(tops) + ".") if tops else ""
+
+
 def install(ledger: Ledger) -> None:
     if not _INSTALLED:
         ledger.execute(SCHEMA)  # ALTER takes a lock: once per process, never each tick
@@ -981,6 +1033,7 @@ def record(ledger: Ledger, now: datetime, found: Mapping[str, object]) -> None:
         "disk_freed_bytes": whole(found.get("retention.freed_bytes")),
         "disk_roots": disk_roots(found) or None,
         **{f"last20_{name}": n for name, n in cast(Row, found["success"]).items()},
+        "ledger_items": found["ledger_items"],
         "family": {"families": found["families"], "budget_used_pct": found["budget_used_pct"]},
         "alert_intake": found.get("alert_intake")}
     columns = [f"praxis_{name}" for name in COLUMNS]
