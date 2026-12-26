@@ -883,7 +883,7 @@ def test_exhausted_review_rounds_return_the_item_to_a_person_with_the_findings(l
     assert "redesign_issue" not in event["evidence"] and "redesign_error" not in event["evidence"]
     assert adapters.effects.count("review") == 1
     assert requeue(ledger, [("example/project", 1)], reason="retry", before=later()) == 0
-    (stop,) = ledger.stops("example/project")
+    (stop,) = ledger.stops("example/project", claimable=(), agent_lanes=())
     assert (stop["issue"], stop["code"]) == (1, "review_rounds_exhausted")
     comment = intake.stop_comment(stop, "ready")
     assert "`review_rounds_exhausted`" in comment

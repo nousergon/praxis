@@ -38,6 +38,7 @@ NOW = datetime(2030, 1, 1, tzinfo=UTC)
 #: A drafter row that takes every item, reviewed or not.
 ANY_DRAFTER = {"name": "any", "draft": ["low", "mid", "high"], "visibility": ["public", "private"],
                "decline": []}
+ANY_AGENT = {"jobs": ["low", "mid", "high"], "visibility": ["public", "private"], "decline": []}
 BODY = ("Repo: project\n\n## Files\n- `src/app.py`\n\n## Checks\n- `pytest -q`"
         "\n\n## Acceptance\nWorks as described.")
 
@@ -65,7 +66,7 @@ def config(tmp_path: Path) -> intake.Config:
         ready_label=READY_LABEL, urgent_labels=("outage", "security-fix"),
         priority_labels=("critical", "important", "normal", "backlog"),
         classify=lambda repo, files, title, body, labels: [],
-        claimable=(ANY_DRAFTER,), drafters=(ANY_DRAFTER,),
+        claimable=(ANY_DRAFTER,), drafters=(ANY_DRAFTER,), agent_lanes=(ANY_AGENT,),
     )
 
 
@@ -942,6 +943,71 @@ def test_an_item_that_stops_with_no_retry_left_says_why_once_on_the_issue(
     assert run(config, ledger, transport)[intake.STOPPED] == {} and len(posted) == 1
 
 
+def stops(ledger: Ledger) -> list[dict[str, Any]]:
+    return ledger.stops("tracker", claimable=(ANY_DRAFTER,), agent_lanes=(ANY_AGENT,))
+
+
+def stopped_draft(
+    ledger: Ledger, reason: str, codes: list[str], lane: str = "drafter-a", first: int = 0,
+) -> None:
+    """Item 1 failed once per code in `codes`, each by a run of drafter lane `lane`, the first at hour
+    20 + `first` of the day before NOW."""
+    history: list[dict[str, Any]] = []
+    for n, reason_code in enumerate(codes, start=first):
+        token = f"run-{n}"
+        ledger.execute("""INSERT INTO praxis.runs
+            (run_id,key,kind,name,lane,repo,issue,doing,started_at,last_seen,source,updated_at)
+            VALUES (%s,'tracker#1','issue','Issue #1',%s,'tracker',1,'needs_fix',now(),now(),%s,now())""",
+                       (token, lane, "praxis-" + lane))
+        history.append({"stage": "needs_fix", "at": f"2029-12-31T2{n}:00:00+00:00", "reason": reason,
+                        "reason_code": reason_code, "run": token})
+    fail(ledger, 1, reason, history)
+
+
+def test_a_needs_fix_stop_with_no_issue_comment_is_said_once_with_its_lane_code_and_reason(
+    config: intake.Config, ledger: Ledger,
+) -> None:
+    """A counted needs_fix that requeue sends to another drafter stood on its issue with nothing said:
+    a person saw an item stand still and could not tell why. Each counted stop is said once, with its
+    drafter lane, its code, its reason cut to the reason bound and its next step; an uncounted one
+    (a runner fault) and a later pass say nothing."""
+    from praxis.process import REASON_CHARS
+
+    run(config, ledger, listing(ready()))
+    reason = "checks did not pass at the exact head: " + "x" * (REASON_CHARS + 100)
+    stopped_draft(ledger, reason, ["checks_red"])
+    transport, posted = tracker(ready())
+    counts = run(config, ledger, transport)
+    assert counts["requeued"] == 1 and counts[intake.STOPPED] == {"tracker#1 checks_red": 1}
+    (comment,) = posted
+    assert "`checks_red`, drafter lane `drafter-a`" in comment
+    assert reason[:REASON_CHARS - 3] + "..." in comment and reason not in comment
+    assert intake.DRAFT_NEXT["retry"] in comment
+    assert "<!-- praxis-stop:2029-12-31T20:00:00+00:00 -->" in comment
+    assert ledger.get("tracker", 1)["stage"] == "ready"
+    assert run(config, ledger, transport)[intake.STOPPED] == {} and len(posted) == 1
+
+    stopped_draft(ledger, "setup failed (runner could not start)", ["setup_failed"], first=1)
+    assert run(config, ledger, transport)[intake.STOPPED] == {} and len(posted) == 1
+
+
+@pytest.mark.parametrize(("agent_lanes", "next_step"), [((ANY_AGENT,), "agent"), ((), "person")])
+def test_a_stop_whose_retries_are_spent_names_the_agent_job_or_that_it_waits_for_a_person(
+    config: intake.Config, ledger: Ledger, agent_lanes: tuple[dict[str, list[str]], ...], next_step: str,
+) -> None:
+    """A second counted failure stops the item for an agent job; when no configured agent lane may take
+    that job, no drafter is left for the item and its notice says it now waits for a person."""
+    config = replace(config, agent_lanes=agent_lanes)
+    run(config, ledger, listing(ready()))
+    stopped_draft(ledger, "checks did not pass at the exact head: tests red", ["checks_red", "checks_red"])
+    transport, posted = tracker(ready())
+    assert run(config, ledger, transport)[intake.STOPPED] == {"tracker#1 checks_red": 1}
+    (comment,) = posted
+    assert intake.DRAFT_NEXT[next_step].format(action="to_agent: fix") in comment
+    assert ledger.get("tracker", 1)["reason"].startswith("to_agent: fix (checks_red)")
+    assert run(config, ledger, transport)[intake.STOPPED] == {} and len(posted) == 1
+
+
 def test_a_failed_notice_is_retried_until_it_posts(config: intake.Config, ledger: Ledger) -> None:
     run(config, ledger, listing(ready(body=BODY.replace("- `pytest -q`", ""))))
     counts = run(config, ledger, listing(ready(body=BODY.replace("- `pytest -q`", ""))))
@@ -1286,7 +1352,7 @@ def test_an_uncertain_landing_is_never_readmitted_by_a_relabel(
                                   "reason": reason, "reason_code": "reconcile"}])
     else:
         expire_lease(ledger, intent=True)
-    assert ledger.stops("tracker") == []
+    assert stops(ledger) == []
     for _ in range(2):
         counts = run(config, ledger, transport)
         assert counts[intake.PARKED] == {} and counts.get("readmitted after relabel", 0) == 0
@@ -1317,7 +1383,7 @@ def test_a_merge_state_park_is_never_readmitted_by_a_relabel(
                               "reason_code": park_code}])
     ledger.execute("""UPDATE praxis.issue_ledger SET pull=7,
         receipt='{"branch":"praxis/run","pull":7}' WHERE repo='tracker' AND issue=1""")
-    assert park_code not in RELABEL_STOPS and ledger.stops("tracker") == []
+    assert park_code not in RELABEL_STOPS and stops(ledger) == []
     assert run(config, ledger, transport)[intake.PARKED] == {}
     assert posted == [] and deleted == [] and issue["labels"] == [{"name": READY_LABEL}]
     issue["labels"] = []

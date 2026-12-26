@@ -112,6 +112,7 @@ from praxis.run import (
     Admission,
     LandingCallbacks,
     LandingRoute,
+    agent_lanes,
     coverage_gaps,
     draft_order,
     drafting_rows,
@@ -752,6 +753,15 @@ def intake_drafters(config: HostConfigSpec, now: datetime, *,
     return drafting_rows(models, eligible_drafters(document, now, models), reviewers)
 
 
+def intake_agent_lanes(config: HostConfigSpec, now: datetime) -> tuple[dict[str, list[str]], ...]:
+    """Every agent-job filter a configured agent lane may claim with (`run.agent_lanes`), as the runner
+    reads the configuration (its work policy applied): whether a stop's agent job may be taken."""
+    document = work_policy.load(dict(config["runner"]))
+    models = table(document.get("models"))
+    return agent_lanes(models, eligible_drafters(document, now, models), document.get("agent_lanes") or [],
+                       validate_order(document.get("review"), "review", models))
+
+
 def intake_config(config: HostConfigSpec, classify: intake.Classifier) -> intake.Config:
     settings = config["intake"]
     frozen = settings.get("frozen_list")
@@ -771,6 +781,7 @@ def intake_config(config: HostConfigSpec, classify: intake.Classifier) -> intake
                    for repo in drafted}, classify=classify,
         claimable=intake_drafters(config, datetime.now(UTC), reviewed=True),
         drafters=intake_drafters(config, datetime.now(UTC), reviewed=False),
+        agent_lanes=intake_agent_lanes(config, datetime.now(UTC)),
         generated_files=config["runner"].get("issue_spec", {}).get("generated_files", {}),
         readable_repos=frozenset(settings.get("readable_repos", ())))
 

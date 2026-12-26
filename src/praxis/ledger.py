@@ -25,6 +25,7 @@ from praxis.ledger_sql import (
     CLAIM_LOCK_KEY,
     CODED,
     COUNTED,
+    COUNTED_FAILURE,
     FAILURES,
     FILES_FREE,
     IN_FLIGHT,
@@ -49,14 +50,17 @@ from praxis.ledger_sql import (
     RUN_UNHELD,
     RUNNER_FAULTS,
     SCHEMA,
+    STOP_ENTRY,
     UNCLAIMABLE,
     UNLEASED,
     VISIBILITY,
     VISIBILITY_REASON,
     WORKING,
+    agent_filters,
     agent_job,
     drafting_rows,
     lane_takes,
+    no_agent_lane,
     no_drafter,
 )
 from praxis.models import marks
@@ -71,6 +75,7 @@ from praxis.reasons import (
     FILES_BUSY,
     FOUND_DONE,
     LANDING_UNCERTAIN,
+    MERGE_STATE_PARKS,
     NEXT,
     REFILED,
     RELABEL_STOPS,
@@ -379,18 +384,41 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
             (WITHDRAWN, ENGINE, ENGINE, ENGINE, WITHDRAWN, *rows))
         return len(ready) + len(failed) + len(again) + len(new)
 
-    def stops(self, tracker_key: str) -> list[dict[str, Any]]:
-        """Recent, unleased stops (`ANNOUNCED`, on an `ANNOUNCED_ROW`) whose comment is still due for
-        the latest marker. A park written before parks were announced has no notice, so the first
-        pass after a deploy announces it too while it is inside STOP_NOTICE_WINDOW."""
+    def stops(self, tracker_key: str, *, claimable: Sequence[Mapping[str, Sequence[str]]],
+              agent_lanes: Sequence[Mapping[str, Sequence[str]]]) -> list[dict[str, Any]]:
+        """Recent, unleased stops on an `ANNOUNCED_ROW` whose comment is still due for their marker
+        (`STOP_ENTRY`): a stop or park by its code (`ANNOUNCED`), and every other counted needs_fix
+        (`COUNTED_FAILURE`) once requeue has decided its next step, so no draft stops without its
+        issue saying why. A merge-state park (`MERGE_STATE_PARKS`) pages alone instead. Each row
+        carries the stop entry's reason (`stop_reason`), the drafter lane whose run stopped
+        (`lane`), and for a counted failure its next step (`next`): `retry` when requeue sent it
+        back to ready and a drafter row in `claimable` (`run.drafting_rows`) may take it, `agent`
+        when it stopped `TO_AGENT` and an agent-job filter in `agent_lanes` (`run.agent_lanes`) may
+        take it, else `person`. A park written before parks were announced has no notice, so the
+        first pass after a deploy announces it too while it is inside STOP_NOTICE_WINDOW."""
+        if not drafting_rows(claimable) or not agent_filters(agent_lanes):
+            raise ValueError("invalid drafting rows or agent lanes")
+        rows, lanes = (json.dumps([{k: list(v) for k, v in row.items()} for row in found])
+                       for found in (claimable, agent_lanes))
         return self._execute("""
-            SELECT repo,issue,stage,reason,history->-1->>'reason_code' AS code,
-              history->-1->>'at' AS marker,history FROM praxis.issue_ledger
-            WHERE engine=%s AND repo=%s AND stage IN ('needs_fix',%s) AND holder='' AND lease_until IS NULL
-              AND history->-1->>'stage'=stage AND history->-1->>'reason_code'=ANY(%s)
-              AND """ + ANNOUNCED_ROW + """
-              AND updated_at>=now()-%s AND stop_notice IS DISTINCT FROM history->-1->>'at'
-            ORDER BY repo,issue""", (ENGINE, tracker_key, WITHDRAWN, list(ANNOUNCED), STOP_NOTICE_WINDOW))
+            SELECT repo,issue,stage,reason,history,s.h->>'reason_code' AS code,s.h->>'at' AS marker,
+              s.h->>'reason' AS stop_reason,
+              (SELECT r.lane FROM praxis.runs r WHERE r.run_id=s.h->>'run') AS lane,
+              CASE WHEN stage='ready' THEN CASE WHEN """ + no_drafter("%s::jsonb") + """
+                THEN 'person' ELSE 'retry' END
+                WHEN starts_with(reason,%s) THEN CASE WHEN """ + no_agent_lane("%s::jsonb") + """
+                THEN 'person' ELSE 'agent' END END AS next
+            FROM praxis.issue_ledger, LATERAL (SELECT """ + STOP_ENTRY + """ AS h) s
+            WHERE engine=%s AND repo=%s AND holder='' AND lease_until IS NULL AND """ + ANNOUNCED_ROW + """
+              AND updated_at>=now()-%s AND stop_notice IS DISTINCT FROM s.h->>'at'
+              AND (stage IN ('needs_fix',%s) AND history->-1->>'stage'=stage AND s.h->>'reason_code'=ANY(%s)
+                OR s.h->>'stage'='needs_fix' AND NOT s.h->>'reason_code'=ANY(%s)
+                  AND """ + COUNTED_FAILURE + """
+                  AND (stage='ready' AND history->-1->>'stage'='ready'
+                    OR stage='needs_fix' AND history->-1->>'stage'='needs_fix' AND starts_with(reason,%s)))
+            ORDER BY repo,issue""",
+            (rows, TO_AGENT, lanes, ENGINE, tracker_key, STOP_NOTICE_WINDOW, WITHDRAWN, list(ANNOUNCED),
+             [*ANNOUNCED, *MERGE_STATE_PARKS], *COUNTED, TO_AGENT))
 
     def follow_ups(self, limit: int = 100) -> list[dict[str, Any]]:
         """Recent, unleased settled pull requests whose GitHub follow-up (`run.follow_up`) is still
@@ -408,12 +436,13 @@ class Ledger(MergeLedger, RequeueLedger, SpendLedger, DailyLedger, ReviewRequest
 
     def noticed(self, repo: str, issue: int, marker: str, *, unlabelled: bool = False) -> None:
         """Acknowledge this stop's comment and label removal, or a settled pull request's follow-up
-        (`follow_ups`), unless a newer entry replaced it."""
+        (`follow_ups`), unless a newer entry replaced it: the entry it is for (`STOP_ENTRY`) is
+        still the row's newest, or the needs_fix requeue has since sent back to ready."""
         columns = {"stop_notice": marker}
         if unlabelled:
             columns.update(stop_unlabelled=marker)
         self._execute("UPDATE praxis.issue_ledger SET " + ",".join(c + "=%s" for c in columns) + """
-            WHERE repo=%s AND issue=%s AND engine=%s AND history->-1->>'at'=%s""",
+            WHERE repo=%s AND issue=%s AND engine=%s AND """ + STOP_ENTRY + """->>'at'=%s""",
                       (*columns.values(), repo, issue, ENGINE, marker))
 
     def adopt_frozen(self, issue: Issue, *, note: str) -> str | None:
