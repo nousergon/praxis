@@ -29,7 +29,7 @@ from praxis import adapters, gate, github, host, metrics, run
 from praxis.checkout import checkout, helper_refusal, verify_checkout
 from praxis.ledger import Ledger
 from praxis.models import table
-from praxis.process import CREDENTIAL_PROGRAM, PAUSES, Refusal, memory_room, work
+from praxis.process import CREDENTIAL_PROGRAM, PAUSES, Refusal, failure_summary, memory_room, work
 from praxis.records import (
     PUSH_PERMISSIONS,
     ROUTE_SETTINGS,
@@ -81,6 +81,25 @@ def write(tmp_path: Path, config: dict[str, object]) -> Path:
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     return path
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["top-level", "runner"])
+def test_an_unknown_config_key_is_refused_without_naming_the_key(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], nested: bool) -> None:
+    marker = "PRIVATE_UNKNOWN_KEY_MARKER"
+    config = ({**CONFIG, "runner": {**RUNNER, marker: "unused"}} if nested
+              else {**CONFIG, marker: "unused"})
+    expected = "unknown key in runner" if nested else "unknown key at top level"
+    path = write(tmp_path, config)
+    assert host.main(["--config", str(path), "config", "check"]) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.err) == {"valid": False, "error": expected}
+    assert marker not in captured.err
+    assert captured.out == ""
+    with pytest.raises(ValueError) as raised:
+        host.load(path)
+    assert str(raised.value) == expected
+    assert marker not in failure_summary(raised.value)
 
 
 def test_red_line_policy_paths_are_route_local(tmp_path: Path) -> None:
