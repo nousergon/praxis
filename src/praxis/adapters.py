@@ -263,6 +263,13 @@ CLI_GATE = ("You have no shell and need none: after you finish, the runner runs 
 SEND_BACK = ("\nYour previous session's changes are in this worktree, and the runner's landing gate is "
              "red on them. Fix the draft so the gate passes; every rule above still applies. The red "
              "gate output:\n")
+#: A draft that changed files and whose final answer is not its change answer (`change_refusal`) is
+#: told the refusal and asked once more: in the same tool-loop conversation, or a CLI's send back
+#: (`GitAdapters.send_back`), within its SEND_BACKS sessions and the step's deadline. The answer is
+#: still parsed only whole, so a second refused answer ends `rubric_incomplete` with its refusal.
+REASK = ("\nThe runner refused your final answer, so your changes cannot land on it. Your whole final "
+         "answer must be the one JSON object described above, with nothing before or after it: no "
+         "sentence, no Markdown code fence. The refusal:\n")
 #: An item back in the shared ready queue after a counted failure: its next drafter, a model other
 #: than the last one, starts in a fresh worktree from the base, briefed first with each earlier
 #: failure's reason code and evidence (`reasons.REASONS`), cut to FAILURE_CHARS; for a public-only
@@ -820,6 +827,19 @@ def drafter_answer(answer: str) -> ChangeAnswer | DoneClaim | Proposal | str:
         return DRAFTER_ANSWER.validate_json(answer)
     except ValidationError as error:
         return "the answer is not one change, done claim or proposal: " + refusal(error)
+
+
+def change_refusal(answer: str) -> str:
+    """Pure. Why a draft that changed files has no change answer (`records.ChangeAnswer`) in its final
+    answer, or "": the `rubric_incomplete` evidence."""
+    change = drafter_answer(answer)
+    return ("" if isinstance(change, ChangeAnswer) else change if isinstance(change, str) else
+            f"a {change.action} answer for a draft that changed files")
+
+
+def reask_answer(answer: str) -> str:
+    """The follow-up a refused change answer gets once (`REASK`), or "" when it is one."""
+    return REASK.lstrip("\n") + refused if (refused := change_refusal(answer)) else ""
 
 
 def missing_draft_reason(answer: str) -> str:
@@ -1869,7 +1889,8 @@ class GitAdapters:
                 why = draft(client, tree, payload, prompt, checks=checks,
                             has_changes=lambda: bool(self.changed_paths(tree, base)),
                             deadline=lambda: self.deadline, answer=said,
-                            missing_reason=missing_draft_reason, times=self.times,
+                            missing_reason=missing_draft_reason,
+                            answer_refusal=None if job else reask_answer, times=self.times,
                             call_backstop=int(self.config.get("draft_call_backstop", CALL_BACKSTOP)))
                 answer = said[-1] if said else ""
         except (subprocess.TimeoutExpired, TimeoutError, URLError) as exc:
@@ -1940,8 +1961,7 @@ class GitAdapters:
             elif isinstance(change, ChangeAnswer):
                 rubric = change.model_dump()["rubric"]
             else:
-                why = f"{RUBRIC_INCOMPLETE}: " + (change if isinstance(change, str) else
-                                                   f"a {change.action} answer for a draft that changed files")
+                why = f"{RUBRIC_INCOMPLETE}: " + change_refusal(answer)
         if not why and self.commit_draft(tree, base, payload, route) == base:
             why = "draft produced no commit"
         refused: dict[str, GateReasonCode] = {}
@@ -2106,15 +2126,21 @@ class GitAdapters:
                   tests: bool = False) -> str:
         """Return a CLI drafter's last output after up to `SEND_BACKS` retries on a red gate.
         A listed file left unchanged with no stated reason is sent back with the gate's red, like
-        it, since the drafter can finish it; any other surface refusal ends the session.
-        A timed-out session exits the draft before its changes can reach the gate."""
-        output, unfinished = "", ""
+        it, since the drafter can finish it; any other surface refusal ends the session. A change
+        whose final answer is refused (`change_refusal`) is sent back with its refusal (`REASK`),
+        once, within the same sessions. A timed-out session exits the draft before its changes can
+        reach the gate."""
+        output, unfinished, refused, reasked = "", "", "", False
         for attempt in range(SEND_BACKS + 1):
             red = "\n".join(part for part in (unfinished, checks()) if part) if attempt else ""
             started = time.monotonic()
-            if attempt and (not red or started >= self.deadline):
+            if attempt and (not (red or refused) or started >= self.deadline):
                 break
-            told = prompt + (SEND_BACK + red[-RED_CHARS:] if red else "")
+            told = (prompt + (SEND_BACK + red[-RED_CHARS:] if red else "")
+                    + (REASK + refused if refused else ""))
+            if refused:
+                reasked = True
+                self.times.answer_reasks += 1
             output, _ = self.native_call(name, tree, told, payload, "draft", timeout=self.remaining())
             finished = time.monotonic()
             if finished >= self.deadline:
@@ -2122,6 +2148,7 @@ class GitAdapters:
             answer = final_answer(output, self.models[name]["output"])
             why = self.surface(tree, base, files, unpushable, answer, tests)
             unfinished = why if why.startswith("untouched_files") else ""
+            refused = "" if why or reasked or payload.get("job") else change_refusal(answer)
             if self.remaining() < finished - started or (why and not unfinished):
                 break
         return output
