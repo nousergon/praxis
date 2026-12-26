@@ -11,7 +11,8 @@ from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
 from praxis.budget import host_meters
-from praxis.ledger import Claim, Ledger
+from praxis.ledger import Ledger
+from praxis.ledger_base import Claim
 from praxis.records import BudgetInputs, SpendLine
 from praxis.run import Runner
 from praxis.telemetry import Spool, drain
@@ -348,7 +349,7 @@ def test_a_receipt_with_neither_cost_nor_bound_stops_an_own_receipts_line(
 ) -> None:
     """An own-receipts line has no other reading: a receipt that can say neither what it cost nor what
     it could have cost leaves the line unknown, so the row is refused by name, never admitted."""
-    from praxis.ledger import UNBOUNDED_RECEIPT
+    from praxis.ledger_spend import UNBOUNDED_RECEIPT
     spool = Spool(tmp_path)
     spool.emit({"call_id": "e" * 32, "run_id": "r", "source": "praxis-gemini", "family": "google",
                 "step": "draft", "model": "chat-model", "status": "failed",

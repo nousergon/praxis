@@ -58,9 +58,9 @@ from praxis import (
     github,
     intake,
     issue_spec,
-    ledger,
     metrics,
     policy,
+    reasons,
     records,
     retention,
     review_request,
@@ -1725,7 +1725,7 @@ REPORT_CHARS = 24_000
 
 def stop_reason(row: Mapping[str, Any]) -> str:
     """Prefer the recorded code; legacy withdrawals have no failure code."""
-    return row.get("code") or ("withdrawn" if row["stage"] == "withdrawn" else ledger.code(row["reason"]))
+    return row.get("code") or ("withdrawn" if row["stage"] == "withdrawn" else reasons.code(row["reason"]))
 
 
 def report_groups(found: Mapping[str, list[dict[str, Any]]], key: str, limit: int) -> dict[str, Any]:
@@ -1748,7 +1748,7 @@ def unclaimable(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     listing, then one read per row not in it, with the tracker token intake already uses. An
     adopted pull request is the operator's route, never re-read."""
     key = issue_spec.tracker_key(config["tracker"])
-    rows = Ledger(dsn(config)).claimable_rows()
+    rows = Ledger(dsn(config)).claimable_rows(key)
     stopped_rows = Ledger(dsn(config)).stopped_rows()
     stopped: dict[str, list[dict[str, Any]]] = {}
     for row in stopped_rows:
@@ -1768,7 +1768,7 @@ def unclaimable(config: HostConfigSpec, path: Path) -> dict[str, Any]:
     for row in rows:
         if row["adopted"]:
             continue
-        if row["repo"] != key:
+        if row["other_tracker"]:
             why = "other_tracker"
         else:
             try:

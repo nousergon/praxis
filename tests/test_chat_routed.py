@@ -27,9 +27,10 @@ from test_runner_ledger import ledger as ledger
 from praxis.adapters import RESOLVER_CREDENTIAL_ENV, RESOLVER_URL_ENV, GitAdapters
 from praxis.chat import CREDIT_EXHAUSTED, ROUTED, ChatClient, router_key
 from praxis.credit import CreditClosed, PaymentRefused
-from praxis.ledger import RUNNER_FAILED, Ledger
+from praxis.ledger import Ledger
 from praxis.models import table
 from praxis.process import CommandFailed, RouteUnavailable, runner_fault
+from praxis.reasons import RUNNER_FAILED
 from praxis.records import Refused
 from praxis.run import CREDIT_REST, REVIEW_FAULT_LIMIT, Runner
 from praxis.telemetry import drain, record_call
@@ -83,10 +84,11 @@ def routed(adapter: GitAdapters, monkeypatch: pytest.MonkeyPatch, route: dict[st
 
 
 def answering(monkeypatch: pytest.MonkeyPatch, sent: list[urllib.request.Request],
-              status: int | None = None, body: object = None, raising: BaseException | None = None) -> None:
-    """The network: each request recorded; answered with a finished chat reply, refused `status`
-    with `body` (bytes as they are, anything else as JSON), or failing with `raising` before any
-    response."""
+              status: int | None = None, body: object = None, raising: BaseException | None = None,
+              refusals: int = 0) -> None:
+    """The network: each request recorded; its first `refusals` connections refused, then answered
+    with a finished chat reply, refused `status` with `body` (bytes as they are, anything else as
+    JSON), or failing with `raising` before any response."""
     class Response:
         def __enter__(self) -> Self:
             return self
@@ -105,6 +107,8 @@ def answering(monkeypatch: pytest.MonkeyPatch, sent: list[urllib.request.Request
         def open(request: urllib.request.Request, timeout: float) -> Response:
             del timeout
             sent.append(request)
+            if len(sent) <= refusals:
+                raise REFUSED
             if raising is not None:
                 raise raising
             if status is not None:
@@ -567,6 +571,7 @@ RESETS: list[BaseException] = [
 
 def unreachable_send(adapter: GitAdapters, monkeypatch: pytest.MonkeyPatch,
                      failure: BaseException) -> RouteUnavailable:
+    monkeypatch.setattr("praxis.credit.ROUTE_RETRY_WINDOW", 0.0)  # A refusal outlasting its retries.
     routed(adapter, monkeypatch, ROUTE)
     sent: list[urllib.request.Request] = []
     answering(monkeypatch, sent, raising=failure)
@@ -592,6 +597,30 @@ def test_a_refused_connection_to_the_model_route_is_a_runner_fault(
     assert str(raised) == f"model route unreachable: {type(failure.reason).__name__}"
 
 
+def test_a_router_restart_mid_call_is_retried_and_its_retries_are_on_the_receipt(
+    repository: Repository, monkeypatch: pytest.MonkeyPatch, ledger: Ledger,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """2026-12-25: a router restart refused the model call's connection for about 35 s, and each
+    such draft ended as a setup hold. A refusal sent nothing, so the call retries it; the episode is
+    one log line and the receipt's `route_retries`, carried to the trace row."""
+    adapter, _, _ = repository
+    monkeypatch.setattr("praxis.credit.ROUTE_RETRY_BASE", 0.0)  # No wait between attempts.
+    routed(adapter, monkeypatch, ROUTE)
+    sent: list[urllib.request.Request] = []
+    answering(monkeypatch, sent, refusals=2)
+    client = adapter.client(LANE, {"spend_left_usd": {LANE: 1.0}})
+    client.send([{"role": "user", "content": "x"}], run_id="r", step="draft")
+    assert len(sent) == 3
+    (receipt,) = [json.loads(p.read_text()) for p in Path(adapter.config["trace_spool"]).glob("*.json")]
+    assert receipt["status"] == "success" and receipt["route_retries"] == 2
+    (line,) = [json.loads(x) for x in capsys.readouterr().err.splitlines() if "route_retry" in x]
+    assert line["step"] == "draft route_retry" and line["outcome"].startswith("answered after 2 retries")
+    drain(ledger, Path(adapter.config["trace_spool"]))
+    (row,) = ledger.execute("SELECT record FROM nousergon.llm_trace_v1")
+    assert row["record"]["krepis"]["route"]["refused_retries"] == 2
+
+
 @pytest.mark.parametrize("failure", RESETS, ids=lambda e: type(e).__name__)
 def test_a_reset_connection_before_any_response_is_a_runner_fault(
     repository: Repository, monkeypatch: pytest.MonkeyPatch, failure: BaseException,
@@ -607,6 +636,7 @@ def test_an_item_whose_model_route_was_unreachable_returns_to_ready_without_a_fa
     lane and returns the item to ready uncounted; a review whose every reviewer's route was
     unreachable does the same, never a finding nor a counted `review_unavailable`."""
     adapter, _, remote = repository
+    monkeypatch.setattr("praxis.credit.ROUTE_RETRY_WINDOW", 0.0)  # A refusal outlasting its retries.
     routed(adapter, monkeypatch, ROUTE)
     answering(monkeypatch, [], raising=REFUSED)
     result = draft(adapter)

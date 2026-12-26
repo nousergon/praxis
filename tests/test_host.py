@@ -959,8 +959,9 @@ def test_serve_start_requeues_claims_of_a_worker_that_no_longer_runs(
     claim whose process is gone, uncounted, with a history entry naming why and which process held
     it. A landing that recorded its intent parks as uncertain, for `resolve_landings` to find by
     branch. A claim whose process still runs is left alone."""
-    from praxis.ledger import COUNTED, FAILURES, LANDING_UNCERTAIN, RUNNER_FAILED
+    from praxis.ledger_sql import COUNTED, FAILURES
     from praxis.process import process_identity
+    from praxis.reasons import LANDING_UNCERTAIN, RUNNER_FAILED
     machine = process_identity().split(":")[0]
     assert machine, "this test needs a readable machine and boot id"
     gone = f"{machine}:an-earlier-boot:4242:1"

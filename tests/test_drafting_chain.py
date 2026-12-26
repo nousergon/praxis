@@ -14,7 +14,8 @@ from test_runner_ledger import CHECKS_FAILURE, READY, issue, later, requeue
 from test_runner_ledger import ledger as ledger
 
 from praxis import issue_spec
-from praxis.ledger import Ledger, lane_takes
+from praxis.ledger import Ledger
+from praxis.ledger_sql import lane_takes
 from praxis.models import table, takes
 from praxis.records import COMPLEXITIES, VISIBILITIES
 from praxis.run import Runner, chains
@@ -110,7 +111,7 @@ MARKS = ["red_line", "unclassified", "other"]
 
 
 def test_the_python_and_sql_eligibility_rules_agree_on_every_item(ledger: Ledger) -> None:
-    """`models.takes` serves callers holding one item's facts; `ledger.lane_takes` serves claims. A
+    """`models.takes` serves callers holding one item's facts; `ledger_sql.lane_takes` serves claims. A
     drift between them would route a check or a reviewer differently from a claim."""
     sql = ("SELECT " + lane_takes("%s::text[]", "%s::text[]", "%s::text[]", visibility="%s::text")
            + " AS takes FROM (SELECT %s::jsonb AS specification) c")

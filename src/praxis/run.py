@@ -46,30 +46,8 @@ from praxis.github import (
     unarmed_open,
 )
 from praxis.issue_spec import OVER_TOOL_CAP_MARK, RED_LINE_MARK, UNCLASSIFIED_MARK
-from praxis.ledger import (
-    CHECKS_REFUSED,
-    DONE_UNPROVEN,
-    FOUND_DONE,
-    LANDING_UNCERTAIN,
-    PROPOSAL_REFUSED,
-    PROPOSAL_REFUSED_VALID,
-    REASONS,
-    REFILED,
-    REVIEW_EXHAUSTED,
-    REVIEW_REFUSED,
-    RUNNER_FAILED,
-    RUNNER_SPEC_BLOCKED,
-    SHA,
-    TRACKER_CLOSED_REASON,
-    WITHDRAWN,
-    Claim,
-    Issue,
-    Ledger,
-    LostLease,
-    ReasonCode,
-    code,
-    rejected,
-)
+from praxis.ledger import Ledger
+from praxis.ledger_base import Claim, LostLease
 from praxis.models import Meter, argv, takes, uncapped_until
 from praxis.policy import RED_LINE_MARKS, hands_merge, landing_red_lines
 from praxis.process import (
@@ -89,18 +67,38 @@ from praxis.process import (
     github_outage,
     quoted_reason,
 )
+from praxis.reasons import (
+    CHECKS_REFUSED,
+    DONE_UNPROVEN,
+    FOUND_DONE,
+    LANDING_UNCERTAIN,
+    PROPOSAL_REFUSED,
+    PROPOSAL_REFUSED_VALID,
+    REASONS,
+    REFILED,
+    REVIEW_EXHAUSTED,
+    REVIEW_REFUSED,
+    RUNNER_FAILED,
+    RUNNER_SPEC_BLOCKED,
+    TRACKER_CLOSED_REASON,
+    WITHDRAWN,
+    ReasonCode,
+    code,
+)
 from praxis.records import (
     COMPLEXITIES,
     FILE_RECEIPT,
     HOST_FAULT_GATE_CODES,
     REJECTED_DRAFT,
     RUN_REPORT,
+    SHA,
     VISIBILITIES,
     CanaryReport,
     CycleReport,
     DoneCheck,
     DoneRefusal,
     GateRefusal,
+    Issue,
     ProbeReport,
     Refused,
     Replacement,
@@ -111,6 +109,7 @@ from praxis.records import (
     pushed_draft,
     validated,
 )
+from praxis.review_findings import rejected
 from praxis.verdict import verdict_refusal
 
 DEFAULT_REVIEW_ROUND_LIMIT = 2
@@ -134,7 +133,7 @@ SETTLED: dict[SettledKind, tuple[str, str]] = {
     "found_done": ("close", "found done"),
     "proposal": ("file", "proposal"),
 }
-#: What a failed effectful step leaves uncertain, added to its chain-error reason (`ledger.REASONS`).
+#: What a failed effectful step leaves uncertain, added to its chain-error reason (`reasons.REASONS`).
 UNCERTAIN = {"land": LANDING_UNCERTAIN,
              "close": "; closing uncertain; reconcile the issue before retry",
              "file": "; filing uncertain; reconcile the tracker before retry"}
@@ -473,7 +472,7 @@ class CommandAdapters:
 
 def chain_error(step: str, exc: BaseException) -> tuple[str, dict[str, Any] | None]:
     """Pure. A claim's chain error as its needs_fix reason and typed evidence. A refused or failed
-    credential leads the reason with its code (`ledger.REASONS`) and the helper's reason code, and
+    credential leads the reason with its code (`reasons.REASONS`) and the helper's reason code, and
     rides as `credential_failure`; the token never reaches either."""
     reason = (f"{step}: {exc}" if isinstance(exc, (CommandFailed, ReviewUnavailable))
               else f"{step}: {type(exc).__name__}")
@@ -638,7 +637,7 @@ def reviews(row: Mapping[str, Any], visibility: str, marks: Sequence[str]) -> bo
 
 def reviewing_rows(models: Mapping[str, Mapping[str, Any]],
                    reviewers: Sequence[str]) -> tuple[dict[str, Any], ...]:
-    """Pure. The named reviewers as rows a claim judges by `ledger.lane_takes`: `reviews`, each named
+    """Pure. The named reviewers as rows a claim judges by `ledger_sql.lane_takes`: `reviews`, each named
     by its family, which a kept draft's reviewer must not share."""
     return tuple({"name": models[r]["family"], "draft": list(COMPLEXITIES),
                   "visibility": list(models[r]["visibility"]),
@@ -650,8 +649,8 @@ def drafting_rows(models: Mapping[str, Mapping[str, Any]], names: Sequence[str],
                   reviewers: Sequence[str] | None,
                   rule: tuple[tuple[str, ...], tuple[str, ...]] = (REVIEW_FREE, ()),
                   ) -> tuple[dict[str, Any], ...]:
-    """Pure. The rows (`ledger.DRAFTING_ROW`) the named drafters claim ready items with, each judged
-    by `ledger.lane_takes`, the one eligibility rule. Without `reviewers`, each drafter's own row:
+    """Pure. The rows (`ledger_sql.DRAFTING_ROW`) the named drafters claim ready items with, each judged
+    by `ledger_sql.lane_takes`, the one eligibility rule. Without `reviewers`, each drafter's own row:
     what it may draft, review aside. With them, the pairs a claim may carry: the drafter with each
     reviewer of another family, as one row that both take (the visibilities both read, the marks
     either declines), and the complexities it lands on checks alone under `rule` (`waivable`), which
@@ -1276,7 +1275,7 @@ class Runner:
                                  adopted.specification.get("marks"), rule[0])
             selection.update(result="claimed", author_family=family, reviewers_for_item=reviewers,
                              waived=waived, item=f"{adopted.repo}#{adopted.issue}")
-            self.ledger.record_selection(now, selection, self.unpriced, self.sources)
+            self.record_claimed(now, selection, self.lane)
             self.claimed_at = ""
             self.beat(adopted, "claimed", "working")
             return adopted, reviewers, waived
@@ -1287,9 +1286,7 @@ class Runner:
         for drafter, reviewers, same_drafter in [(d, r, same) for same in (False, True) for d, r in pairs]:
             declined: tuple[str, ...] = tuple(self.models[drafter]["decline"])
             passed = self.passed(drafter, refusals)
-            # A canary's one pinned item is the operator's choice of lane, so it walks no chain.
-            before = () if self.item else drafting_rows(
-                self.models, [n for n in self.ahead(drafter) if n not in passed], self.reviewers)
+            before = self.chain_ahead(drafter, passed)
             # Agent jobs first, then ready items by each row the drafter may claim with now.
             filters: list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = [
                 *[(*found, declined) for found in self.claim_filters(drafter, reviewers)],
@@ -1311,7 +1308,9 @@ class Runner:
             paired = any(reviewers for _, reviewers in pairs)
             selection["result"] = "idle" if paired else "wait: no allowed drafter with an allowed reviewer"
             self.ledger.record_selection(now, selection, self.unpriced, self.sources)
+            self.explain_idle(now, pairs, refusals, rule, eligible)
             return "idle" if paired else "budget_stop"
+        idle_lane = self.lane
         marks = list(claim.specification.get("marks") or [])
         # The draft is this lane's, or the one the item keeps for its review, which another family may
         # have written: then this lane's own model may be its reviewer.
@@ -1325,10 +1324,41 @@ class Runner:
         self.lane, self.draft_family = drafter, self.models[drafter]["family"]
         selection.update(result="claimed", drafter=drafter, reviewers_for_item=reviewers, waived=waiver,
                          item=f"{claim.repo}#{claim.issue}")
-        self.ledger.record_selection(now, selection, self.unpriced, self.sources)
+        self.record_claimed(now, selection, idle_lane)
         self.claimed_at = ""
         self.beat(claim, "claimed", "working")
         return claim, reviewers, waiver
+
+    def chain_ahead(self, drafter: str, passed: Mapping[str, str]) -> tuple[dict[str, Any], ...]:
+        """The static rows of the lanes ahead of `drafter` that may take work now (`Ledger.claim`'s
+        `before`). A canary's one pinned item is the operator's choice of lane, so it walks no chain."""
+        return () if self.item else drafting_rows(
+            self.models, [n for n in self.ahead(drafter) if n not in passed], self.reviewers)
+
+    def record_claimed(self, now: datetime, selection: dict[str, Any], lane: str) -> None:
+        """A pass that claimed: its selection, and the drop of `lane`'s kept idle account
+        (`Ledger.record_unclaimable`), the one home of both for every claim path."""
+        self.ledger.record_selection(now, selection, self.unpriced, self.sources)
+        self.ledger.record_unclaimable(now, lane, None)
+
+    def explain_idle(self, now: datetime, pairs: list[tuple[str, list[str]]],
+                     refusals: Mapping[str, str | None], rule: tuple[tuple[str, ...], tuple[str, ...]],
+                     eligible: list[str]) -> None:
+        """After a pass that claimed nothing: the unleased ready rows counted, per drafter it tried, by
+        the first claim rule that kept it from each (`Ledger.unclaimable_reasons`, with the arguments of
+        its last claim, `retry_own` included), kept for the stall alert (`Ledger.record_unclaimable`)
+        and logged as one line when the counts changed since this lane's last account. With no ready
+        row there is nothing to explain."""
+        found = {drafter: self.ledger.unclaimable_reasons(
+            lane=drafter, rows=drafting_rows(self.models, [drafter], reviewers, rule),
+            others=self.alternates(drafter), retry_own=True,
+            before=self.chain_ahead(drafter, self.passed(drafter, refusals)), item=self.item,
+            tracker_key=self.tracker_key, open_reviewers=reviewing_rows(self.models, eligible))
+            for drafter, reviewers in pairs}
+        found = {drafter: reasons for drafter, reasons in found.items() if reasons}
+        if self.ledger.record_unclaimable(now, self.lane, found or None):
+            log(f"praxis-idle:{self.lane}", "unclaimable", json.dumps(found, sort_keys=True),
+                "praxis-" + self.lane)
 
     def admitted(self, take: Callable[[], Claim | None]) -> Claim | None:
         """The first item `take` (`Ledger.claim` under this runner's tracker key) claims that may be

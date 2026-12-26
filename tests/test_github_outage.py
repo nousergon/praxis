@@ -10,8 +10,9 @@ from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
 from praxis.github import RETRY_CAP_SECONDS, GitHubError, http_error
-from praxis.ledger import RUNNER_FAILED, Ledger
+from praxis.ledger import Ledger
 from praxis.process import PAUSES, CommandFailed, github_outage, runner_fault, work
+from praxis.reasons import RUNNER_FAILED
 from praxis.records import GitHubOutage
 from praxis.run import Runner
 
