@@ -829,7 +829,18 @@ def stop_comment(row: Mapping[str, Any], ready_label: str) -> str:
     return (f"Praxis stopped on this item: `{row['code']}`.\n\n> " + reason.replace("\n", "\n> ")
             + (f"\n\nThe review rounds' findings:\n\n{review}" if review else "")
             + "\n\n" + STOP_ACTION[row["stage"]].format(ready_label=masked(ready_label))
+            + withdrawn_create_hint(row, reason)
             + f"\n\n<!-- praxis-stop:{row['marker']} -->")
+
+
+def withdrawn_create_hint(row: Mapping[str, Any], masked_reason: str) -> str:
+    """For a withdrawn stop refused `issue_file_missing_at_base`, one sentence naming the missing path
+    and the `(create)` mark that admits a new file; any other withdrawn stop keeps today's text."""
+    if row["stage"] != "withdrawn" or row["code"] != "issue_file_missing_at_base":
+        return ""
+    _, _, path = masked_reason.partition("issue_file_missing_at_base: ")
+    path = path.strip()
+    return (f" If `{path}` is a new file, add `(create)` after it in `## Files`." if path else "")
 
 
 def notify_stops(config: Config, ledger: Ledger,
