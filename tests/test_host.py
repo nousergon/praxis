@@ -29,7 +29,7 @@ from praxis import adapters, gate, github, host, metrics, run
 from praxis.checkout import checkout, helper_refusal, verify_checkout
 from praxis.ledger import Ledger
 from praxis.models import table
-from praxis.process import CREDENTIAL_PROGRAM, PAUSES, Refusal, memory_room, work
+from praxis.process import CREDENTIAL_PROGRAM, PAUSES, Refusal, failure_summary, memory_room, work
 from praxis.records import (
     PUSH_PERMISSIONS,
     ROUTE_SETTINGS,
@@ -253,7 +253,8 @@ def test_config_check_names_the_removed_release_tool_key(
     path = write(tmp_path, {**CONFIG, "interfaces": {**INTERFACES, key: "obsolete"}})
     assert host.main(["--config", str(path), "config", "check"]) == 1
     result = json.loads(capsys.readouterr().err)
-    assert result["valid"] is False and f"interfaces.{key}: Extra inputs are not permitted" in result["error"]
+    assert result["valid"] is False and "unknown key in interfaces" in result["error"]
+    assert key not in result["error"]
 
 
 @pytest.mark.parametrize("email", ["fixture@example.test", "fixture@users.noreply.github.com.example.test"])
@@ -519,6 +520,27 @@ def test_a_repeated_key_at_any_depth_is_refused_without_naming_it(tmp_path: Path
     assert "lease_seconds" not in str(refused.value)
 
 
+@pytest.mark.parametrize(("under_runner", "where"), [
+    (False, "unknown key at top level"),
+    (True, "unknown key in runner"),
+])
+def test_an_unknown_config_key_is_refused_without_naming_the_key(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        under_runner: bool, where: str) -> None:
+    """An unknown config key reaches CLI stderr and the deploy failure log. A private value typed in
+    a key position would leak there, so the refusal names only where the key sits."""
+    marker = f"private-{FIXTURE}"
+    config = ({**CONFIG, "runner": {**RUNNER, marker: "value"}} if under_runner
+              else {**CONFIG, marker: "value"})
+    path = write(tmp_path, config)
+    assert host.main(["--config", str(path), "config", "check"]) == 1
+    captured = capsys.readouterr()
+    assert where in captured.err and marker not in captured.err
+    with pytest.raises(ValueError) as refused:
+        host.load(path)
+    assert marker not in failure_summary(refused.value)
+
+
 @pytest.mark.parametrize(("change", "reason"), [
     ({"routes": {"example/app": {}, "other/app": {}}}, "share a checkout"),
     ({"github_app": {"owner": "example", "ssm_prefix": "no-slash"}}, "ssm_prefix"),
@@ -527,7 +549,7 @@ def test_a_repeated_key_at_any_depth_is_refused_without_naming_it(tmp_path: Path
     ({"tracker": "other/tracker"}, "belong to the GitHub App owner"),
     ({"dsn_parameter": "postgresql://user:secret@host/db"}, "dsn_parameter"),
     ({"state_root": "relative/root"}, "paths must be absolute"),
-    ({"extra": 1}, "extra"),
+    ({"extra": 1}, "unknown key at top level"),
     ({"adapters": {"timeout_seconds": 840, "repositories": {}}}, "adapters.repositories"),
 ])
 def test_a_host_file_that_could_misroute_or_hold_a_secret_is_refused(

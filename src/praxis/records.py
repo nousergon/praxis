@@ -2051,9 +2051,20 @@ def json_sequence(text: str, record: TypeAdapter[Record]) -> tuple[list[Record],
     return out, rejected
 
 
+def _refusal_entry(error: Mapping[str, Any]) -> str:
+    """One failed field's text. An unknown key (`extra_forbidden`) names only where it sits, the
+    parent in place of the key itself, so a private value typed in a key position never reaches the
+    log, in `_unknown`'s wording; every other error keeps its path and rule."""
+    loc: tuple[int | str, ...] = error["loc"]
+    if error["type"] == "extra_forbidden":
+        parent = _location(loc[:-1])
+        return f"unknown key in {parent}" if parent else "unknown key at top level"
+    return ": ".join(filter(None, (_location(loc), error["msg"].removeprefix("Value error, "))))
+
+
 def refusal(error: ValidationError) -> str:
     """Each failed field's path and rule, without the input value (it may be private text)."""
-    return "; ".join(": ".join(filter(None, (_location(e["loc"]), e["msg"].removeprefix("Value error, "))))
+    return "; ".join(_refusal_entry(e)
                      for e in error.errors(include_url=False, include_input=False))
 
 
