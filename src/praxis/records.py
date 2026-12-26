@@ -316,7 +316,7 @@ Line = Annotated[int, Field(ge=0, le=LINE_MAX), BeforeValidator(_integral)]
 #: locations are all lost, and the refusal records why).
 DropReason = Literal["not_changed", "over_cap", "invalid_verdict"]
 #: A reviewer's verdicts: `unclear` says the issue does not say what to change, so no draft can meet
-#: it, and stops the item for an agent (`ledger.REASONS`).
+#: it, and stops the item for an agent (`reasons.REASONS`).
 VerdictKind = Literal["pass", "findings", "unclear"]
 #: The findings contract: a model, never a loose dict. A field it does not declare refuses the whole
 #: verdict, a value of the wrong type is refused, never coerced, and a parsed verdict cannot change.
@@ -381,7 +381,7 @@ class Finding(BaseModel):
         "When the wrong result is a failing test or check, the pytest node id that fails at this "
         "head; required when a location is test code."))
     #: 2026-12-25: a redraft failed review on the defect the round before had named, until the item's
-    #: review rounds ran out. The next draft must define this test (`ledger.finding_tests`), and the
+    #: review rounds ran out. The next draft must define this test (`review_findings.finding_tests`), and the
     #: landing gate refuses one that does not, before review (`adapters.GitAdapters.draft_checks`).
     test: TestName | None = Field(default=None, description=(
         "The name of the regression test the next draft must add: one that fails on this defect, "
@@ -613,7 +613,7 @@ class CredentialFailure(BaseModel):
 
     @property
     def code(self) -> str:
-        """The needs_fix reason code (`ledger.REASONS`) and the fact key's lead."""
+        """The needs_fix reason code (`reasons.REASONS`) and the fact key's lead."""
         return f"credential_{self.outcome}"
 
 

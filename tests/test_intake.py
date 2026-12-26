@@ -13,23 +13,21 @@ import test_runner_ledger
 
 from praxis import github, intake, issue_spec
 from praxis.credit_tools import FILE_CAP_BYTES
-from praxis.ledger import (
-    COUNTED,
-    DRAFT_ATTEMPTS,
+from praxis.ledger import Ledger
+from praxis.ledger_sql import COUNTED, DRAFT_ATTEMPTS, REVIEW_FAILURES
+from praxis.process import Refusal
+from praxis.reasons import (
     ENGINE,
     ISSUE_STOPS,
     LANDING_UNCERTAIN,
     MERGE_STATE_PARKS,
     PERSON_PARKS,
     RELABEL_STOPS,
-    REVIEW_FAILURES,
     UNCOUNTED_CODES,
     AdmissionReason,
-    Ledger,
-    reviews_text,
 )
-from praxis.process import Refusal
 from praxis.records import Acceptance, Issue, Mark, ProposedIssue, Replacement
+from praxis.review_findings import reviews_text
 
 ledger = test_runner_ledger.ledger
 
@@ -940,7 +938,7 @@ def test_the_stop_notice_lists_whole_findings_and_never_cuts_one() -> None:
     mid-sentence. It lists each round's findings in their structured form (file:line, trigger, wrong
     result); past its length cap it drops whole findings, keeping the newest round first, and says
     how many it left out."""
-    from praxis.ledger import REVIEW_TEXT_CHARS
+    from praxis.review_findings import REVIEW_TEXT_CHARS
 
     def finding(n: int) -> dict[str, Any]:
         return {"ruleId": None, "message": f"finding {n} " + "x" * 120, "trigger": f"input {n}",
@@ -974,7 +972,7 @@ def test_the_stop_notice_lists_whole_findings_and_never_cuts_one() -> None:
 def test_the_omitted_findings_note_never_takes_the_text_past_its_cap() -> None:
     """Codex review of praxis#193: the "(N more findings omitted)" note was added after the cap was
     spent, so a notice could run past it. The note is counted within the cap, at every cap."""
-    from praxis.ledger import bounded_rounds
+    from praxis.review_findings import bounded_rounds
     rounds = [("Round 1, a:", [f"- `src/a.py:{n}`: " + "y" * (n % 17 + 20) for n in range(40)]),
               ("Round 2, b:", [f"- `src/b.py:{n}`: " + "z" * (n % 13 + 30) for n in range(40)])]
     for limit in range(40, 3000, 7):
@@ -1313,7 +1311,7 @@ def test_a_merge_state_park_is_never_readmitted_by_a_relabel(
 
 
 def test_every_person_park_has_one_action_that_never_asks_for_a_rewrite() -> None:
-    """The parks come from `ledger.REASONS` (one home); each that is not an issue stop has exactly one
+    """The parks come from `reasons.REASONS` (one home); each that is not an issue stop has exactly one
     action in its notice, so a new park code cannot be announced with no action or a wrong one."""
     assert set(intake.PARK_ACTION) == set(PERSON_PARKS) - set(ISSUE_STOPS)
     assert set(PERSON_PARKS) <= set(RELABEL_STOPS)

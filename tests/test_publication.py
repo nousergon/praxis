@@ -10,8 +10,9 @@ from test_runner import MODELS
 from test_runner_ledger import READY, issue
 from test_runner_ledger import ledger as ledger
 
-from praxis.ledger import Issue, Ledger
+from praxis.ledger import Ledger
 from praxis.publication import PATTERNS, decide, issue_text, text_findings
+from praxis.records import Issue
 from praxis.run import Runner, publisher
 
 TRACKER = "example/tracker"

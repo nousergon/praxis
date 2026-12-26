@@ -63,7 +63,7 @@ def spend_meter(line: SpendLine, spent_usd: object, observed_at: object, start: 
 
 
 def unpriced_call_usd(meter: Mapping[str, Any]) -> float | None:
-    """What an own call whose receipt has neither cost nor bound counts at (`ledger.OWN_CALLS`'s
+    """What an own call whose receipt has neither cost nor bound counts at (`ledger_spend.OWN_CALLS`'s
     fallback): the meter's next-call bound, the smallest call its route can make, which the budget
     adapter sets (`adapters.GitAdapters.budget`). Admission (`Ledger.spend`) and the measurement pass
     (`metrics.budget_used`, from the figure admission recorded) both read it here. None when the
@@ -74,7 +74,7 @@ def unpriced_call_usd(meter: Mapping[str, Any]) -> float | None:
 
 def own_calls_since(meter: Mapping[str, Any]) -> datetime:
     """The settle watermark of a dollar meter's own calls: every own call in the period that had not
-    settled by it adds to the reading (`ledger.OWN_CALLS`). A provider's reading (a bill or a rollup)
+    settled by it adds to the reading (`ledger_spend.OWN_CALLS`). A provider's reading (a bill or a rollup)
     counts calls settled before it was observed, so its `observed_at` (2026-12-23: adding the
     month's calls to a bill that held them read the line near double); a call running across the
     poll may then count twice, erring high. An own-receipts line reads zero, so its period start. A
