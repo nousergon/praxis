@@ -30,7 +30,7 @@ from praxis.budget import Meter, dollar_meter_current, own_calls_since, unpriced
 from praxis.github import UNAPPROVED_MERGE
 from praxis.ledger import Ledger
 from praxis.ledger_spend import OWN_CALLS, own_calls_params
-from praxis.ledger_sql import ANNOUNCED_ROW, IN_FLIGHT, OF_TRACKER, REQUEST_WAITING
+from praxis.ledger_sql import ANNOUNCED_ROW, IN_FLIGHT, OF_TRACKER, REQUEST_WAITING, RUN_UNENDED, RUN_UNHELD
 from praxis.process import exception_name
 from praxis.reasons import (
     AGENT_JOB_FAILED,
@@ -216,6 +216,14 @@ QUERIES = {
     #: (`Ledger.publish_ends`, every pass): their last record may still read 'working'.
     "run_ends_unpublished": """SELECT key item, outcome FROM praxis.runs WHERE kind='issue'
         AND ended_at<now()-interval '1 hour' AND end_published_at IS NULL ORDER BY ended_at""",
+    #: Runs no ending path ended: ended in 24 hours by the pass's backstop (`Ledger.end_unheld_runs`,
+    #: reason `RUN_UNENDED`), or still open over an hour after the ledger took back their claim,
+    #: which only a pass that never ran leaves. Their last record read 'working' until then.
+    "runs_unended": """SELECT r.key item,
+        CASE WHEN r.ended_at IS NULL THEN 'open' ELSE 'ended by the pass' END state
+        FROM praxis.runs r WHERE """ + RUN_UNHELD + """ AND r.last_seen<now()-interval '1 hour'
+        OR r.kind='issue' AND starts_with(r.reason,%s) AND r.ended_at>now()-interval '24 hours'
+        ORDER BY r.last_seen""",
     #: The configured tracker's queue now: items ready to claim (intake admits only an item some
     #: lane may draft; a busy-file hold or a route backoff is transient, so not subtracted) and items
     #: in flight (`ledger_sql.IN_FLIGHT`).
@@ -531,6 +539,11 @@ def facts(ledger: Ledger, now: datetime, meters: Mapping[str, Meter],
     if unpublished:
         detail["run_ends_unpublished"] = ", ".join(
             f"{r['item']} ({r['outcome']})" for r in unpublished[:5]) + "."
+    # Runs whose claim ended with no ending written: the path that ended it skipped `RUN_ENDS`.
+    unended = rows("runs_unended", RUN_UNENDED + ":")
+    out["runs_unended"] = len(unended)
+    if unended:
+        detail["runs_unended"] = ", ".join(f"{r['item']} ({r['state']})" for r in unended[:5]) + "."
     queue = rows("queue", ENGINE, tracker_key, tracker_key)[0]
     timeline = rows("queue_timeline", ENGINE, tracker_key, tracker_key)
     ready, flying = int(cast(int, queue["ready"])), int(cast(int, queue["in_flight"]))
