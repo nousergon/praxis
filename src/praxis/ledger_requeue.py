@@ -161,7 +161,7 @@ class RequeueLedger(LedgerBase):
                 ORDER BY issue LIMIT 1""", (repo, ENGINE, current))
             if not rows:
                 break
-            failure = rows[0]["failure"] or {}
+            failure = cast(dict[str, Any], rows[0]["failure"] or {})
             chain.insert(0, {"issue": rows[0]["issue"], "code": failure.get("reason_code") or OTHER,
                              "reason": str(failure.get("reason") or "")})
             current = rows[0]["replacement"]
