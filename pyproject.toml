@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.25", "hatch-vcs>=0.5,<1", "setuptools-scm>=9.2,<10"]
+requires = ["hatchling>=1.25", "hatch-vcs>=0.5,<1", "setuptools-scm>=9.2,<11"]
 build-backend = "hatchling.build"
 
 [project]
